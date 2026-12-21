@@ -1,0 +1,7 @@
+.build/
+.dd/
+DerivedData/
+logs/
+xcuserdata/
+*.xcuserstate
+.DS_Store

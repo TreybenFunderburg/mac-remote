@@ -1,0 +1,47 @@
+name: MacRemote
+
+options:
+  bundleIdPrefix: com.cjmiller.macremote
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: FYNU3A59XZ
+    CODE_SIGN_STYLE: Automatic
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+
+targets:
+  MacRemote:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: ../shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cjmiller.macremote.client
+        PRODUCT_NAME: MacRemote
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: MacRemote
+        UILaunchScreen: {}
+        UIStatusBarHidden: true
+        UIRequiresFullScreen: true
+        # Landscape matters here — a Mac screen is 16:10, unreadable in portrait.
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # Required for Bonjour discovery on iOS; without both keys the browser
+        # returns nothing and gives no error.
+        NSLocalNetworkUsageDescription: >-
+          MacRemote finds and connects to your Mac on this Wi-Fi network.
+        NSBonjourServices:
+          - _macremote._tcp
