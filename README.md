@@ -192,6 +192,25 @@ xcrun devicectl device install app --device <DEVICE_UDID> \
 rm -rf .dd
 ```
 
+### Simulator build (Xcode 26.0.x, no signing)
+
+Xcode 26.0.x's SDK lacks the iOS 27.1 hinge symbols, so compile them out with
+an untracked `client/Local.xcconfig` (copy `Local.xcconfig.example`):
+
+```bash
+cd client && xcodebuild -project MacRemote.xcodeproj -scheme MacRemote \
+  -destination 'generic/platform=iOS Simulator' -xcconfig Local.xcconfig \
+  -derivedDataPath ./.dd CODE_SIGNING_ALLOWED=NO build
+rm -rf .dd
+```
+
+## Windows host
+
+`host-win/` is a Windows host for the same client (protocol v2: pinned TLS 1.3
+plus a key challenge, over Tailscale). See `host-win/README.md` and
+`PLAN-windows-ipad-iphone.md`. In the app, open **Windows PC**, paste the
+`mrw2://` pairing link, and optionally type the PC's Tailscale name or address.
+
 ## Known limits
 
 - Dev-signed builds expire in 7 days on a free account, 1 year on a paid one.
