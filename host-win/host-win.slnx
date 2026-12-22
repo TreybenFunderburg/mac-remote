@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="WinRemoteHost/WinRemoteHost.csproj" />
+  <Project Path="Probe/Probe.csproj" />
+</Solution>
