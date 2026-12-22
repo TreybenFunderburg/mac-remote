@@ -41,31 +41,14 @@ struct TrackpadSurface: UIViewRepresentable {
             client.sendScrollPhased(dx: 0, dy: delta * 1.2, phase: 2, modifiers: 1)
         }
 
-        view.onSwipe = { fingers, direction in
-            Self.dispatchSwipe(fingers: fingers, direction: direction, client: client)
+        // Per host OS: Control+arrows on a Mac; Win+Ctrl+arrows, Win+Tab and
+        // Win+D on Windows (RemoteClient.sendSwipe).
+        view.onSwipe = { _, direction in
+            client.sendSwipe(direction)
         }
 
         return view
     }
 
     func updateUIView(_ view: TrackpadView, context: Context) {}
-
-    /// macOS defaults: Control+Arrow drives Spaces, Mission Control and
-    /// App Exposé. Three and four finger swipes are mapped alike because macOS
-    /// itself treats them as the same commands.
-    private static func dispatchSwipe(fingers: Int,
-                                      direction: TrackpadView.SwipeDirection,
-                                      client: RemoteClient) {
-        let control: UInt16 = 8
-        switch direction {
-        case .left:
-            client.sendKey(keyCode: MacKey.right.rawValue, modifiers: control)
-        case .right:
-            client.sendKey(keyCode: MacKey.left.rawValue, modifiers: control)
-        case .up:
-            client.sendKey(keyCode: MacKey.up.rawValue, modifiers: control)
-        case .down:
-            client.sendKey(keyCode: MacKey.down.rawValue, modifiers: control)
-        }
-    }
 }

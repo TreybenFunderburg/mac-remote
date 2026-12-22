@@ -228,6 +228,9 @@ final class RemoteClient: ObservableObject {
         conn.send(content: Framing.encode(type, payload), completion: .idempotent)
     }
 
+    /// For input helpers in other files (WindowsKeys.swift).
+    func sendRaw(_ type: MessageType, _ payload: Data) { send(type, payload) }
+
     func sendMouseMove(nx: Float, ny: Float) {
         send(.mouseMove, Data.from(f32: nx) + Data.from(f32: ny))
     }

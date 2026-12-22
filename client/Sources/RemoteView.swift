@@ -13,6 +13,7 @@ struct RemoteView: View {
 
     @State private var dragLock = false
     @State private var keyboardUp = false
+    @State private var keyboardPinnedByUser = false
     @State private var showControls = true
     @State private var modifiers: UInt16 = 0
 
@@ -67,12 +68,35 @@ struct RemoteView: View {
                         onBackspace: { client.sendKey(keyCode: MacKey.delete.rawValue,
                                                       modifiers: modifiers) },
                         onReturn: { client.sendKey(keyCode: MacKey.returnKey.rawValue,
-                                                   modifiers: modifiers) })
+                                                   modifiers: modifiers) },
+                        onSpecialKey: { code, mods in
+                            client.sendKey(keyCode: code, modifiers: mods)
+                        },
+                        onDismiss: {
+                            keyboardUp = false
+                            keyboardPinnedByUser = false
+                        },
+                        isWindows: client.isWindowsHost)
                         .frame(height: 0)
                 }
             }
         }
         .statusBarHidden()
+        // The host reports when its focused element accepts typing, so
+        // clicking into a field raises the keyboard here too, not only in
+        // laptop mode. A manual toggle wins until focus next changes.
+        .onChange(of: client.textInputFocused) { _, focused in
+            guard !keyboardPinnedByUser else { return }
+            withAnimation(.easeOut(duration: 0.2)) { keyboardUp = focused }
+        }
+        #if DEBUG
+        .onAppear {
+            // Simulator screenshots: `-mrwShowKeys YES` opens the key bar.
+            if UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["mrwShowKeys"] != nil {
+                keyboardUp = true
+            }
+        }
+        #endif
     }
 
     // MARK: - Chrome
@@ -97,8 +121,13 @@ struct RemoteView: View {
             }
             .tint(dragLock ? .orange : .white)
 
-            Button { keyboardUp.toggle() } label: {
+            Button {
+                keyboardUp.toggle()
+                // Pin only when forcing it open against the host's focus state.
+                keyboardPinnedByUser = keyboardUp && !client.textInputFocused
+            } label: {
                 Image(systemName: keyboardUp ? "keyboard.fill" : "keyboard")
+                    .foregroundStyle(client.textInputFocused ? Color.orange : Color.accentColor)
             }
 
             // Manual entry into laptop mode. The hinge drives this on its own,
@@ -129,7 +158,16 @@ struct RemoteView: View {
         .padding(.top, 6)
     }
 
+    @ViewBuilder
     private var modifierBar: some View {
+        if client.isWindowsHost {
+            WindowsKeyBar(modifiers: $modifiers).padding(.bottom, 8)
+        } else {
+            macModifierBar
+        }
+    }
+
+    private var macModifierBar: some View {
         HStack(spacing: 8) {
             modToggle("⌘", bit: 1)
             modToggle("⇧", bit: 2)
@@ -181,6 +219,8 @@ struct KeyboardCapture: UIViewRepresentable {
     let onReturn: () -> Void
     var onSpecialKey: ((UInt16, UInt16) -> Void)? = nil
     var onDismiss: (() -> Void)? = nil
+    /// Windows host: the accessory bar shows Ctrl/Alt/Shift/Win and Del.
+    var isWindows = false
 
     func makeUIView(context: Context) -> KeyCaptureView {
         let v = KeyCaptureView()
@@ -199,6 +239,7 @@ struct KeyboardCapture: UIViewRepresentable {
         v.onReturn = onReturn
         v.onSpecialKey = onSpecialKey
         v.onDismiss = onDismiss
+        v.isWindows = isWindows
     }
 }
 
@@ -208,6 +249,15 @@ final class KeyCaptureView: UIView, UIKeyInput {
     var onReturn: (() -> Void)?
     var onSpecialKey: ((UInt16, UInt16) -> Void)?
     var onDismiss: (() -> Void)?
+    var isWindows = false {
+        didSet {
+            guard isWindows != oldValue else { return }
+            modifiers = 0
+            modButtons.removeAll()
+            accessoryBar = buildAccessoryBar()
+            if isFirstResponder { reloadInputViews() }
+        }
+    }
 
     private var modifiers: UInt16 = 0
     private var modButtons: [UInt16: UIButton] = [:]
@@ -257,7 +307,10 @@ final class KeyCaptureView: UIView, UIKeyInput {
             stack.bottomAnchor.constraint(equalTo: bar.bottomAnchor, constant: -5),
         ])
 
-        for (label, bit) in [("⌘", UInt16(1)), ("⇧", 2), ("⌥", 4), ("⌃", 8)] {
+        let modifierSet: [(String, UInt16)] = isWindows
+            ? [("Ctrl", 8), ("Alt", 4), ("⇧", 2), ("Win", 16)]
+            : [("⌘", 1), ("⇧", 2), ("⌥", 4), ("⌃", 8)]
+        for (label, bit) in modifierSet {
             let b = makeButton(label)
             b.tag = Int(bit)
             b.addTarget(self, action: #selector(toggleModifier(_:)), for: .touchUpInside)
@@ -265,11 +318,13 @@ final class KeyCaptureView: UIView, UIKeyInput {
             stack.addArrangedSubview(b)
         }
 
-        for (label, code) in [("esc", MacKey.escape), ("⇥", MacKey.tab),
-                              ("←", MacKey.left), ("→", MacKey.right),
-                              ("↑", MacKey.up), ("↓", MacKey.down)] {
+        var keys: [(String, UInt16)] = [("esc", MacKey.escape.rawValue), ("⇥", MacKey.tab.rawValue),
+                                         ("←", MacKey.left.rawValue), ("→", MacKey.right.rawValue),
+                                         ("↑", MacKey.up.rawValue), ("↓", MacKey.down.rawValue)]
+        if isWindows { keys.append(("Del", WinKey.forwardDelete)) }
+        for (label, code) in keys {
             let b = makeButton(label)
-            b.tag = Int(code.rawValue)
+            b.tag = Int(code)
             b.addTarget(self, action: #selector(pressSpecial(_:)), for: .touchUpInside)
             stack.addArrangedSubview(b)
         }

@@ -187,7 +187,8 @@ struct LaptopModeView: View {
                     onDismiss: {
                         keyboardUp = false
                         keyboardPinnedByUser = false
-                    })
+                    },
+                    isWindows: client.isWindowsHost)
                     .frame(height: 0)
             }
         }
@@ -220,19 +221,19 @@ struct LaptopModeView: View {
     /// misreads a touch.
     private var clickBar: some View {
         HStack(spacing: 2) {
-            spaceButton(systemImage: "chevron.left.2", keyCode: MacKey.left.rawValue)
+            spaceButton(systemImage: "chevron.left.2", next: false)
             clickButton("Left", .left)
             clickButton("Right", .right)
-            spaceButton(systemImage: "chevron.right.2", keyCode: MacKey.right.rawValue)
+            spaceButton(systemImage: "chevron.right.2", next: true)
         }
         .frame(height: 46)
     }
 
-    /// Switches virtual desktops. Control+Arrow is the macOS shortcut for
-    /// moving between Spaces — the same thing a three-finger swipe does.
-    private func spaceButton(systemImage: String, keyCode: UInt16) -> some View {
+    /// Switches virtual desktops: Control+Arrow between Spaces on a Mac,
+    /// Win+Ctrl+Arrow on Windows — the same thing a three-finger swipe does.
+    private func spaceButton(systemImage: String, next: Bool) -> some View {
         Button {
-            client.sendKey(keyCode: keyCode, modifiers: 8)   // 8 = control
+            client.sendDesktopSwitch(next: next)
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
         } label: {
             Image(systemName: systemImage)
@@ -294,7 +295,16 @@ struct LaptopModeView: View {
         .background(.ultraThinMaterial)
     }
 
+    @ViewBuilder
     private var modifierBar: some View {
+        if client.isWindowsHost {
+            WindowsKeyBar(modifiers: $modifiers).padding(.bottom, 6)
+        } else {
+            macModifierBar
+        }
+    }
+
+    private var macModifierBar: some View {
         HStack(spacing: 8) {
             modToggle("⌘", bit: 1); modToggle("⇧", bit: 2)
             modToggle("⌥", bit: 4); modToggle("⌃", bit: 8)
