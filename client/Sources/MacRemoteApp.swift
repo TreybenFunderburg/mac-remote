@@ -39,6 +39,12 @@ struct ConnectView: View {
     @State private var manualHost: String = UserDefaults.standard
         .string(forKey: "lastHost") ?? ""
     @State private var showManual = false
+    // Windows PC (protocol v2). The link holds the key, so it is kept in the
+    // Keychain; the host override is just a name or address.
+    @State private var pairingLink: String = WindowsPairingStore.load() ?? ""
+    @State private var windowsHost: String = UserDefaults.standard
+        .string(forKey: "lastWindowsHost") ?? ""
+    @State private var showWindows = false
 
     var body: some View {
         NavigationStack {
@@ -71,9 +77,30 @@ struct ConnectView: View {
                 }
 
                 Section {
-                    DisclosureGroup("Connect by IP address", isExpanded: $showManual) {
-                        TextField("192.168.1.50", text: $manualHost)
-                            .keyboardType(.decimalPad)
+                    DisclosureGroup("Windows PC", isExpanded: $showWindows) {
+                        TextField("Pairing link (mrw2://…)", text: $pairingLink)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.footnote, design: .monospaced))
+                        TextField("Host name or IP (optional)", text: $windowsHost)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.system(.body, design: .monospaced))
+                        Button("Connect to PC") { connectWindows() }
+                            .disabled(PairingLink(pairingLink) == nil)
+                    }
+                } footer: {
+                    Text("Paste the link the PC host shows when pairing. Leave the host empty to use the name in the link, or type its Tailscale name or 100.x address.")
+                }
+
+                Section {
+                    DisclosureGroup("Connect by host name or IP", isExpanded: $showManual) {
+                        TextField("Host name or IP", text: $manualHost)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                             .font(.system(.body, design: .monospaced))
                         Button("Connect") {
                             commit()
@@ -94,8 +121,37 @@ struct ConnectView: View {
             }
             .navigationTitle("MacRemote")
         }
-        .onAppear { client.startDiscovery() }
+        .onAppear {
+            client.startDiscovery()
+            #if DEBUG
+            // Simulator/test hook: `-mrw2AutoConnect <link> [-mrw2Host <host>]`
+            // as launch arguments (the volatile argument domain, never saved).
+            // Debug builds only.
+            let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+            if let auto = args["mrw2AutoConnect"] as? String, PairingLink(auto) != nil {
+                pairingLink = auto
+                windowsHost = args["mrw2Host"] as? String ?? ""
+                connectWindows()
+            }
+            #endif
+        }
         .onDisappear { client.stopDiscovery() }
+        // Opening an mrw2:// link fills in the form; it never connects by itself,
+        // so a link from elsewhere can't silently point the app at another host.
+        .onOpenURL { url in
+            guard url.scheme == "mrw2", PairingLink(url.absoluteString) != nil else { return }
+            pairingLink = url.absoluteString
+            windowsHost = ""
+            showWindows = true
+        }
+    }
+
+    private func connectWindows() {
+        guard let link = PairingLink(pairingLink) else { return }
+        let host = windowsHost.trimmingCharacters(in: .whitespaces)
+        WindowsPairingStore.save(pairingLink.trimmingCharacters(in: .whitespacesAndNewlines))
+        UserDefaults.standard.set(host, forKey: "lastWindowsHost")
+        client.connect(toHost: host.isEmpty ? link.host : host, link: link)
     }
 
     private func commit() {

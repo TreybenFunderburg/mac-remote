@@ -45,3 +45,9 @@ targets:
           MacRemote finds and connects to your Mac on this Wi-Fi network.
         NSBonjourServices:
           - _macremote._tcp
+        # Opening an mrw2:// pairing link (Windows host, protocol v2) fills in
+        # the connect form. It never connects on its own.
+        CFBundleURLTypes:
+          - CFBundleURLName: Windows pairing link
+            CFBundleURLSchemes:
+              - mrw2

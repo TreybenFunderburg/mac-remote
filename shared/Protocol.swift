@@ -21,6 +21,13 @@ public enum MessageType: UInt8 {
     /// rather than a mouse wheel.
     case scrollPhased = 0x17
     case setQuality  = 0x20
+    // v2 (Windows host), client -> host
+    /// [u8 index]; the host answers with a new helloOK, videoConfig and IDR.
+    case selectDisplay = 0x21
+    /// [u32 maxBps][u8 maxFps][u16 maxWidth][u8 flags: bit0 auto]
+    case setQuality2 = 0x22
+    /// Echo of `ping`: [u64 host microseconds].
+    case pong        = 0x25
 
     // host -> client
     case helloOK     = 0x02
@@ -34,6 +41,13 @@ public enum MessageType: UInt8 {
     /// [UInt8 isTextInput] — the Mac's focused element accepts typing, so the
     /// phone should raise its keyboard. Sent only on change.
     case focusState  = 0x06
+    // v2 (Windows host), host -> client. Older peers drop these (see drain).
+    /// [u8 version=2][32-byte nonce]; answered with `hello`.
+    case authChallenge = 0x07
+    /// [u8] 1 locked, 2 unlocked, 3 secure desktop, 4 capture lost, 5 displays changed.
+    case hostStatus  = 0x08
+    /// [u64 host microseconds], echoed as `pong`. Also the heartbeat.
+    case ping        = 0x09
 }
 
 public enum MouseButton: UInt8 {
@@ -44,10 +58,16 @@ public struct HostInfo: Codable {
     public var displayWidth: Int
     public var displayHeight: Int
     public var hostName: String
-    public init(displayWidth: Int, displayHeight: Int, hostName: String) {
+    /// v2 additions, absent from the Mac host: "windows", and 2.
+    public var os: String?
+    public var protocolVersion: Int?
+    public init(displayWidth: Int, displayHeight: Int, hostName: String,
+                os: String? = nil, protocolVersion: Int? = nil) {
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
         self.hostName = hostName
+        self.os = os
+        self.protocolVersion = protocolVersion
     }
 }
 

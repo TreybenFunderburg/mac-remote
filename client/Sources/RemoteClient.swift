@@ -67,11 +67,31 @@ final class RemoteClient: ObservableObject {
 
     // MARK: - Connection
 
+    /// How to secure and authenticate a connection.
+    /// `macV1`: CJ's Mac host, TLS-PSK with the pairing code (unchanged).
+    /// `windowsV2`: the Windows host, pinned TLS 1.3 + key challenge (WindowsHost.swift).
+    enum ConnectionProfile {
+        case macV1(token: String)
+        case windowsV2(PairingLink)
+    }
+
+    private var profile: ConnectionProfile?
+
     func connect(to endpoint: NWEndpoint, token: String) {
+        connect(to: endpoint, profile: .macV1(token: token))
+    }
+
+    func connect(to endpoint: NWEndpoint, profile: ConnectionProfile) {
         disconnect()
         status = .connecting
+        self.profile = profile
 
-        let params = NWParameters(tls: Self.tlsOptions(psk: token))
+        let tls: NWProtocolTLS.Options
+        switch profile {
+        case .macV1(let token): tls = Self.tlsOptions(psk: token)
+        case .windowsV2(let link): tls = link.tlsOptions(queue: queue)
+        }
+        let params = NWParameters(tls: tls)
         params.includePeerToPeer = false
 
         // Input events are tiny; without this Nagle holds them for up to 40ms,
@@ -89,8 +109,12 @@ final class RemoteClient: ObservableObject {
                 guard let self else { return }
                 switch state {
                 case .ready:
-                    self.status = .connected
-                    self.startFPSCounter()
+                    // v2 is connected only once the key challenge passes and
+                    // helloOK arrives; v1 keeps its original behaviour.
+                    if case .macV1 = self.profile {
+                        self.status = .connected
+                        self.startFPSCounter()
+                    }
                 case .failed(let err):
                     // A PSK mismatch surfaces here as a handshake failure, which
                     // is overwhelmingly the likely cause in practice.
@@ -112,9 +136,16 @@ final class RemoteClient: ObservableObject {
         connect(to: .hostPort(host: NWEndpoint.Host(host), port: p), token: token)
     }
 
+    /// Windows host by host name or IP (a Tailscale MagicDNS name or 100.x address).
+    func connect(toHost host: String, link: PairingLink) {
+        guard let p = NWEndpoint.Port(rawValue: link.port) else { return }
+        connect(to: .hostPort(host: NWEndpoint.Host(host), port: p), profile: .windowsV2(link))
+    }
+
     func disconnect() {
         connection?.cancel()
         connection = nil
+        profile = nil
         rxBuffer.removeAll()
         fpsTimer?.invalidate()
         fpsTimer = nil
@@ -154,13 +185,26 @@ final class RemoteClient: ObservableObject {
             frameCount += 1
         case .focusState:
             textInputFocused = payload.u8(0) == 1
+        case .authChallenge:
+            guard case .windowsV2(let link) = profile,
+                  let hello = link.helloPayload(challenge: payload) else { return }
+            send(.hello, hello)
         case .helloOK:
             hostInfo = try? JSONDecoder().decode(HostInfo.self, from: payload)
+            if case .windowsV2 = profile, status != .connected {
+                status = .connected
+                startFPSCounter()
+            }
         case .helloFail:
             let reason = String(decoding: payload, as: UTF8.self)
-            status = .failed(reason == "screen-recording-denied"
-                ? "The Mac needs Screen Recording permission granted to MacRemote Host."
-                : reason)
+            switch reason {
+            case "screen-recording-denied":
+                status = .failed("The Mac needs Screen Recording permission granted to MacRemote Host.")
+            case "auth-failed":
+                status = .failed("The PC rejected the pairing key. Pair again with a new link.")
+            default:
+                status = .failed(reason)
+            }
         default:
             break
         }
@@ -265,7 +309,7 @@ final class RemoteClient: ObservableObject {
     private static func explain(_ error: NWError) -> String {
         switch error {
         case .tls:
-            return "Handshake failed — check the pairing code."
+            return "Handshake failed — check the pairing code (or, for a PC, that the link is current)."
         case .posix(let code) where code == .ECONNREFUSED:
             return "Connection refused — is MacRemote Host running?"
         case .posix(let code) where code == .ETIMEDOUT:
