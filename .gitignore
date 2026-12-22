@@ -5,3 +5,11 @@ logs/
 xcuserdata/
 *.xcuserstate
 .DS_Store
+# Trey's local signing values and compile flags (see client/Local.xcconfig.example)
+client/Local.xcconfig
+# Screenshots and dumps from testing: they show a real screen
+proof/
+# .NET build output (host-win)
+bin/
+obj/
+*.h264

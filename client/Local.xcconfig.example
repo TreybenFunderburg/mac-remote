@@ -1,0 +1,12 @@
+// Copy to client/Local.xcconfig (gitignored) and pass it to xcodebuild:
+//   xcodebuild -project MacRemote.xcodeproj -scheme MacRemote -xcconfig Local.xcconfig ...
+// A command-line xcconfig overrides the values committed in the project, so
+// your team ID and bundle ID never have to enter Git.
+
+// Xcode 26.0.x's SDK lacks the iOS 27.1 hinge symbols (DeviceHinge,
+// UIHingeInteraction, onHingeChange). This flag compiles them out.
+SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) NO_HINGE_API
+
+// For a device build, uncomment and fill in your own values:
+// DEVELOPMENT_TEAM = XXXXXXXXXX
+// PRODUCT_BUNDLE_IDENTIFIER = com.example.macremote.client

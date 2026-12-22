@@ -32,6 +32,13 @@ final class HingeMonitor: ObservableObject {
     /// distinguish "not folded" from "this device has no hinge".
     @Published var hingeAvailable = false
 
+    // DeviceHinge, UIHingeInteraction and onHingeChange are iOS 27.1 SDK
+    // symbols. `#available` can't hide a symbol the SDK doesn't declare, so a
+    // build against an older SDK (Xcode 26.0.x) sets NO_HINGE_API in a local,
+    // untracked xcconfig or on the xcodebuild command line. Without the flag
+    // nothing changes; with it, laptop mode is reachable only by the manual
+    // toggle.
+    #if !NO_HINGE_API
     @available(iOS 27.1, *)
     func update(from hinge: DeviceHinge?) {
         guard let hinge else {
@@ -53,6 +60,7 @@ final class HingeMonitor: ObservableObject {
             posture = .unknown
         }
     }
+    #endif
 }
 
 /// Catches an initial hinge reading that `onHingeChange` would miss.
@@ -62,6 +70,7 @@ struct HingeProbe: UIViewRepresentable {
     func makeUIView(context: Context) -> UIView {
         let view = UIView(frame: .zero)
         view.isUserInteractionEnabled = false
+        #if !NO_HINGE_API
         guard #available(iOS 27.1, *) else { return view }
 
         let interaction = UIHingeInteraction { _, update in
@@ -79,6 +88,7 @@ struct HingeProbe: UIViewRepresentable {
             }
         }
         view.addInteraction(interaction)
+        #endif
         return view
     }
 
@@ -91,6 +101,9 @@ struct HingeObserver: ViewModifier {
     @ObservedObject var monitor: HingeMonitor
 
     func body(content: Content) -> some View {
+        #if NO_HINGE_API
+        content
+        #else
         if #available(iOS 27.1, *) {
             content.onHingeChange { _, newContext in
                 monitor.update(from: newContext.hinge)
@@ -98,6 +111,7 @@ struct HingeObserver: ViewModifier {
         } else {
             content
         }
+        #endif
     }
 }
 
