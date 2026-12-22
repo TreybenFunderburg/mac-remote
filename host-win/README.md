@@ -2,14 +2,28 @@
 
 C#/.NET 10 host for the MacRemote iOS client. See `../PLAN-windows-ipad-iphone.md`.
 
-Status: **M1** (picture only). Desktop Duplication of the primary monitor →
+Status: **M2** (picture, input, cursor, focus). Desktop Duplication of the primary monitor →
 D3D11 video processor (BGRA → NV12 on the GPU) → Media Foundation hardware
 H.264 (NVIDIA's NVENC MFT) → AVCC `videoFrame`s, SPS/PPS as `videoConfig`,
 exactly as `shared/Protocol.swift` defines them. Transport is protocol v2:
 TLS 1.3 (Schannel) with a self-signed ECDSA P-256 certificate pinned by the
 client, then a 256-bit key challenge. It listens only on Tailscale addresses
-(100.64.0.0/10) and loopback. Input, focus, tray UI and the logon task come in
-M2-M5.
+(100.64.0.0/10) and loopback. The tray UI and the logon task come in M5.
+
+Input (M2): mouse moves (absolute and trackpad-relative), clicks, wheel and
+trackpad scrolling (with momentum after a flick; a pinch is Ctrl+wheel), keys
+and typed text arrive as `SendInput` calls tagged with a fixed `dwExtraInfo`
+so they are recognizable. Mac keycodes map to Windows virtual keys
+(`KeyMap.cs`): Cmd and Control become Ctrl, Option becomes Alt, and modifier
+bit 16 / keycode 0xF0 is the Windows key. A modifier sent as its own key-down
+(the client's long-press latch) is held until its key-up. When a client
+disconnects, every held key and button is released. The mouse pointer is drawn
+into the video (DXGI pointer shape blended into the captured frame). UI
+Automation watches the focused element; when it accepts typing (an editable
+Edit, Document or ComboBox, or a caret in the foreground window) the host
+sends `focusState` 1 and the iPhone/iPad raises its keyboard. Input runs as a
+normal user process, so it cannot reach elevated windows (UAC prompts, admin
+apps) or the secure desktop: that is Windows policy.
 
 ## Build and run (on Windows)
 
@@ -25,7 +39,12 @@ device. The identity is stored with DPAPI in `%LOCALAPPDATA%\WinRemoteHost`.
 
 Options: `--fps 30`, `--mbps 6`, `--max-width 1920`, `--port 7788`,
 `--loopback-only`, `--pair-host <name>` (host name written into the link),
-`--constant-rate` (diagnostic: encode every interval even on an idle desktop).
+`--constant-rate` (diagnostic: encode every interval even on an idle desktop),
+`--dry-input` (log the `SendInput` records instead of injecting them),
+`--input-log` (log each injected event; typed text is never logged),
+`--scroll-factor 2.0` (wheel units per scroll point), `--pointer-scale 1.0`
+(trackpad speed), `--no-focus` (no UI Automation), `--focus-selftest <pid>`
+(print how each element of that process's window would be classified).
 
 The first time it listens on the Tailscale address, Windows Firewall asks
 whether to allow it. Allow **private networks only** (Tailscale is a private
@@ -41,3 +60,26 @@ network on this PC), or let `install.ps1` (M5) create the tailnet-only rule.
 An idle desktop sends frames only when something changes; use `--seconds 10`
 to report what arrives, or run the host with `--constant-rate` to measure
 throughput.
+
+### Scripted input tests
+
+`Probe --script input.txt --snap-dir <dir>` sends input once video is flowing
+(commands are listed in `Probe/InputScript.cs`) and prints every `focusState`.
+`snap <name>` writes `<dir>/<name>.h264`; `ffmpeg -i name.h264 -update 1 name.png`
+gives the picture at that moment.
+
+`InputTarget` is a throwaway test window (a text box, a button and a long
+list) that logs each key, character, click and wheel event it receives, marks
+the ones carrying the host's tag, and writes its controls' screen rectangles
+so a script can aim at them. Run input tests against it, not against real
+apps: it saves nothing, and it is closed by PID afterwards.
+
+```powershell
+$t = Start-Process .\InputTarget\...\InputTarget.exe -ArgumentList '--log','target.log','--rects','rects.txt' -PassThru
+.\WinRemoteHost\...\WinRemoteHost.exe --loopback-only --input-log --write-pairing pairing.txt   # in another window
+.\Probe\...\Probe.exe 127.0.0.1 --pair pairing.txt --script live.txt --snap-dir snaps
+$t.CloseMainWindow()
+```
+
+Use `--dry-input` for system shortcuts (Win, Win+D, Win+Tab, Win+Ctrl+arrows,
+Alt+Tab): live, they change the real desktop.

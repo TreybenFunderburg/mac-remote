@@ -8,6 +8,7 @@
 //
 // The link holds the key: treat it like a password. Never commit or log it.
 
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 

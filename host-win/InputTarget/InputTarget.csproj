@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Test fixture for M2: a throwaway window that logs the input it receives,
+       so input can be tested without touching any real app or document. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <RootNamespace>InputTarget</RootNamespace>
+  </PropertyGroup>
+</Project>

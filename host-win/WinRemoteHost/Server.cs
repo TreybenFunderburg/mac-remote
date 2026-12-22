@@ -1,3 +1,4 @@
+using System.IO;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
@@ -25,6 +26,7 @@ sealed class Server
     byte[]? _lastConfig;
     readonly Dictionary<IPAddress, (int fails, DateTime until)> _backoff = new();
     CancellationTokenSource? _idleStop;
+    FocusMonitor? _focus;
 
     public Server(Identity id, Options opt, Action<string> log)
     {
@@ -137,7 +139,8 @@ sealed class Server
                 lock (_backoff) _backoff.Remove(remote);
             }
 
-            session = new Session(ssl, who, _log);
+            var injector = new InputInjector(_opt.DryInput, _opt.ScrollFactor, _opt.PointerScale, _log) { Verbose = _opt.InputLog };
+            session = new Session(ssl, who, injector, _log);
             Activate(session);
             await session.RunAsync(this, ct);
         }
@@ -203,6 +206,19 @@ sealed class Server
             if (cfg is not null) s.Enqueue(MessageType.VideoConfig, cfg);
             s.Ready = true;
             _streamer.RequestKeyframe();
+            if (_opt.FocusDetection)
+            {
+                if (_focus is null)
+                {
+                    _focus = new FocusMonitor(_log);
+                    _focus.Changed += isText =>
+                    {
+                        var a = _active;
+                        if (a is { Ready: true }) a.Enqueue(MessageType.FocusState, [(byte)(isText ? 1 : 0)]);
+                    };
+                }
+                else if (_focus.Current is bool cur) s.Enqueue(MessageType.FocusState, [(byte)(cur ? 1 : 0)]);
+            }
         }
         old?.Close();
         _log($"client connected ({s.Who})");
@@ -223,6 +239,8 @@ sealed class Server
                 lock (_gate)
                 {
                     if (_active is not null || _streamer is null) return;
+                    _focus?.Dispose();
+                    _focus = null;
                     try { _streamer.Dispose(); }
                     catch (Exception e) { _log($"releasing capture failed: {e}"); }
                     _streamer = null;
@@ -253,7 +271,7 @@ sealed class Server
     }
 
     public sealed record Options(int Port, int Fps, int Bitrate, int MaxWidth, bool LoopbackOnly, int IdleGraceSeconds,
-        bool ConstantRate);
+        bool ConstantRate, bool DryInput, bool InputLog, double ScrollFactor, double PointerScale, bool FocusDetection);
 }
 
 /// One authenticated client: a bounded send queue drained by a writer task,
@@ -274,9 +292,11 @@ sealed class Session
     // single delta frame on its own: the next one would decode corrupt.
     const long MaxQueuedBytes = 1_500_000;
 
-    public Session(SslStream ssl, string who, Action<string> log)
+    readonly InputInjector _input;
+
+    public Session(SslStream ssl, string who, InputInjector input, Action<string> log)
     {
-        _ssl = ssl; Who = who; _log = log;
+        _ssl = ssl; Who = who; _input = input; _log = log;
     }
 
     /// Set once helloOK is queued; video is withheld until then.
@@ -316,6 +336,8 @@ sealed class Session
         var reader = ReadLoop(linked.Token);
         await Task.WhenAny(writer, reader);
         linked.Cancel();
+        // Whatever ended the session, nothing stays pressed on the PC.
+        _input.Dispose();
         _queue.Writer.TryComplete();
         try { await Task.WhenAll(writer, reader); } catch { }
     }
@@ -342,8 +364,16 @@ sealed class Session
             {
                 var f = await Framing.ReadAsync(_ssl, 64 * 1024, ct);
                 if (f is null) return;
-                // M1 streams only. Input (mouse/keys/text), selectDisplay and
-                // setQuality are handled from M2 on; unknown types are ignored.
+                var (type, payload) = f.Value;
+                switch (type)
+                {
+                    case MessageType.MouseMove or MessageType.MouseDown or MessageType.MouseUp
+                        or MessageType.MouseMoveRel or MessageType.Scroll or MessageType.ScrollPhased
+                        or MessageType.Key or MessageType.Text:
+                        _input.Handle(type, payload);
+                        break;
+                    // setQuality / selectDisplay / pong: M3 and later. Unknown types are ignored.
+                }
             }
         }
         catch (OperationCanceledException) { }

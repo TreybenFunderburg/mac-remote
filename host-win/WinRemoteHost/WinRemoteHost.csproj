@@ -3,6 +3,8 @@
     <OutputType>Exe</OutputType>
     <RootNamespace>WinRemoteHost</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- For System.Windows.Automation (UI Automation focus detection). -->
+    <UseWPF>true</UseWPF>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\Shared\*.cs" Link="Shared\%(Filename)%(Extension)" />

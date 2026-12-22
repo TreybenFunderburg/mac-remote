@@ -4,7 +4,10 @@
 //
 // Usage: Probe <host> --pair <file with mrw2:// link> [--port 7788]
 //              [--frames 60] [--dump out.h264] [--frame first-keyframe.h264]
-//              [--seconds S] [--wrong-key]
+//              [--seconds S] [--wrong-key] [--script input.txt --snap-dir <dir>]
+// --script sends input once video is flowing (see InputScript.cs for the
+// commands); `snap <name>` there writes <dir>/<name>.h264, which decodes to the
+// picture at that moment (ffmpeg -i name.h264 -update 1 name.png).
 // An idle desktop sends frames only when something changes, so on a still
 // screen use --seconds to report what arrived instead of waiting for N frames.
 // Exit codes: 0 OK, 1 connect/TLS failure, 3 helloFail, 4 connection ended, 5 timeout.
@@ -18,7 +21,7 @@ using System.Text;
 using System.Text.Json;
 using WinRemote;
 
-string? host = null, pairFile = null, dump = null, frameOut = null;
+string? host = null, pairFile = null, dump = null, frameOut = null, scriptFile = null, snapDir = null;
 int port = 0, frames = 60;
 double seconds = 0;   // with --seconds, stop after this long instead of after N frames
 bool wrongKey = false;
@@ -33,6 +36,8 @@ for (int i = 0; i < args.Length; i++)
         case "--dump": dump = args[++i]; break;
         case "--frame": frameOut = args[++i]; break;
         case "--wrong-key": wrongKey = true; break;
+        case "--script": scriptFile = args[++i]; break;
+        case "--snap-dir": snapDir = args[++i]; break;
         default: host = args[i]; break;
     }
 }
@@ -45,7 +50,7 @@ var link = PairingLink.Parse(File.ReadAllText(pairFile));
 if (port == 0) port = link.Port;
 var key = wrongKey ? RandomNumberGenerator.GetBytes(32) : link.Key;
 
-using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20 + seconds));
+using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20 + seconds + (scriptFile is null ? 0 : 120)));
 var ct = timeout.Token;
 var sw = Stopwatch.StartNew();
 using var tcp = new TcpClient { NoDelay = true };
@@ -78,6 +83,28 @@ int seen = 0;
 long videoBytes = 0;
 Stopwatch? streamClock = null;
 long firstFrameMs = -1;
+var gop = new List<byte[]>();          // Annex-B frames since the last keyframe, for snaps
+var gopLock = new object();
+int width = 0, height = 0;
+Task? scriptTask = null;
+var writeLock = new SemaphoreSlim(1, 1);
+async Task SendAsync(MessageType t, byte[] payload)
+{
+    await writeLock.WaitAsync();
+    try { await ssl.WriteAsync(Framing.Encode(t, payload)); }
+    finally { writeLock.Release(); }
+}
+void Snap(string name)
+{
+    if (snapDir is null || config is null) return;
+    lock (gopLock)
+    {
+        using var fs = File.Create(Path.Combine(snapDir, name + ".h264"));
+        WriteConfig(fs, config);
+        foreach (var f in gop) fs.Write(f);
+        Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} snap {name}: {gop.Count} frames since the last keyframe");
+    }
+}
 
 while (true)
 {
@@ -94,16 +121,20 @@ while (true)
             var hello = new byte[1 + 32 + 4];
             hello[0] = 2;
             Auth.Response(key, nonce, link.Pin).CopyTo(hello, 1);
-            await ssl.WriteAsync(Framing.Encode(MessageType.Hello, hello), ct);
+            await SendAsync(MessageType.Hello, hello);
             Console.WriteLine($"authChallenge answered{(wrongKey ? " (with a WRONG key on purpose)" : "")}");
             break;
         case MessageType.HelloOK:
             var info = JsonSerializer.Deserialize<HostInfo>(p)!;
+            width = info.DisplayWidth; height = info.DisplayHeight;
             Console.WriteLine($"helloOK: {info.HostName} {info.DisplayWidth}x{info.DisplayHeight} os={info.Os} v={info.ProtocolVersion} at {sw.ElapsedMilliseconds} ms");
             break;
         case MessageType.HelloFail:
             Console.WriteLine($"helloFail: {Encoding.UTF8.GetString(p)} (video bytes received: {videoBytes})");
             return wrongKey && videoBytes == 0 ? 0 : 3;
+        case MessageType.FocusState:
+            Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} focusState: textInput={p.Length > 0 && p[0] == 1}");
+            break;
         case MessageType.VideoConfig:
             config = p;
             int spsLen = (p[0] << 8) | p[1];
@@ -121,6 +152,18 @@ while (true)
                 Console.WriteLine($"first frame: {p.Length} bytes, keyframe={isKey}, at {firstFrameMs} ms after connect");
             }
             var annexB = H264.AvccToAnnexB(p.AsSpan(1));
+            lock (gopLock) { if (isKey) gop.Clear(); gop.Add(annexB); }
+            if (scriptFile is not null && scriptTask is null)
+            {
+                var lines = File.ReadAllLines(scriptFile);
+                scriptTask = Task.Run(async () =>
+                {
+                    try { await InputScript.RunAsync(lines, width, height, SendAsync, Snap); }
+                    catch (Exception e) { Console.WriteLine($"script failed: {e.Message}"); }
+                    Console.WriteLine("script done");
+                    Environment.Exit(0);
+                });
+            }
             if (dumpStream is not null)
             {
                 if (isKey && config is not null) WriteConfig(dumpStream, config);
@@ -134,7 +177,7 @@ while (true)
                 Console.WriteLine($"wrote one keyframe to {frameOut}");
                 frameOut = null;
             }
-            if (seen >= frames || (seconds > 0 && streamClock!.Elapsed.TotalSeconds >= seconds))
+            if (scriptFile is null && seen >= frames || scriptFile is null && (seconds > 0 && streamClock!.Elapsed.TotalSeconds >= seconds))
             {
                 double secs = streamClock!.Elapsed.TotalSeconds;
                 Console.WriteLine($"{seen} frames in {secs:0.0}s after the first: {(seen - 1) / Math.Max(secs, 0.001):0.0} fps, " +

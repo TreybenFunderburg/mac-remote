@@ -1,3 +1,4 @@
+using System.IO;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
@@ -90,7 +91,7 @@ sealed class Streamer : IDisposable
                 var r = _capture.Acquire(_constantRate ? 0 : 100);
                 now = Stopwatch.GetTimestamp();
                 bool submit = false;
-                if (r == Capture.AcquireResult.NewImage)
+                if (r is Capture.AcquireResult.NewImage or Capture.AcquireResult.PointerChanged && _capture.HasImage)
                 {
                     submit = true;
                     lastNewImage = now;

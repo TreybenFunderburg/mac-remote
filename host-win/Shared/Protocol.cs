@@ -4,6 +4,7 @@
 // Wire format: [UInt32 big-endian payload length][UInt8 type][payload bytes].
 // Every integer and float32 is big-endian.
 
+using System.IO;
 using System.Buffers.Binary;
 using System.Text.Json.Serialization;
 
