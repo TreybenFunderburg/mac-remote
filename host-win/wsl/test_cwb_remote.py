@@ -310,7 +310,7 @@ class ActiveAccountTests(Fixture):
             out = cr.v_sessions_list({})
             s = next(x for x in out["claude"] if x["name"] == "rc")
             self.assertEqual(s["remoteControlUrl"], "https://claude.ai/code/session_01ABCDEFGHJKMNPQRS")
-            self.assertEqual((s["account"], s["accountId"]), ("Claude 2", "claude-2"))
+            self.assertEqual(s["accountId"], "claude-2")
         finally:
             os.remove(os.path.join(self.acct_dir, "sessions", f"{pid}.json"))
 

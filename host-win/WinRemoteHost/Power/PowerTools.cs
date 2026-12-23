@@ -578,11 +578,9 @@ sealed class PowerTools : IDisposable
             {
                 dir ??= hit.GetProperty("cwd").GetString();
                 name ??= hit.TryGetProperty("title", out var t) && t.GetString() is { } title ? TitleFor(title) : null;
-                // `claude --resume <id>` finds the transcript only under its own
-                // config dir: by default resume on the account that wrote it.
-                if (account is null && hit.TryGetProperty("account", out var a) && a.GetString() is { } label
-                    && _cfg.ClaudeRoots.Any(r => r.Label == label))
-                    account = label;
+                // No account named: cwb-remote starts it on the account in use
+                // now (the accounts helper's active one) and resumes a
+                // transcript written under another account by its path.
             }
         }
         name ??= "resume " + sid[..8];

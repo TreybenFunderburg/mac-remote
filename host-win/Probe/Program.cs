@@ -228,7 +228,8 @@ while (true)
             break;
         case MessageType.ActionCatalog or MessageType.StatusSnapshot or MessageType.ActionUpdate or MessageType.SessionList
             or MessageType.DisplayInfo or MessageType.AccountsSnapshot or MessageType.AccountsReply or MessageType.AccountsSwitch
-            or MessageType.AccountsSignIn or MessageType.AccountsAlert:
+            or MessageType.AccountsSignIn or MessageType.AccountsAlert or MessageType.AccountsBanner
+            or MessageType.AccountsRemoteLinks or MessageType.AccountsLog:
             if (controlScript is not null) controlScript.OnMessage(type, p);
             else if (type == MessageType.DisplayInfo) Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} displayInfo: {Encoding.UTF8.GetString(p)}");
             else Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {type}: {p.Length} bytes");

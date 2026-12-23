@@ -76,6 +76,18 @@ public enum MessageType : byte
     /// Worth a notification: {provider, kind: preArm|maxed|noTarget|switchSuggested|
     /// switchStarted|switchDone, message, account?, target?, targetLabel?}.
     AccountsAlert = 0x6C,
+    // Accounts, wave 3 (0x88-0x8F; host -> client 0x8C-0x8F).
+    /// Every live Claude session's Remote Control link and account:
+    /// {sessions: [{sessionId, name, status, account, accountLabel,
+    /// remoteControl, url}], accounts: [ids]}. Sent on change and on subscribe.
+    AccountsRemoteLinks = 0x8C,
+    /// The switch log (answer to op "log"): {entries: [{ts, provider, event?,
+    /// result?, session?, from?, to?, reason?, ...}]}, newest last.
+    AccountsLog = 0x8D,
+    /// One line for a banner on the phone after a switch: {provider, kind:
+    /// switched|autoSwitching|autoSwitched|switchedBack|switchFailed, to,
+    /// toLabel, from?, moved?, canUndo, undoUntil?, message}.
+    AccountsBanner = 0x8E,
 
     // host -> client
     /// The PC's monitors, sent after helloOK and after every switch:

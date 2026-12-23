@@ -262,8 +262,10 @@ sealed class Server
                 if (_active is { Ready: true } a) targets.Add(a);
             }
             foreach (var t in targets)
-                // Replies and alerts always; the page's data only while it is subscribed.
-                if (type is MessageType.AccountsReply or MessageType.AccountsAlert || t.AccountsSubscribed)
+                // Replies, alerts, switch banners and the log (asked for) always;
+                // the page's data only while it is subscribed.
+                if (type is MessageType.AccountsReply or MessageType.AccountsAlert or MessageType.AccountsBanner
+                        or MessageType.AccountsLog || t.AccountsSubscribed)
                     t.Enqueue(type, payload);
         };
         acc.Start();

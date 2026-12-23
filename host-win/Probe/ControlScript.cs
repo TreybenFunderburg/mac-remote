@@ -76,7 +76,7 @@ sealed class ControlScript(byte[] pairingKey, Func<MessageType, byte[], Task> se
                                       (e.TryGetProperty("needsConfirm", out var nc) ? $", needsConfirm {nc}" : "") +
                                       (e.TryGetProperty("error", out var er) ? $", error: {er.GetString()}" : ""));
                     break;
-                case MessageType.AccountsSwitch or MessageType.AccountsSignIn or MessageType.AccountsAlert:
+                case MessageType.AccountsSwitch or MessageType.AccountsSignIn or MessageType.AccountsAlert or MessageType.AccountsBanner:
                     Console.WriteLine($"{Now} {type}: {(e.TryGetProperty("state", out var stt) ? stt.ToString() : e.TryGetProperty("kind", out var k) ? k.ToString() : "")}");
                     break;
                 case MessageType.ActionUpdate:

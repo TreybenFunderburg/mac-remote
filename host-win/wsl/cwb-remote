@@ -321,16 +321,15 @@ def claude_roots():
     """[(label, realpath)] for every configured native root and pool profile."""
     roots = []
     seen = set()
-    # The accounts helper's names win, so the phone can match a session to
-    # its account card; its folders are listed even when the host config
-    # does not name them (accounts signed in from the phone).
-    acct_labels = {d: label for _, label, d in accounts_claude_dirs()}
     for r in CONFIG.get("claudeRoots", []):
         d = expand(r.get("dir", ""))
         if d in seen or not os.path.isdir(d) or not under(d, [HOME]):
             continue
         seen.add(d)
-        roots.append((str(acct_labels.get(d) or r.get("label") or os.path.basename(d))[:64], d))
+        roots.append((str(r.get("label") or os.path.basename(d))[:40], d))
+    # The accounts helper's folders too, even when the host config does not
+    # name them (accounts signed in from the phone). Sessions also carry the
+    # helper's account id (session_view), which the phone matches to a card.
     for _, label, d in accounts_claude_dirs():
         if d in seen or not os.path.isdir(d) or not under(d, [HOME]):
             continue

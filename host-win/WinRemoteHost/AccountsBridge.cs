@@ -19,11 +19,13 @@ namespace WinRemote;
 /// and is re-written with just those fields before the helper sees it. The
 /// log gets the op name only; a pasted sign-in code is never logged.
 ///
-/// forceMove ("Move anyway") stops a session in the middle of its turn and
-/// ends its background tasks, so it needs the same Face ID proof as the
-/// high-risk actions: the first request gets needsConfirm with a nonce, and
-/// the retry must carry HMAC(confirmKey, nonce, id, "accounts.forceMove",
-/// {provider, sessionId}) (see ConfirmProof).
+/// Account switches and forceMove need the same Face ID proof as the
+/// high-risk actions: switchAll, setActive, undoSwitch, answerSuggestion
+/// with accept=true (each moves sessions or new tabs to another account),
+/// and forceMove ("Move anyway": it stops a session in the middle of its
+/// turn). The first request gets needsConfirm with a nonce; the retry must
+/// carry HMAC(confirmKey, nonce, id, "accounts.<op>", params) (see
+/// ConfirmProof and ProofParams for each op's params).
 ///
 /// Every request that changes something (switchAll, forceMove, setActive ...)
 /// gets a line in the host's audit log (Audit): who, op, fields, and the
@@ -37,7 +39,7 @@ sealed partial class AccountsBridge : IDisposable
     public const int MaxHelperLine = 4 * 1024 * 1024;
     /// The action name the forceMove proof covers.
     public const string ForceMoveAction = "accounts.forceMove";
-    /// How long a forceMove nonce stays valid (tests shorten it).
+    /// How long a Face ID nonce stays valid (tests shorten it).
     internal static TimeSpan NonceLifetime = TimeSpan.FromSeconds(90);
     /// How long Dispose lets the helper finish on its own before it is killed.
     internal static TimeSpan ExitGrace = TimeSpan.FromSeconds(10);
@@ -52,6 +54,7 @@ sealed partial class AccountsBridge : IDisposable
     Process? _proc;
     StreamWriter? _stdin;
     byte[]? _lastSnapshot;
+    byte[]? _lastLinks;
     /// Requests sent to the helper whose answer is still to be audited, by id.
     readonly Dictionary<string, (string who, string op, Dictionary<string, object?> fields, long t0)> _audited = new();
     /// Ops that only read: not audited.
@@ -65,7 +68,7 @@ sealed partial class AccountsBridge : IDisposable
     public byte[]? LastSnapshot => Volatile.Read(ref _lastSnapshot);
     public bool Running { get { lock (_gate) return _stdin is not null; } }
 
-    /// `confirmKey` = ConfirmProof.DeriveKey(pairing key); without it forceMove is refused.
+    /// `confirmKey` = ConfirmProof.DeriveKey(pairing key); without it the ops that need Face ID are refused.
     public AccountsBridge(Options opt, Action<string> log, Func<ProcessStartInfo>? startInfo = null, byte[]? confirmKey = null)
     {
         _log = log;
@@ -140,6 +143,7 @@ sealed partial class AccountsBridge : IDisposable
         if (m is null) return;
         var (type, payload) = m.Value;
         if (type == MessageType.AccountsSnapshot) Volatile.Write(ref _lastSnapshot, payload);
+        if (type == MessageType.AccountsRemoteLinks) Volatile.Write(ref _lastLinks, payload);
         if (type == MessageType.AccountsReply) AuditReply(line);
         Outgoing?.Invoke(type, payload);
     }
@@ -158,6 +162,9 @@ sealed partial class AccountsBridge : IDisposable
             "switch" => MessageType.AccountsSwitch,
             "signIn" => MessageType.AccountsSignIn,
             "alert" => MessageType.AccountsAlert,
+            "remoteLinks" => MessageType.AccountsRemoteLinks,
+            "log" => MessageType.AccountsLog,
+            "banner" => MessageType.AccountsBanner,
             _ => null,
         };
         return mt is null ? null : (mt.Value, Encoding.UTF8.GetBytes(line));
@@ -184,6 +191,7 @@ sealed partial class AccountsBridge : IDisposable
                 if (payload.Length >= 1 && payload[0] == 1)
                 {
                     if (LastSnapshot is { } snap) reply(MessageType.AccountsSnapshot, snap);
+                    if (Volatile.Read(ref _lastLinks) is { } links) reply(MessageType.AccountsRemoteLinks, links);
                     else if (!Running) reply(MessageType.AccountsSnapshot, Unavailable("the accounts helper is starting or down"));
                     Send("{\"id\":\"subscribe\",\"op\":\"snapshot\"}");
                 }
@@ -197,7 +205,7 @@ sealed partial class AccountsBridge : IDisposable
                     break;
                 }
                 var fields = AuditFields(line);
-                if (op == "forceMove" && !CheckForceMoveProof(ref line, id, reply, who, fields)) break;
+                if (NeedsProof(op!, line) && !CheckProof(op!, ref line, id, reply, who, fields)) break;
                 _log($"[accounts] request {op}");
                 bool audited = !ReadOnlyOps.Contains(op!);
                 if (audited && id is not null)
@@ -236,19 +244,43 @@ sealed partial class AccountsBridge : IDisposable
         }
     }
 
-    // ---- Face ID proof for forceMove ----------------------------------------
+    // ---- Face ID proof for account switches and forceMove --------------------
+
+    /// Does this (validated) request need the Face ID proof?
+    public static bool NeedsProof(string op, string line)
+    {
+        if (op is "forceMove" or "switchAll" or "setActive" or "undoSwitch") return true;
+        if (op != "answerSuggestion") return false;
+        return JsonNode.Parse(line) is JsonObject o && o["accept"] is JsonValue v && v.TryGetValue<bool>(out var b) && b;
+    }
+
+    static string ProofSummary(string op) => op switch
+    {
+        "forceMove" => "Move anyway: the session stops in the middle of its turn, and its background tasks end.",
+        "setActive" => "New sessions start on this account.",
+        "undoSwitch" => "Every session moves back to the account it was on before.",
+        _ => "Every session moves to the other account as soon as it is idle.",
+    };
+
+    static string ProofName(string op) => op switch
+    {
+        "forceMove" => "Move anyway",
+        "setActive" => "Changing the account",
+        "undoSwitch" => "Switching back",
+        _ => "Switching accounts",
+    };
 
     /// False = answered here (needsConfirm or refused); true = proof checked,
     /// `line` re-written without nonce and proof.
-    bool CheckForceMoveProof(ref string line, string? id, Action<MessageType, byte[]> reply, string who = "phone",
+    bool CheckProof(string op, ref string line, string? id, Action<MessageType, byte[]> reply, string who = "phone",
         Dictionary<string, object?>? fields = null)
     {
         var o = (JsonObject)JsonNode.Parse(line)!;
         string? nonceHex = (string?)o["nonce"], proofHex = (string?)o["proof"];
         o.Remove("nonce"); o.Remove("proof");
-        if (_confirmKey is null) { reply(MessageType.AccountsReply, ErrorReply(id, "forceMove", "Move anyway needs Face ID, and this host has no confirm key")); return false; }
-        if (id is null) { reply(MessageType.AccountsReply, ErrorReply(null, "forceMove", "Move anyway needs a request id")); return false; }
-        var canonical = ForceMoveParams(o);
+        if (_confirmKey is null) { reply(MessageType.AccountsReply, ErrorReply(id, op, $"{ProofName(op)} needs Face ID, and this host has no confirm key")); return false; }
+        if (id is null) { reply(MessageType.AccountsReply, ErrorReply(null, op, $"{ProofName(op)} needs a request id")); return false; }
+        var canonical = ProofParams(op, o);
         string paramsKey = string.Join("\n", canonical.Select(kv => kv.Key + "=" + kv.Value));
         if (proofHex is null)
         {
@@ -261,9 +293,9 @@ sealed partial class AccountsBridge : IDisposable
             }
             reply(MessageType.AccountsReply, Encoding.UTF8.GetBytes(new JsonObject
             {
-                ["type"] = "reply", ["id"] = id, ["op"] = "forceMove", ["ok"] = false, ["needsConfirm"] = true,
+                ["type"] = "reply", ["id"] = id, ["op"] = op, ["ok"] = false, ["needsConfirm"] = true,
                 ["nonce"] = Convert.ToHexStringLower(nonce),
-                ["summary"] = "Move anyway: the session stops in the middle of its turn, and its background tasks end.",
+                ["summary"] = ProofSummary(op),
             }.ToJsonString()));
             return false;
         }
@@ -275,12 +307,12 @@ sealed partial class AccountsBridge : IDisposable
         catch (FormatException) { proof = []; given = []; }
         bool ok = found && pending.until > DateTime.UtcNow && pending.paramsKey == paramsKey
                   && CryptographicOperations.FixedTimeEquals(given, pending.nonce)
-                  && ConfirmProof.Verify(_confirmKey, pending.nonce, id, ForceMoveAction, canonical, proof);
+                  && ConfirmProof.Verify(_confirmKey, pending.nonce, id, "accounts." + op, canonical, proof);
         if (!ok)
         {
-            _log("[accounts] forceMove: Face ID proof refused");
-            AuditWrite(who, id, "forceMove", fields ?? new(), "refused", found ? "bad or expired proof" : "no confirmation pending");
-            reply(MessageType.AccountsReply, ErrorReply(id, "forceMove", found ? "confirmation refused (bad or expired proof)" : "no confirmation pending for this id"));
+            _log($"[accounts] {op}: Face ID proof refused");
+            AuditWrite(who, id, op, fields ?? new(), "refused", found ? "bad or expired proof" : "no confirmation pending");
+            reply(MessageType.AccountsReply, ErrorReply(id, op, found ? "confirmation refused (bad or expired proof)" : "no confirmation pending for this id"));
             return false;
         }
         line = o.ToJsonString();
@@ -335,11 +367,23 @@ sealed partial class AccountsBridge : IDisposable
     }
 
     /// The params the forceMove proof covers.
-    public static SortedDictionary<string, string> ForceMoveParams(JsonObject o) => new(StringComparer.Ordinal)
+    public static SortedDictionary<string, string> ForceMoveParams(JsonObject o) => ProofParams("forceMove", o);
+
+    /// The params each op's proof covers: always the provider, plus
+    /// forceMove: sessionId; switchAll: target ("" = the best account);
+    /// setActive: account; answerSuggestion: accept ("true").
+    public static SortedDictionary<string, string> ProofParams(string op, JsonObject o)
     {
-        ["provider"] = (string?)o["provider"] ?? "",
-        ["sessionId"] = (string?)o["sessionId"] ?? "",
-    };
+        var d = new SortedDictionary<string, string>(StringComparer.Ordinal) { ["provider"] = (string?)o["provider"] ?? "" };
+        switch (op)
+        {
+            case "forceMove": d["sessionId"] = (string?)o["sessionId"] ?? ""; break;
+            case "switchAll": d["target"] = (string?)o["target"] ?? ""; break;
+            case "setActive": d["account"] = (string?)o["account"] ?? ""; break;
+            case "answerSuggestion": d["accept"] = "true"; break;
+        }
+        return d;
+    }
 
     /// Pending forceMove confirmations (tests).
     internal int PendingConfirms { get { lock (_confirms) return _confirms.Count; } }
@@ -352,29 +396,34 @@ sealed partial class AccountsBridge : IDisposable
     [GeneratedRegex("^[0-9a-f]{1,32}$")] private static partial Regex SignInId();
     [GeneratedRegex("^[0-9a-f]{64}$")] private static partial Regex Hex32();
 
-    enum F { Provider, Account, Target, Accept, SessionId, Mode, Threshold, PreArm, Label, SignInId, N, Nonce, Proof }
+    enum F { Provider, Account, Target, Accept, SessionId, Mode, Threshold, PreArm, Label, SignInId, N, Nonce, Proof, IdleWait, Order }
 
     static readonly Dictionary<string, (F[] required, F[] optional)> Ops = new()
     {
         ["snapshot"] = ([], []),
         ["refresh"] = ([], []),
-        ["setActive"] = ([F.Provider, F.Account], []),
-        ["switchAll"] = ([F.Provider], [F.Target]),
-        ["answerSuggestion"] = ([F.Provider, F.Accept], []),
+        ["setActive"] = ([F.Provider, F.Account], [F.Nonce, F.Proof]),
+        ["switchAll"] = ([F.Provider], [F.Target, F.Nonce, F.Proof]),
+        ["answerSuggestion"] = ([F.Provider, F.Accept], [F.Nonce, F.Proof]),
         ["cancelSwitch"] = ([F.Provider], []),
         ["forceMove"] = ([F.Provider, F.SessionId], [F.Nonce, F.Proof]),
-        ["setAutoSwitch"] = ([F.Provider], [F.Mode, F.Threshold, F.PreArm]),
+        ["undoSwitch"] = ([F.Provider], [F.Nonce, F.Proof]),
+        ["setAutoSwitch"] = ([F.Provider], [F.Mode, F.Threshold, F.PreArm, F.IdleWait]),
+        ["setOrder"] = ([F.Provider, F.Order], []),
+        ["prearm"] = ([F.Provider, F.Account], []),
         ["rename"] = ([F.Provider, F.Account, F.Label], []),
         ["signIn"] = ([F.Provider, F.Account], []),
         ["signInCancel"] = ([F.SignInId], []),
         ["moves"] = ([], [F.N]),
+        ["log"] = ([], [F.N]),
     };
 
     static string Key(F f) => f switch
     {
         F.Provider => "provider", F.Account => "account", F.Target => "target", F.Accept => "accept",
         F.SessionId => "sessionId", F.Mode => "mode", F.Threshold => "threshold", F.PreArm => "preArm",
-        F.Label => "label", F.SignInId => "signInId", F.N => "n", F.Nonce => "nonce", F.Proof => "proof", _ => throw new ArgumentOutOfRangeException(nameof(f)),
+        F.Label => "label", F.SignInId => "signInId", F.N => "n", F.Nonce => "nonce", F.Proof => "proof",
+        F.IdleWait => "idleWaitMinutes", F.Order => "order", _ => throw new ArgumentOutOfRangeException(nameof(f)),
     };
 
     static bool Str(JsonNode? n, out string s)
@@ -428,6 +477,20 @@ sealed partial class AccountsBridge : IDisposable
             case F.Nonce or F.Proof:
                 if (!Str(n, out var h) || !Hex32().IsMatch(h)) return $"{key} must be 64 lowercase hex digits";
                 outObj[key] = h; return null;
+            case F.IdleWait:
+                if (!Int(n, 1, 60, out var w)) return "idleWaitMinutes must be a whole number from 1 to 60";
+                outObj[key] = w; return null;
+            case F.Order:
+                if (n is not JsonArray arr || arr.Count is 0 or > 32) return "order must list 1-32 account ids";
+                var ids = new JsonArray();
+                var seen = new HashSet<string>();
+                foreach (var item in arr)
+                {
+                    if (!Str(item, out var oid) || !AccountId().IsMatch(oid)) return "order must list account ids";
+                    if (!seen.Add(oid)) return "order lists an account twice";
+                    ids.Add(oid);
+                }
+                outObj[key] = ids; return null;
         }
         return "unknown field";
     }
@@ -470,7 +533,7 @@ sealed partial class AccountsBridge : IDisposable
         }
         foreach (var kv in o)
             if (!allowed.Contains(kv.Key)) { error = $"unexpected field {kv.Key}"; return false; }
-        if (opName == "switchAll") outObj["initiator"] = "phone";
+        if (opName is "switchAll" or "undoSwitch") outObj["initiator"] = "phone";
         line = outObj.ToJsonString();
         return true;
     }

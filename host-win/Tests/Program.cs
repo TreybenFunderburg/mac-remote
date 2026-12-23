@@ -197,6 +197,27 @@ Console.WriteLine("Accounts requests (host is the gatekeeper)");
     Check("helper hello and junk dropped", AccountsBridge.MapHelperLine("""{"type":"hello"}""") is null && AccountsBridge.MapHelperLine("junk") is null);
     Check("message ids", (byte)MessageType.AccountsSubscribe == 0x60 && (byte)MessageType.AccountsSignInInput == 0x62 &&
         (byte)MessageType.AccountsSnapshot == 0x68 && (byte)MessageType.AccountsAlert == 0x6C);
+    Check("helper remoteLinks/log/banner -> 0x8C/0x8D/0x8E",
+        AccountsBridge.MapHelperLine("""{"type":"remoteLinks","sessions":[]}""")?.type == MessageType.AccountsRemoteLinks &&
+        AccountsBridge.MapHelperLine("""{"type":"log","entries":[]}""")?.type == MessageType.AccountsLog &&
+        AccountsBridge.MapHelperLine("""{"type":"banner","kind":"switched"}""")?.type == MessageType.AccountsBanner);
+    Check("wave 3 ids", (byte)MessageType.AccountsRemoteLinks == 0x8C && (byte)MessageType.AccountsLog == 0x8D && (byte)MessageType.AccountsBanner == 0x8E);
+    var ord = V("""{"op":"setOrder","provider":"claude","order":["claude-3","claude-1"]}""");
+    Check("setOrder accepted", ord.ok && ord.line.Contains("[\"claude-3\",\"claude-1\"]"), ord.line + ord.err);
+    Check("setOrder with a repeated id refused", !V("""{"op":"setOrder","provider":"claude","order":["claude-3","claude-3"]}""").ok);
+    Check("setOrder with a path refused", !V("""{"op":"setOrder","provider":"claude","order":["../x"]}""").ok);
+    Check("setOrder empty or not a list refused", !V("""{"op":"setOrder","provider":"claude","order":[]}""").ok &&
+        !V("""{"op":"setOrder","provider":"claude","order":"claude-1"}""").ok);
+    Check("idle wait 10 accepted, 0 and 61 refused", V("""{"op":"setAutoSwitch","provider":"claude","idleWaitMinutes":10}""").ok &&
+        !V("""{"op":"setAutoSwitch","provider":"claude","idleWaitMinutes":0}""").ok &&
+        !V("""{"op":"setAutoSwitch","provider":"claude","idleWaitMinutes":61}""").ok);
+    var undo = V("""{"op":"undoSwitch","provider":"claude"}""");
+    Check("undoSwitch accepted with initiator phone", undo.ok && undo.line.Contains("\"initiator\":\"phone\""), undo.line);
+    Check("log and prearm accepted", V("""{"op":"log","n":100}""").ok && V("""{"op":"prearm","provider":"claude","account":"claude-2"}""").ok);
+    Check("which ops need Face ID", AccountsBridge.NeedsProof("switchAll", "{}") && AccountsBridge.NeedsProof("setActive", "{}") &&
+        AccountsBridge.NeedsProof("undoSwitch", "{}") && AccountsBridge.NeedsProof("answerSuggestion", """{"accept":true}""") &&
+        !AccountsBridge.NeedsProof("answerSuggestion", """{"accept":false}""") && !AccountsBridge.NeedsProof("setOrder", "{}") &&
+        !AccountsBridge.NeedsProof("cancelSwitch", "{}"));
 }
 
 Console.WriteLine("Accounts: Move anyway needs the Face ID proof");
@@ -238,7 +259,7 @@ Console.WriteLine("Accounts: Move anyway needs the Face ID proof");
         Check("malformed proof refused by validation", Last().Contains("64 lowercase hex"), Last());
         Req($$"""{"op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
         Check("forceMove without an id refused", Last().Contains("needs a request id"), Last());
-        Req("""{"id":"x9","op":"setActive","provider":"claude","account":"claude-2","proof":"00"}""");
+        Req("""{"id":"x9","op":"rename","provider":"claude","account":"claude-2","label":"x","proof":"00"}""");
         Check("proof field refused on other ops", Last().Contains("unexpected field proof"), Last());
         var oldLife = AccountsBridge.NonceLifetime;
         AccountsBridge.NonceLifetime = TimeSpan.FromMilliseconds(1);
@@ -255,6 +276,50 @@ Console.WriteLine("Accounts: Move anyway needs the Face ID proof");
     noKey.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes($$"""{"id":"k1","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}"""),
         (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)));
     Check("no confirm key: forceMove refused", Last().Contains("no confirm key"), Last());
+    noKey.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes("""{"id":"k2","op":"switchAll","provider":"claude"}"""),
+        (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)));
+    Check("no confirm key: switchAll refused", Last().Contains("no confirm key"), Last());
+}
+
+Console.WriteLine("Accounts: switching accounts needs the Face ID proof");
+{
+    var ck = ConfirmProof.DeriveKey(Enumerable.Range(9, 32).Select(i => (byte)i).ToArray());
+    using var bridge = new AccountsBridge(new AccountsBridge.Options("none", "/none", null), _ => { },
+        () => throw new InvalidOperationException("not started in this test"), confirmKey: ck);
+    var got = new List<string>();
+    void Req(string json) => bridge.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes(json), (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)));
+    string Nonce() { using var d = System.Text.Json.JsonDocument.Parse(got[^1]); return d.RootElement.TryGetProperty("nonce", out var n) ? n.GetString()! : ""; }
+    string P(string id, string nonce, string op, params (string k, string v)[] kv)
+    {
+        var canon = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (k, v) in kv) canon[k] = v;
+        return Convert.ToHexStringLower(ConfirmProof.Compute(ck, Convert.FromHexString(nonce), id, "accounts." + op, canon));
+    }
+    Req("""{"id":"s1","op":"switchAll","provider":"claude","target":"claude-2"}""");
+    var n1 = Nonce();
+    Check("switchAll without proof gets needsConfirm", n1.Length == 64 && got[^1].Contains("needsConfirm"), got[^1]);
+    Req($$"""{"id":"s1","op":"switchAll","provider":"claude","target":"claude-3","nonce":"{{n1}}","proof":"{{P("s1", n1, "switchAll", ("provider", "claude"), ("target", "claude-3"))}}"}""");
+    Check("switchAll proof bound to the target: another target refused", got[^1].Contains("confirmation refused"), got[^1]);
+    Req("""{"id":"s2","op":"switchAll","provider":"claude"}""");
+    var n2 = Nonce();
+    Req($$"""{"id":"s2","op":"switchAll","provider":"claude","nonce":"{{n2}}","proof":"{{P("s2", n2, "switchAll", ("provider", "claude"), ("target", ""))}}"}""");
+    Check("switchAll to the best account with a good proof passes", got[^1].Contains("not running"), got[^1]);
+    Req("""{"id":"u1","op":"undoSwitch","provider":"claude"}""");
+    var n3 = Nonce();
+    Req($$"""{"id":"u1","op":"undoSwitch","provider":"claude","nonce":"{{n3}}","proof":"{{P("u1", n3, "undoSwitch", ("provider", "claude"))}}"}""");
+    Check("undoSwitch with a good proof passes", got[^1].Contains("not running"), got[^1]);
+    Req("""{"id":"q1","op":"answerSuggestion","provider":"claude","accept":true}""");
+    var n4 = Nonce();
+    Req($$"""{"id":"q1","op":"answerSuggestion","provider":"claude","accept":true,"nonce":"{{n4}}","proof":"{{P("q1", n4, "answerSuggestion", ("provider", "claude"), ("accept", "true"))}}"}""");
+    Check("accepting a suggestion with a good proof passes", got[^1].Contains("not running"), got[^1]);
+    Req("""{"id":"q2","op":"answerSuggestion","provider":"claude","accept":false}""");
+    Check("declining a suggestion needs no proof", got[^1].Contains("not running") && !got[^1].Contains("needsConfirm"), got[^1]);
+    Req("""{"id":"a1","op":"setActive","provider":"claude","account":"claude-4"}""");
+    var n5 = Nonce();
+    Req($$"""{"id":"a1","op":"setActive","provider":"claude","account":"claude-4","nonce":"{{n5}}","proof":"{{P("a1", n5, "setActive", ("provider", "claude"), ("account", "claude-4"))}}"}""");
+    Check("setActive with a good proof passes", got[^1].Contains("not running"), got[^1]);
+    Req("""{"id":"o1","op":"setOrder","provider":"claude","order":["claude-2"]}""");
+    Check("setOrder needs no proof", got[^1].Contains("not running"), got[^1]);
 }
 
 Console.WriteLine("Accounts requests go in the host's audit log");
@@ -276,6 +341,13 @@ Console.WriteLine("Accounts requests go in the host's audit log");
         void Req(string json) => bridge.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes(json), (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)), "test phone");
         const string sid = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
         Req("""{"id":"a1","op":"switchAll","provider":"claude","target":"claude-2"}""");
+        using (var d = System.Text.Json.JsonDocument.Parse(got[^1]))
+        {
+            var nonce = d.RootElement.GetProperty("nonce").GetString()!;
+            var canon = new SortedDictionary<string, string>(StringComparer.Ordinal) { ["provider"] = "claude", ["target"] = "claude-2" };
+            var proof = Convert.ToHexStringLower(ConfirmProof.Compute(ck, Convert.FromHexString(nonce), "a1", "accounts.switchAll", canon));
+            Req($$"""{"id":"a1","op":"switchAll","provider":"claude","target":"claude-2","nonce":"{{nonce}}","proof":"{{proof}}"}""");
+        }
         Req("""{"id":"a2","op":"refresh"}""");
         Req("""{"id":"a3","op":"setActive","provider":"claude","account":"Bad Id"}""");
         Req($$"""{"id":"a4","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");

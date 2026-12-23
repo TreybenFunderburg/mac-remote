@@ -13,6 +13,11 @@ It does four things:
    "Switch all now"), every session moves to the next best account and
    continues the same conversation, with Remote Control back on.
 4. **Sign in from the phone.** Each account is signed in once, from the phone.
+   The phone shows the sign-in link (Open, Copy, Share: whoever owns that
+   account can approve it) and a field for the code. While the link is
+   shown, the helper checks the account's status every 5 seconds, so a
+   sign-in finished anywhere flips the row to Signed in by itself. Nothing
+   opens on the PC. A login that ends within 10 days gets a warning.
 
 ## Why not just run /login in every session?
 
@@ -46,12 +51,34 @@ conversation and Remote Control both carry on. Each session is down about
    Model and permission mode come from the transcript (the latest values).
 5. Check that the session is back within 30 seconds. If it is not, start it
    again on the old account and report the failure.
+6. Verify it, and show each check on the phone: **process** up (the
+   registry record with the same conversation id), **transcript** growing
+   (the continue prompt was written), and **Remote Control** registered (a
+   `bridgeSessionId` within `remoteControlSeconds`, default 45). If Remote
+   Control did not come back, the helper types `/remote-control <name>` once,
+   only into an idle session with no Remote Control (typing it into a
+   connected session would open its menu). The moved row then carries the
+   session's link, `https://claude.ai/code/<bridgeSessionId>`.
 
-Where it starts again:
+Where it starts again (always the same tab):
 
 - **tmux:** the same pane (typed into the shell that is left, or respawned).
-- **Windows Terminal:** a new tab in the same window, with the same title and
-  folder. The old tab keeps its shell prompt.
+- **Tab started by CWB Remote** (`cwb-remote launch`) or already moved
+  once: a hand-off. The helper writes `<stateDir>/keepers/<pid>.json`
+  naming the next launch script, then stops the session; the process that
+  started it (cwb-remote or the tab keeper) runs that script in the same
+  tab. The file is used once, must be under 5 minutes old, and must name a
+  script in `<stateDir>/launch/` owned by you and writable only by you.
+- **Any other tab** (a shell in Windows Terminal): the tab keeper adopts it.
+  The tab's shell is paused (SIGSTOP), the session is stopped, and a
+  detached keeper (`cwb-accounts keep`) opens the same terminal and runs
+  the new session in its own pseudo-terminal, passing keys, output and
+  window size through. When the session ends for good, the keeper restores
+  the terminal and resumes the shell (SIGCONT), so the tab is as it was. If
+  the move fails, the shell is resumed at once. (The kernel refuses typed
+  input injection, so the keeper is the only same-tab way.)
+- `"launcher": {"sameTab": false}` goes back to a new Windows Terminal tab
+  in the same window.
 
 The continue prompt says which account it moved from and why. It tells
 Claude to redo the last step if the turn stopped on the usage limit. It also
@@ -64,11 +91,34 @@ reads the whole conversation again (the prompt cache is per account). The
 Remote Control session is new: it shows up under the new account in the
 Claude app.
 
-A session that is still busy after 20 minutes is reported as **still busy**.
-It is never stopped unless you tap **Move anyway**. Move anyway needs Face ID:
-the PC first answers `needsConfirm` with a nonce, and the phone sends the
-request again with a proof over `accounts.forceMove`, `provider` and
-`sessionId` (the same proof as the PC's high-risk actions).
+A session that is still busy after the idle wait (`idleWaitMinutes`,
+default 10, set on the phone) is shown as **still busy**: the rest move, and
+it keeps being checked and moves by itself when its turn ends. After
+`busyRetryMinutes` (default 120) it is left on the old account and reported.
+It is never stopped unless you tap **Move anyway**.
+
+Face ID: switching all, accepting a suggestion, Undo, changing the active
+account and Move anyway need it. The PC first answers `needsConfirm` with a
+nonce, and the phone sends the request again with a proof over
+`accounts.<op>` and its params (the same proof as the PC's high-risk
+actions): `provider` always, plus `target` ("" = best) for switchAll,
+`account` for setActive, `accept` ("true") for answerSuggestion and
+`sessionId` for forceMove.
+
+**Pre-arm before the cutover:** before any session stops, the target
+account's sign-in is checked with one tiny prompt (`claude -p` under its
+folder, Haiku, no tools, no transcript; `prearmProbe`: message, status or
+off). If it fails, nothing moves; an automatic switch tries the next
+account with room instead. A good check is reused for 30 minutes; a failed
+account is skipped for 30 minutes.
+
+**Undo:** for `undoMinutes` (default 120) after a switch, the phone's banner
+and the Usage page offer **Switch back**: a normal switch to the account it
+came from. An undo cannot be undone again.
+
+**Log:** `moves.jsonl` holds every switch (`switchStart`, `switchEnd`) and
+every move with its checks. The phone's log sheet asks for the last 100
+lines (op `log`).
 
 Each move runs in its own process (`cwb-accounts move-one`, a new session
 that ignores hang-ups). If the helper or the Windows host stops during a
@@ -94,8 +144,10 @@ The helper checks usage every 60 seconds and live sessions every 5 seconds.
   - `auto`: it starts at once.
   - `off`: notify only.
 - **Best account:** signed in, not maxed, nobody else on it, at least 10%
-  left. Among accounts within 15 points of the most headroom, the one whose
-  weekly window resets soonest wins.
+  left, and its pre-arm did not just fail. The one with the most room
+  (100 minus the fuller of its 5-hour and weekly windows) wins. Among
+  accounts within 5 points of that, the order you dragged on the phone
+  decides, then the soonest weekly reset.
 - After a switch it waits 5 minutes before it checks again.
 
 ## Codex
@@ -191,35 +243,60 @@ them on.
 | `~/.local/state/cwb-remote/state.json` | Active account per tool, last use, alerts already sent |
 | `~/.local/state/cwb-remote/moves.jsonl` | Every move and every active-account change: time, session name, from, to, result, seconds |
 | `~/.local/state/cwb-remote/launch/*.sh` | The relaunch scripts (no secrets; removed after a day) |
+| `~/.local/state/cwb-remote/keepers/` | Hand-off files (`<pid>.json`), keeper info (`<pid>.info`) and `keeper.log` |
+| `~/.local/state/cwb-remote/no-open/` | Do-nothing stand-ins for browser openers, first on PATH for sign-in and pre-arm, so nothing opens on the PC |
 
 `./cwb-accounts moves -n 20` prints the last moves. `./cwb-accounts snapshot`
 prints the Usage page data once. `./cwb-accounts switch-all --provider claude
 --yes` switches from a terminal.
 
-## Messages (0x60-0x6F)
+## New tabs start on the active account
+
+`cwb-remote launch` with no account named uses the active Claude account
+(the helper's `state.json` and `accounts.json`). A resume of a transcript
+written under another account passes the transcript's path to `--resume`.
+The Resume button no longer picks the account that wrote it. The session
+list carries each session's `accountId` and `remoteControlUrl`.
+
+## Remote Control and the Claude app
+
+The Claude app lists a Remote Control session only while it is signed in to
+the account that session runs on. The app has one account signed in at a
+time. CWB Remote's **Remote Control** list shows every session's link and
+names its account, so you know which account the Claude app needs. The
+link opens in the Claude app or claude.ai.
+
+## Messages (0x60-0x6F, 0x8C-0x8E)
 
 | Id | Direction | Payload |
 |---|---|---|
 | 0x60 `accountsSubscribe` | phone to PC | `[u8 on]` |
-| 0x61 `accountsRequest` | phone to PC | `{id, op, ...}`. The `op` is one of `snapshot`, `refresh`, `setActive{provider,account}`, `switchAll{provider,target?}`, `answerSuggestion{provider,accept}`, `cancelSwitch{provider}`, `forceMove{provider,sessionId}`, `setAutoSwitch{provider,mode?,threshold?,preArm?}`, `rename{provider,account,label}`, `signIn{provider,account}`, `signInCancel{signInId}` or `moves{n?}`. |
+| 0x61 `accountsRequest` | phone to PC | `{id, op, ...}`. The `op` is one of `snapshot`, `refresh`, `setActive{provider,account}`, `switchAll{provider,target?}`, `answerSuggestion{provider,accept}`, `cancelSwitch{provider}`, `forceMove{provider,sessionId}`, `setAutoSwitch{provider,mode?,threshold?,preArm?,idleWaitMinutes?}`, `setOrder{provider,order[]}`, `undoSwitch{provider}`, `prearm{provider,account}`, `rename{provider,account,label}`, `signIn{provider,account}`, `signInCancel{signInId}`, `moves{n?}` or `log{n?}`. |
 | 0x62 `accountsSignInInput` | phone to PC | `{signInId, text}` |
 | 0x68 `accountsSnapshot` | PC to phone | `{v, claude:{active, autoSwitch, threshold, preArm, best, next, nextBack, accounts[], attention, sessions, usageSource}, codex:{...}, switch:{claude, codex}, suggestions, signIns[]}`, or `{available:false, error}` when the host has no helper |
-| 0x69 `accountsReply` | PC to phone | `{id, op, ok, result?, error?}`; for a first `forceMove`: `{ok:false, needsConfirm:true, nonce, summary}` |
-| 0x6A `accountsSwitch` | PC to phone | `{provider, state, to, toLabel, counts, sessions[{name, from, state, note}]}` |
+| 0x69 `accountsReply` | PC to phone | `{id, op, ok, result?, error?}`; for a first op that needs Face ID: `{ok:false, needsConfirm:true, nonce, summary}` |
+| 0x6A `accountsSwitch` | PC to phone | `{provider, state (checking, running, done, partial, failed, cancelled), to, toLabel, previous, prearm, undo, counts, sessions[{name, from, state, note, checks{process, transcript, remoteControl}, remoteControlUrl, account}]}` |
 | 0x6B `accountsSignIn` | PC to phone | `{signInId, provider, account, label, state, url?, code?, needsInput, expiresAt, error?}` |
-| 0x6C `accountsAlert` | PC to phone | `{provider, kind, message, target?, targetLabel?}`. The `kind` is `preArm`, `maxed`, `noTarget`, `switchSuggested`, `switchStarted` or `switchDone`. |
+| 0x6C `accountsAlert` | PC to phone | `{provider, kind, message, target?, targetLabel?}`. The `kind` is `preArm`, `maxed`, `noTarget`, `switchSuggested`, `switchStarted`, `switchDone` or `loginExpiring` (10 days ahead). |
+| 0x8C `accountsRemoteLinks` | PC to phone | `{sessions[{sessionId, name, status, account, accountLabel, remoteControl, url}], accounts[]}`, on change and on subscribe |
+| 0x8D `accountsLog` | PC to phone | `{entries[...]}`: the last lines of `moves.jsonl` (answer to `log`) |
+| 0x8E `accountsBanner` | PC to phone | `{provider, kind (switched, autoSwitching, autoSwitched, switchedBack, switchFailed), to, toLabel, from?, moved?, canUndo, undoUntil?, message}` |
 
 An account card holds `id`, `label`, `kind` (native, pool or codex),
 `signedIn`, `status`, `plan`, `windows[{key, label, pct, resetsAt}]`,
 `sessions`, `headroom` and `maxed`. It also holds `eligible`, `reason`,
 `chip` (active, free, maxed, inUse, needsSignIn, stale, low or excluded),
-`active`, `best`, `backAt`, `loginExpiresAt` and `remoteControl`. The Swift
-models are in `shared/Protocol.swift`.
+`active`, `best`, `backAt`, `loginExpiresAt`, `loginWarn` (ends within 10
+days), `hasRoom`, `rank` (place in the dragged order) and `remoteControl`.
+A provider also holds `order`, `idleWaitMinutes`, `prearm` (the next
+account's last sign-in check), `lastSwitch{from, to, moved, canUndo,
+undoUntil}` and `loginWarnings`. The Swift models are in
+`shared/Protocol.swift`.
 
 ## Tests
 
 ```sh
-python3 -m unittest discover -s host-win/wsl/tests -v     # 35 tests, throwaway HOME, fake claude/codex/ccpool
+python3 -m unittest discover -s host-win/wsl/tests -v     # throwaway HOME, fake claude/codex/ccpool
 ```
 
 On Windows, `dotnet run --project Tests -c Release` covers the host's
@@ -229,11 +306,8 @@ the helper for real through `wsl.exe`.
 
 ## Not done yet
 
-- **No live test with real accounts.** This needs the owner and two signed-in
-  folders. Still unconfirmed:
-  - that `--remote-control` on a resumed session brings Remote Control back
-    with no one typing `/remote-control`;
-  - the real downtime with MCP servers.
+- **No live test across two real accounts.** This needs a second signed-in
+  folder. Still unconfirmed: the real downtime with MCP servers.
 - Pool-only accounts (no config folder) move through
   `ccpool use <id> -- --resume ...`. They have no Remote Control: a pool
   token cannot do it.
