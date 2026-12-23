@@ -42,10 +42,10 @@ out=./.dd/testflight
 rm -rf "$out"
 mkdir -p "$out"
 
-echo "== archive (Release, Apple Distribution)"
+echo "== archive (Release; automatic signing, the export re-signs for App Store)"
 xcodebuild archive -project MacRemote.xcodeproj -scheme MacRemote -configuration Release \
   -destination generic/platform=iOS -derivedDataPath ./.dd -archivePath "$out/MacRemote.xcarchive" \
-  -xcconfig Local.xcconfig CODE_SIGN_IDENTITY="Apple Distribution" "${auth[@]}" -quiet
+  -xcconfig Local.xcconfig "${auth[@]}" -quiet
 
 opts="$out/ExportOptions.plist"
 cp ExportOptions-AppStore.plist "$opts"
