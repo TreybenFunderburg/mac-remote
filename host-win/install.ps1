@@ -12,15 +12,35 @@ Installs WinRemoteHost for the signed-in user.
 4. Adds the inbound firewall rule "WinRemoteHost-Tailscale-In": TCP to the host's
    port, for WinRemoteHost.exe only, from Tailscale addresses only
    (100.64.0.0/10 and fd7a:115c:a1e0::/48).
-5. Starts the task (unless -NoStart).
+5. Secure desktop (lock screen, UAC, Ctrl+Alt+Del; skip with -NoSecureDesktop):
+   a. stops the "WinRemoteSecure" service if it is installed;
+   b. makes %ProgramData%\WinRemoteHost owned by Administrators, full control for
+      SYSTEM and Administrators, read-only for Users (one someone else made
+      first is moved aside);
+   c. copies the build to %ProgramFiles%\WinRemoteHost\secure (only
+      administrators can change files there; the service runs them as SYSTEM);
+   d. copies this user's pairing identity for the helper to
+      %ProgramData%\WinRemoteHost\secure (SYSTEM and Administrators only);
+   e. creates or updates the service: LocalSystem, Automatic (starts at boot,
+      before anyone signs in), restarted if it fails;
+   f. sets the policy value SoftwareSASGeneration (HKLM\SOFTWARE\Microsoft\
+      Windows\CurrentVersion\Policies\System) so services may send
+      Ctrl+Alt+Del, and only that value; the old value is recorded for
+      uninstall.ps1;
+   g. -SignInScreen only: lets the helper serve the sign-in screen after a
+      reboot, before anyone signs in (same port, same Tailscale-only firewall
+      scope, for the Program Files copy of WinRemoteHost.exe). Off by default:
+      without it the helper never listens on the network.
+6. Starts the task and the service (unless -NoStart).
 
-Steps 3-5 need administrator rights. Run from a normal PowerShell: Windows asks
+Steps 3-6 need administrator rights. Run from a normal PowerShell: Windows asks
 once (UAC) and only those steps run elevated. Running it again is safe: every
 step replaces what an earlier run made. -WhatIf shows every step and changes nothing.
 
 Build first, from host-win:
   dotnet publish WinRemoteHost -c Release -o publish
   dotnet publish WinRemoteTray -c Release -o publish
+  dotnet publish WinRemoteSvc -c Release -o publish
 
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf
@@ -36,6 +56,10 @@ param(
     # The account the task runs as; defaults to whoever runs this script.
     [string]$User = "$env:USERDOMAIN\$env:USERNAME",
     [switch]$NoStart,
+    # Leave out the secure-desktop service (lock screen and UAC unreachable).
+    [switch]$NoSecureDesktop,
+    # Let the helper serve the sign-in screen after a reboot (see 5g).
+    [switch]$SignInScreen,
     # Internal: set by the script itself for the elevated half.
     [switch]$ElevatedPart,
     [string]$AppDir,
@@ -63,6 +87,17 @@ $TaskName = 'WinRemoteHost'
 $RuleName = 'WinRemoteHost-Tailscale-In'
 $TailscaleRanges = @('100.64.0.0/10', 'fd7a:115c:a1e0::/48')
 $DefaultPort = 7788
+
+$ServiceName = 'WinRemoteSecure'
+$SecureDir = Join-Path $env:ProgramFiles 'WinRemoteHost\secure'
+$DataDir = Join-Path $env:ProgramData 'WinRemoteHost'
+$DataSecureDir = Join-Path $DataDir 'secure'
+$SasKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$SasName = 'SoftwareSASGeneration'
+$SasRecord = Join-Path $DataDir 'sas-policy-before.txt'
+$SignInRuleName = 'WinRemoteSecure-Tailscale-In'
+# Owner Administrators; SYSTEM and Administrators full control; Users read; not inherited.
+$DataDirSddl = 'O:BAG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)'
 
 function Step {
     # One change, shown by -WhatIf instead of done.
@@ -122,8 +157,109 @@ function Invoke-ElevatedPart {
             -Program $hostExe -Profile Any -Enabled True | Out-Null
     }
 
+    if (-not $NoSecureDesktop) { Invoke-SecureDesktopPart }
+
     if (-not $NoStart) {
         Step "scheduled task \$TaskName" 'Start it now (as the user, not elevated)' { Start-ScheduledTask -TaskName $TaskName -TaskPath '\' }
+        if (-not $NoSecureDesktop) {
+            Step "service $ServiceName" 'Start it now' { Start-Service -Name $ServiceName }
+        }
+    }
+}
+
+function Invoke-SecureDesktopPart {
+    $svcExe = Join-Path $SecureDir 'WinRemoteSvc.exe'
+    $helperExe = Join-Path $SecureDir 'WinRemoteHost.exe'
+    $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+
+    if ($svc -and $svc.Status -ne 'Stopped') {
+        Step "service $ServiceName" 'Stop it so its files can be replaced (it ends its helper)' {
+            Stop-Service -Name $ServiceName -Force
+            (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+        }
+    }
+
+    Step $DataDir 'Create or secure: owner Administrators; SYSTEM and Administrators full control, Users read only' {
+        # Users may create folders in ProgramData. One made by someone other than
+        # Administrators or SYSTEM could hold links the service would write
+        # through, so it is moved aside (a rename never follows links) and a
+        # fresh one is made.
+        if (Test-Path -LiteralPath $DataDir) {
+            $owner = (Get-Acl -LiteralPath $DataDir).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($owner -notin @('S-1-5-32-544', 'S-1-5-18')) {
+                $aside = "$DataDir.untrusted-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+                Rename-Item -LiteralPath $DataDir -NewName (Split-Path $aside -Leaf)
+                Write-Warning "$DataDir was owned by $owner, not Administrators; moved it to $aside."
+            }
+        }
+        if (-not (Test-Path -LiteralPath $DataDir)) { New-Item -ItemType Directory -Path $DataDir | Out-Null }
+        $acl = Get-Acl -LiteralPath $DataDir
+        $acl.SetSecurityDescriptorSddlForm($DataDirSddl)
+        Set-Acl -LiteralPath $DataDir -AclObject $acl
+    }
+
+    $files = @(Get-ChildItem -LiteralPath $Source -File | Where-Object { $_.Name -notlike 'WinRemoteTray.*' })
+    Step $SecureDir "Replace with $($files.Count) files from $Source (service and helper; administrators-only folder)" {
+        if (Test-Path -LiteralPath $SecureDir) { Remove-Item -LiteralPath $SecureDir -Recurse -Force }
+        New-Item -ItemType Directory -Path $SecureDir -Force | Out-Null
+        foreach ($f in $files) { Copy-Item -LiteralPath $f.FullName -Destination $SecureDir -Force }
+    }
+
+    Step (Join-Path $DataSecureDir 'identity.dat') "Copy $User's pairing identity for the helper (SYSTEM and Administrators only)" {
+        & $helperExe --provision-secure
+        if ($LASTEXITCODE -ne 0) { throw "--provision-secure failed (exit $LASTEXITCODE). Start the host once as $User first so it has an identity." }
+    }
+
+    $config = if ($SignInScreen) { 'signin-listener=1' } else { 'signin-listener=0' }
+    Step (Join-Path $DataSecureDir 'config.txt') "Write '$config'" {
+        Set-Content -LiteralPath (Join-Path $DataSecureDir 'config.txt') -Value $config -Encoding ASCII
+    }
+
+    $bin = "`"$svcExe`""
+    if ($svc) {
+        Step "service $ServiceName" "Update: runs $bin as LocalSystem, Automatic (at boot, before sign-in)" {
+            $cim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
+            $r = Invoke-CimMethod -InputObject $cim -MethodName Change -Arguments @{ PathName = $bin; StartMode = 'Automatic'; StartName = 'LocalSystem' }
+            if ($r.ReturnValue -ne 0) { throw "Win32_Service.Change returned $($r.ReturnValue)" }
+        }
+    } else {
+        Step "service $ServiceName" "Create: runs $bin as LocalSystem, Automatic (at boot, before sign-in)" {
+            New-Service -Name $ServiceName -BinaryPathName $bin -DisplayName 'CWB Remote secure desktop' -StartupType Automatic `
+                -Description 'Lets a paired iPhone or iPad see and use the lock screen, UAC prompts and Ctrl+Alt+Del. Added by install.ps1; removed by uninstall.ps1.' | Out-Null
+        }
+    }
+    Step "service $ServiceName" 'Restart it 5, 10, then 60 s after a failure (counts reset daily)' {
+        & sc.exe failure $ServiceName reset= 86400 actions= restart/5000/restart/10000/restart/60000 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "sc.exe failure exited $LASTEXITCODE" }
+    }
+
+    # SoftwareSASGeneration: 0 none, 1 services, 2 Ease of Access apps, 3 both.
+    $cur = (Get-ItemProperty -LiteralPath $SasKey -Name $SasName -ErrorAction SilentlyContinue)
+    $before = if ($cur) { [int]$cur.$SasName } else { $null }
+    $want = if ($null -eq $before) { 1 } else { $before -bor 1 }
+    if ($before -eq $want) {
+        Write-Host "$SasName is already $before (services may send Ctrl+Alt+Del); unchanged."
+    } else {
+        $was = if ($null -eq $before) { 'not set' } else { "$before" }
+        Step "$SasKey\$SasName" "Set to $want (was $was) so the service may send Ctrl+Alt+Del; record the old value in $SasRecord" {
+            if (-not (Test-Path -LiteralPath $SasRecord)) {
+                Set-Content -LiteralPath $SasRecord -Value $(if ($null -eq $before) { 'absent' } else { "$before" }) -Encoding ASCII
+            }
+            New-ItemProperty -LiteralPath $SasKey -Name $SasName -PropertyType DWord -Value $want -Force | Out-Null
+        }
+    }
+
+    if ($SignInScreen) {
+        Step "firewall rule $SignInRuleName" ("Add or replace: allow inbound TCP $Port to `"$helperExe`" only from " +
+            ($TailscaleRanges -join ', ') + ' (sign-in screen after a reboot)') {
+            Get-NetFirewallRule -Name $SignInRuleName -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+            New-NetFirewallRule -Name $SignInRuleName -DisplayName 'CWB Remote sign-in screen (Tailscale only)' `
+                -Description 'Lets only Tailscale peers reach the secure-desktop helper before anyone signs in. Added by install.ps1 -SignInScreen.' `
+                -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -RemoteAddress $TailscaleRanges `
+                -Program $helperExe -Profile Any -Enabled True | Out-Null
+        }
+    } elseif (Get-NetFirewallRule -Name $SignInRuleName -ErrorAction SilentlyContinue) {
+        Step "firewall rule $SignInRuleName" 'Remove it (no -SignInScreen this time)' { Remove-NetFirewallRule -Name $SignInRuleName }
     }
 }
 
@@ -140,13 +276,19 @@ if ($ElevatedPart) {
 $logDir = Join-Path (Split-Path $AppDir -Parent) 'logs'
 $hostExeSrc = Join-Path $Source 'WinRemoteHost.exe'
 $trayExeSrc = Join-Path $Source 'WinRemoteTray.exe'
-foreach ($f in $hostExeSrc, $trayExeSrc) {
+$needed = @($hostExeSrc, $trayExeSrc)
+if (-not $NoSecureDesktop) { $needed += (Join-Path $Source 'WinRemoteSvc.exe') }
+foreach ($f in $needed) {
     if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f. Build first (see Get-Help .\install.ps1) or pass -Source." }
 }
 Write-Host "Installing WinRemoteHost for $User"
 Write-Host "  from   $Source"
 Write-Host "  to     $AppDir"
 Write-Host "  port   $Port (Tailscale and loopback only)"
+if (-not $NoSecureDesktop) {
+    $extra = if ($SignInScreen) { ', with the sign-in screen listener' } else { ', no network listener' }
+    Write-Host "  secure desktop: service $ServiceName in $SecureDir$extra"
+}
 
 # Warn about an old "Block" answer to Windows' firewall prompt: blocks win over allows.
 $hostExe = Join-Path $AppDir 'WinRemoteHost.exe'
@@ -158,7 +300,7 @@ try {
 
 Stop-Installed $AppDir
 
-$files = @(Get-ChildItem -LiteralPath $Source -File)
+$files = @(Get-ChildItem -LiteralPath $Source -File | Where-Object { $_.Name -notlike 'WinRemoteSvc.*' })
 Step $AppDir "Replace the app folder with $($files.Count) files from $Source, plus uninstall.ps1" {
     if (Test-Path -LiteralPath $AppDir) { Remove-Item -LiteralPath $AppDir -Recurse -Force }
     New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
@@ -179,9 +321,12 @@ if ($WhatIfPreference) {
     $elevatedLog = Join-Path $logDir 'install-elevated.log'
     Copy-Item -LiteralPath $PSCommandPath -Destination $tmp
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$tmp`"", '-ElevatedPart',
-        '-Port', $Port, '-User', "`"$User`"", '-AppDir', "`"$AppDir`"", '-ElevatedLog', "`"$elevatedLog`"")
+        '-Port', $Port, '-User', "`"$User`"", '-AppDir', "`"$AppDir`"", '-ElevatedLog', "`"$elevatedLog`"",
+        '-Source', "`"$Source`"")
     if ($NoStart) { $argList += '-NoStart' }
-    Write-Host 'Asking for administrator rights (UAC) for the logon task and the firewall rule...'
+    if ($NoSecureDesktop) { $argList += '-NoSecureDesktop' }
+    if ($SignInScreen) { $argList += '-SignInScreen' }
+    Write-Host 'Asking for administrator rights (UAC) for the logon task, the firewall rule and the secure-desktop service...'
     try {
         $p = Start-Process -FilePath powershell.exe -ArgumentList $argList -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     } catch {
@@ -196,6 +341,6 @@ if ($WhatIfPreference) {
 
 if ($WhatIfPreference) { Write-Host 'Dry run (-WhatIf): nothing was changed.' }
 else {
-    Write-Host 'Installed. The tray icon (WinRemoteHost) has "Show pairing QR" and "Quit".'
+    Write-Host 'Installed. The tray icon (a monitor with a red pointer, under ^ next to the clock) has "Show pairing QR" and "Quit".'
     Write-Host "Logs: $logDir. Remove with: $AppDir\uninstall.ps1"
 }

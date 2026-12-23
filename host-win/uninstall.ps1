@@ -4,9 +4,13 @@ Removes what install.ps1 added for the signed-in user.
 
 .DESCRIPTION
 1. Stops the running copy (only processes started from the install folder).
-2. Removes the logon task "WinRemoteHost" and the firewall rule
-   "WinRemoteHost-Tailscale-In". This needs administrator rights: Windows asks
-   once (UAC), and only if one of them exists.
+2. Removes the logon task "WinRemoteHost", the firewall rules
+   "WinRemoteHost-Tailscale-In" and "WinRemoteSecure-Tailscale-In", and the
+   secure-desktop service "WinRemoteSecure" with %ProgramFiles%\WinRemoteHost
+   and %ProgramData%\WinRemoteHost (the helper's identity copy and its logs;
+   -KeepLogs keeps the logs). Puts SoftwareSASGeneration back the way
+   install.ps1 found it. This needs administrator rights: Windows asks once
+   (UAC), and only if one of them exists.
 3. Deletes %LOCALAPPDATA%\WinRemoteHost\app and the logs (keep them with -KeepLogs).
    The pairing identity (identity.dat) stays unless -RemoveIdentity, so a
    reinstall keeps every paired iPhone and iPad.
@@ -32,6 +36,13 @@ Set-StrictMode -Version 3
 
 $TaskName = 'WinRemoteHost'
 $RuleName = 'WinRemoteHost-Tailscale-In'
+$SignInRuleName = 'WinRemoteSecure-Tailscale-In'
+$ServiceName = 'WinRemoteSecure'
+$ProgramDir = Join-Path $env:ProgramFiles 'WinRemoteHost'
+$DataDir = Join-Path $env:ProgramData 'WinRemoteHost'
+$SasKey = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$SasName = 'SoftwareSASGeneration'
+$SasRecord = Join-Path $DataDir 'sas-policy-before.txt'
 
 function Step {
     [CmdletBinding(SupportsShouldProcess = $true)]
@@ -46,6 +57,8 @@ function Test-Admin {
 
 function Get-InstalledTask { Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue }
 function Get-InstalledRule { Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue }
+function Get-SignInRule { Get-NetFirewallRule -Name $SignInRuleName -ErrorAction SilentlyContinue }
+function Get-InstalledService { Get-Service -Name $ServiceName -ErrorAction SilentlyContinue }
 
 function Invoke-ElevatedPart {
     if (Get-InstalledTask) {
@@ -57,14 +70,53 @@ function Invoke-ElevatedPart {
     if (Get-InstalledRule) {
         Step "firewall rule $RuleName" 'Remove it' { Remove-NetFirewallRule -Name $RuleName }
     } else { Write-Host "No firewall rule $RuleName." }
+    if (Get-SignInRule) {
+        Step "firewall rule $SignInRuleName" 'Remove it' { Remove-NetFirewallRule -Name $SignInRuleName }
+    }
+
+    if (Get-InstalledService) {
+        Step "service $ServiceName" 'Stop it (it ends its helper) and remove it' {
+            Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
+            (Get-Service -Name $ServiceName).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(15))
+            & sc.exe delete $ServiceName | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "sc.exe delete exited $LASTEXITCODE" }
+        }
+    } else { Write-Host "No service $ServiceName." }
+    if (Test-Path -LiteralPath $ProgramDir) {
+        Step $ProgramDir 'Delete the service and helper files' { Remove-Item -LiteralPath $ProgramDir -Recurse -Force }
+    }
+
+    # SoftwareSASGeneration back to what install.ps1 found ("absent" = not set).
+    if (Test-Path -LiteralPath $SasRecord) {
+        $before = (Get-Content -LiteralPath $SasRecord -TotalCount 1).Trim()
+        if ($before -eq 'absent') {
+            Step "$SasKey\$SasName" 'Remove it (it was not set before install.ps1)' {
+                Remove-ItemProperty -LiteralPath $SasKey -Name $SasName -ErrorAction SilentlyContinue
+            }
+        } elseif ($before -match '^\d+$') {
+            Step "$SasKey\$SasName" "Set it back to $before" {
+                New-ItemProperty -LiteralPath $SasKey -Name $SasName -PropertyType DWord -Value ([int]$before) -Force | Out-Null
+            }
+        }
+    } else { Write-Host "No record of $SasName from install.ps1; left as it is." }
+
+    if (Test-Path -LiteralPath $DataDir) {
+        if ($KeepLogs) {
+            foreach ($c in @(Get-ChildItem -LiteralPath $DataDir -Force | Where-Object { $_.Name -ne 'logs' })) {
+                Step $c.FullName 'Delete it (the helper identity copy, its settings, the policy record)' { Remove-Item -LiteralPath $c.FullName -Recurse -Force }
+            }
+        } else {
+            Step $DataDir 'Delete it (the helper identity copy, its settings and logs)' { Remove-Item -LiteralPath $DataDir -Recurse -Force }
+        }
+    }
 }
 
 if ($ElevatedPart) {
-    if ($ElevatedLog) { Start-Transcript -LiteralPath $ElevatedLog -Force | Out-Null }
+    if ($ElevatedLog) { try { Start-Transcript -LiteralPath $ElevatedLog -Force -WhatIf:$false | Out-Null } catch { } }
     $code = 0
     try { Invoke-ElevatedPart; Write-Host 'Elevated steps done.' }
     catch { Write-Host "FAILED: $($_.Exception.Message)"; $code = 1 }
-    finally { if ($ElevatedLog) { Stop-Transcript | Out-Null } }
+    finally { if ($ElevatedLog) { try { Stop-Transcript | Out-Null } catch { } } }
     exit $code
 }
 
@@ -89,10 +141,11 @@ if (-not $found) { Write-Host 'No running copy.' }
 # 2. Task and firewall rule. A standard user may not be able to see the task,
 # so the UAC prompt is skipped only when nothing at all is left.
 $taskVisible = [bool](Get-InstalledTask)
-$ruleVisible = [bool](Get-InstalledRule)
+$ruleVisible = [bool](Get-InstalledRule) -or [bool](Get-SignInRule)
+$secureVisible = [bool](Get-InstalledService) -or (Test-Path -LiteralPath $ProgramDir) -or (Test-Path -LiteralPath $DataDir)
 if ($WhatIfPreference -or (Test-Admin)) {
     Invoke-ElevatedPart
-} elseif (-not $taskVisible -and -not $ruleVisible -and -not (Test-Path -LiteralPath $AppDir)) {
+} elseif (-not $taskVisible -and -not $ruleVisible -and -not $secureVisible -and -not (Test-Path -LiteralPath $AppDir)) {
     Write-Host 'No task, firewall rule or app folder: nothing needs administrator rights.'
 } else {
     $tmp = Join-Path $env:TEMP ('WinRemoteHost-uninstall-' + [guid]::NewGuid().ToString('N') + '.ps1')
@@ -100,7 +153,8 @@ if ($WhatIfPreference -or (Test-Admin)) {
     Copy-Item -LiteralPath $PSCommandPath -Destination $tmp
     $argList = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$tmp`"", '-ElevatedPart',
         '-AppDir', "`"$AppDir`"", '-ElevatedLog', "`"$elevatedLog`"")
-    Write-Host 'Asking for administrator rights (UAC) to remove the logon task and the firewall rule...'
+    if ($KeepLogs) { $argList += '-KeepLogs' }
+    Write-Host 'Asking for administrator rights (UAC) to remove the logon task, the firewall rules and the secure-desktop service...'
     try {
         $p = Start-Process -FilePath powershell.exe -ArgumentList $argList -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     } catch {
