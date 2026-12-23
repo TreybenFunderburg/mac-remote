@@ -29,6 +29,14 @@ targets:
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         # Picked in Settings with setAlternateIconName.
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-Terminal AppIcon-Radar
+        # Push Notifications: aps-environment production in Release
+        # (TestFlight, App Store), development in Debug. Simulators ignore it.
+        CODE_SIGN_ENTITLEMENTS: CWBRemote.entitlements
+      configs:
+        Debug:
+          APS_ENVIRONMENT: development
+        Release:
+          APS_ENVIRONMENT: production
     info:
       path: Info.plist
       properties:
@@ -38,6 +46,9 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleIconName: AppIcon
+        # The team id, sent with the APNs device token so the PC's push
+        # sender needs no configuration besides its key file.
+        CWBTeamID: $(DEVELOPMENT_TEAM)
         UILaunchScreen: {}
         UIStatusBarHidden: true
         # No UIRequiresFullScreen (deprecated in iOS 26): the iPad app

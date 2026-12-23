@@ -8,6 +8,7 @@ struct PitWallHost: View {
     @StateObject private var store = PitWallStore()
     let mock: Bool
     @State private var source: PitWallSource?
+    @ObservedObject private var push = PushRegistrar.shared
 
     var body: some View {
         PitWallRoot(videoLayer: videoLayer, grabber: grabber, contentSize: contentSize)
@@ -18,8 +19,14 @@ struct PitWallHost: View {
             // again after every reconnect.
             .onChange(of: client.status) { _, status in
                 store.connectionChanged(connected: status == .connected)
-                if status == .connected { store.send(.subscribe(true)) }
+                if status == .connected {
+                    store.send(.subscribe(true))
+                    store.resubscribeAway()
+                    registerPush()
+                }
             }
+            // The token can arrive after the connection.
+            .onChange(of: push.token) { _, _ in registerPush() }
     }
 
     private func attach() {
@@ -30,7 +37,10 @@ struct PitWallHost: View {
         if UserDefaults.standard.object(forKey: "notifyWaits") as? Bool ?? true {
             PitNotifier.shared.requestPermission()
         }
-        store.onNewWait = { session in PitNotifier.shared.post(session) }
+        // Once the PC pushes waits itself, the app's own notifications would double up.
+        store.onNewWait = { [weak store] session in
+            if store?.shouldPostLocalWait ?? true { PitNotifier.shared.post(session) }
+        }
         store.gate = LocalAuthGate()
         PitNotifierHook.clear = { PitNotifier.shared.clear($0) }
         PitNotifierHook.notSent = { PitNotifier.shared.postNotSent($0) }
@@ -50,6 +60,13 @@ struct PitWallHost: View {
         // PitWallRoot's onAppear runs before this one, while the store has no
         // source yet, so its subscribe is dropped: send it here.
         store.send(.subscribe(true))
+        store.resubscribeAway()
+        registerPush()
+    }
+
+    private func registerPush() {
+        guard !mock, let token = push.token else { return }
+        store.registerPush(PushRegistrar.registration(token: token))
     }
 
     private var videoLayer: CALayer {

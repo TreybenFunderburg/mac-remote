@@ -5,6 +5,8 @@ import Security
 @main
 struct MacRemoteApp: App {
     @StateObject private var client = RemoteClient()
+    /// Notification delegate before launch ends, and the APNs token.
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
         WindowGroup {
@@ -167,6 +169,16 @@ struct ConnectView: View {
                     }
                 } footer: {
                     Text("Use this if Bonjour discovery is blocked on your network.")
+                }
+
+                if WatchdogStore.load() != nil, WindowsPairingStore.load() != nil {
+                    Section {
+                        WakeControl(prominent: true)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                    } footer: {
+                        Text("PC off or asleep? The Mac watchdog sends it a Wake-on-LAN packet. Face ID first.")
+                    }
                 }
 
                 if case .failed(let message) = client.status {

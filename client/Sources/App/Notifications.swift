@@ -25,10 +25,11 @@ final class PitNotifier: NSObject, UNUserNotificationCenterDelegate {
         let no = UNNotificationAction(identifier: AnswerRole.no.rawValue, title: "3 No",
                                       options: [.authenticationRequired, .destructive])
         let open = UNNotificationAction(identifier: "open", title: "Open", options: [.authenticationRequired, .foreground])
-        center.setNotificationCategories([
+        let local = [
             UNNotificationCategory(identifier: Self.permissionCategory, actions: [yes, always, no], intentIdentifiers: []),
             UNNotificationCategory(identifier: Self.questionCategory, actions: [open], intentIdentifiers: []),
-        ])
+        ]
+        center.setNotificationCategories(Set(local + PushIDs.categories()))
     }
 
     func requestPermission() {
@@ -90,6 +91,16 @@ final class PitNotifier: NSObject, UNUserNotificationCenterDelegate {
                                                                      content: content, trigger: nil))
     }
 
+    /// A Yes or No picked on a remote notification did not reach the PC.
+    func postAnswerFailed(name: String?, why: String) {
+        let content = UNMutableNotificationContent()
+        content.title = "Answer not sent"
+        content.body = "\(name.map { "\($0): " } ?? "")\(why). Open the app to answer."
+        content.threadIdentifier = "cwbr.claude"
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "notsent.\(UUID().uuidString)",
+                                                                     content: content, trigger: nil))
+    }
+
     // MARK: Delegate
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
@@ -99,6 +110,15 @@ final class PitNotifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let content = response.notification.request.content
+        // A push from the host (or the Mac watchdog): answered or opened here;
+        // returning ends the background time iOS gave the app.
+        if let cwbr = content.userInfo["cwbr"] as? [String: Any] {
+            let action = response.actionIdentifier
+            let name = content.subtitle.isEmpty ? nil : content.subtitle
+            await PushActions.handle(action: action, cwbr: cwbr, sessionName: name)
+            return
+        }
         guard let sid = response.notification.request.content.userInfo["session"] as? String else { return }
         let action = response.actionIdentifier
         let since = (response.notification.request.content.userInfo["since"] as? Double).map { String($0) } ?? ""
