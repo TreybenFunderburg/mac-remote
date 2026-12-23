@@ -13,3 +13,4 @@ proof/
 bin/
 obj/
 *.h264
+__pycache__/

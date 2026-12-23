@@ -86,7 +86,13 @@ removes the task and the rule (UAC only if either exists), and deletes the app
 folder and logs (`-KeepLogs` keeps them). The pairing identity stays, so a
 reinstall keeps paired devices; `-RemoveIdentity` deletes it.
 
-**Tray** (`WinRemoteTray.exe`): starts the host hidden with
+**Tray** (`WinRemoteTray.exe`, icon: a blue monitor with a red pointer,
+`Assets/app.ico`, drawn by `Assets/make-icon.py`). Windows 11 puts a new tray
+icon under **^** (hidden icons) next to the clock; drag it onto the taskbar
+to keep it in view. The first start shows a one-time notification saying so.
+The tray calls `Shell_NotifyIconW` itself and logs each result to `host.log`
+(`[tray] Shell_NotifyIcon NIM_ADD ok ...`), re-adds the icon when Explorer
+restarts, and retries for a minute if the shell isn't ready at logon. It starts the host hidden with
 `--quit-on-stdin-eof`, appends its output to `logs\host.log` (rolled to
 `host.1.log` at 5 MB), and restarts it after a crash (1, 2, 4 ... 30 s apart,
 reset after a minute up; exit code 64, bad options, is not retried). Menu:

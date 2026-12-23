@@ -6,6 +6,9 @@
 // - Restarts it after a crash: 1, 2, 4 ... 30 s apart, reset after a minute up.
 // - Menu: status, Show pairing QR, Open log folder, Quit. Quit closes the host's
 //   standard input so it stops cleanly and releases any held keys.
+// - Icon: a monitor with a red pointer (Assets/app.ico). Windows 11 puts a new
+//   tray icon under ^ (hidden icons), so the first start shows a one-time
+//   notification saying where it is. Every shell call is logged (TrayIcon.cs).
 // - One tray per user session (a named mutex); a second start exits at once.
 //
 // install.ps1 starts this at logon as the signed-in user, never elevated.
@@ -44,7 +47,8 @@ sealed class TrayApp : ApplicationContext
     readonly string _hostExe = Path.Combine(AppContext.BaseDirectory, "WinRemoteHost.exe");
     readonly string _logDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinRemoteHost", "logs");
-    readonly NotifyIcon _icon;
+    readonly TrayIcon _icon;
+    readonly Icon _iconImage;
     readonly ToolStripMenuItem _status;
     readonly SynchronizationContext _ui;
     readonly object _logLock = new();
@@ -76,13 +80,11 @@ sealed class TrayApp : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Quit", null, (_, _) => Quit());
 
-        Icon icon;
-        try { icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath ?? _hostExe) ?? SystemIcons.Application; }
-        catch { icon = SystemIcons.Application; }
-        _icon = new NotifyIcon { Icon = icon, Text = "WinRemoteHost", ContextMenuStrip = menu, Visible = true };
-        _icon.DoubleClick += (_, _) => ShowQr();
-
-        TrayLog($"tray started, pid {Environment.ProcessId}");
+        TrayLog($"tray started, pid {Environment.ProcessId}, session {Process.GetCurrentProcess().SessionId}");
+        _iconImage = LoadIcon();
+        _icon = new TrayIcon(_iconImage, "CWB Remote host: starting", menu, TrayLog);
+        _icon.DefaultAction += ShowQr;
+        ShowFirstRunHint();
         StartChild();
     }
 
@@ -174,7 +176,7 @@ sealed class TrayApp : ApplicationContext
         }
         TrayLog("quit from the tray menu");
         _qr?.Close();
-        _icon.Visible = false;
+        _icon.Dispose();
         ExitThread();
     }
 
@@ -208,7 +210,54 @@ sealed class TrayApp : ApplicationContext
         catch (Exception e) { TrayLog($"opening the log folder: {e.Message}"); }
     }
 
-    void SetStatus(string s) => _ui.Post(_ => { _status.Text = $"WinRemoteHost: {s}"; _icon.Text = $"WinRemoteHost: {s}"; }, null);
+    void SetStatus(string s) => _ui.Post(_ => { _status.Text = $"CWB Remote host: {s}"; _icon.SetTip($"CWB Remote host: {s}"); }, null);
+
+    // MARK: icon
+
+    /// The tray-sized frame of the embedded app.ico (16 px at 100 %, 20 at
+    /// 125 %, 24 at 150 % ...). Falls back to the system icon only if the
+    /// resource is missing, and says so in the log.
+    Icon LoadIcon()
+    {
+        try
+        {
+            using var s = typeof(TrayApp).Assembly.GetManifestResourceStream("WinRemoteTray.app.ico");
+            if (s is not null)
+            {
+                var size = SystemInformation.SmallIconSize;
+                var icon = new Icon(s, size);
+                TrayLog($"icon loaded: {icon.Width}x{icon.Height} (small icon size {size.Width}x{size.Height})");
+                return icon;
+            }
+            TrayLog("icon resource missing; using the system icon");
+        }
+        catch (Exception e) { TrayLog($"icon load failed: {e.Message}; using the system icon"); }
+        return (Icon)SystemIcons.Application.Clone();
+    }
+
+    /// Once per user: Windows 11 hides new tray icons under ^, so say where
+    /// it is. Tried 2 s after start (a balloon right after NIM_ADD can be
+    /// refused) and again at each start until the shell accepts it once.
+    void ShowFirstRunHint()
+    {
+        var marker = Path.Combine(Path.GetDirectoryName(_logDir)!, "tray-hint-shown");
+        if (File.Exists(marker)) return;
+        var t = new System.Windows.Forms.Timer { Interval = 2000 };
+        t.Tick += (_, _) =>
+        {
+            t.Dispose();
+            try
+            {
+                if (_icon.GetRect() is { } r) TrayLog($"icon rect now {r.X},{r.Y} {r.Width}x{r.Height}");
+                if (_icon.ShowBalloon("CWB Remote host is running",
+                        "Its icon (a monitor with a red pointer) is under ^ next to the clock. " +
+                        "Drag it onto the taskbar to keep it in view. Right-click it for the pairing QR."))
+                    File.WriteAllText(marker, DateTime.Now.ToString("O") + Environment.NewLine);
+            }
+            catch (Exception e) { TrayLog($"first-run hint: {e.Message}"); }
+        };
+        t.Start();
+    }
 
     // MARK: log
 
@@ -241,6 +290,7 @@ sealed class TrayApp : ApplicationContext
         {
             _restartTimer?.Dispose();
             _icon.Dispose();
+            _iconImage.Dispose();
             lock (_logLock) { _log?.Dispose(); _log = null; }
         }
         base.Dispose(disposing);
@@ -253,6 +303,7 @@ sealed class QrForm : Form
     public QrForm(byte[] png, string where)
     {
         Text = $"Pair an iPhone or iPad with {where}";
+        try { Icon = Icon.ExtractAssociatedIcon(Environment.ProcessPath!); } catch { }
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
         FormBorderStyle = FormBorderStyle.FixedDialog;
