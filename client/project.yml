@@ -30,7 +30,7 @@ targets:
     info:
       path: Info.plist
       properties:
-        CFBundleDisplayName: MacRemote
+        CFBundleDisplayName: CWB Remote
         CFBundleIconName: AppIcon
         UILaunchScreen: {}
         UIStatusBarHidden: true
