@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum PitTab: String, CaseIterable, Hashable {
-    case wall, sessions, screen, actions, accounts
+    case wall, sessions, screen, actions, files, accounts
 
     var title: String {
         switch self {
@@ -10,6 +10,7 @@ enum PitTab: String, CaseIterable, Hashable {
         case .sessions: return "Sessions"
         case .screen: return "Screen"
         case .actions: return "Actions"
+        case .files: return "Files"
         case .accounts: return "Accounts"
         }
     }
@@ -20,6 +21,7 @@ enum PitTab: String, CaseIterable, Hashable {
         case .sessions: return "square.stack.3d.up"
         case .screen: return "display"
         case .actions: return "bolt"
+        case .files: return "folder"
         case .accounts: return "person.crop.circle"
         }
     }
@@ -100,6 +102,7 @@ struct PitWallRoot: View {
     @EnvironmentObject var store: PitWallStore
     @EnvironmentObject var switcher: HostSwitcher
     @Environment(\.hostCaps) private var caps
+    @EnvironmentObject var files: FilesModel
     @StateObject private var router = PitRouter()
     @StateObject private var screen = ScreenModel()
     let videoLayer: CALayer
@@ -159,6 +162,11 @@ struct PitWallRoot: View {
         .sheet(item: $store.pendingConfirm) { p in PendingConfirmSheet(pending: p) }
         .sheet(item: $router.resultSheet) { r in
             ActionResultSheet(result: r, title: store.actions.first { $0.id == r.actionId }?.label ?? r.actionId)
+        }
+        .onChange(of: files.notice) { _, text in
+            guard let text else { return }
+            router.toast = text
+            files.notice = nil
         }
         .onChange(of: store.notice) { _, text in
             guard let text else { return }
@@ -241,13 +249,14 @@ struct PitWallRoot: View {
         case .sessions: SessionsView()
         case .screen: ScreenTab(videoLayer: videoLayer, grabber: grabber, contentSize: contentSize)
         case .actions: ActionsView()
+        case .files: FilesView()
         case .accounts: AccountsView()
         }
     }
 
     #if DEBUG
     /// Launch arguments for simulator screenshots (mock data only):
-    /// `-pitTab wall|sessions|screen|actions|accounts`, `-pitSession <id>`,
+    /// `-pitTab wall|sessions|screen|actions|files|accounts`, `-pitSession <id>`,
     /// `-pitKeys`, `-pitStrip`, `-pitTray`, `-pitShelf`, `-pitFit`,
     /// `-pitSettings`, `-pitLandscape`, `-pitSwitchPlan` (each with a value, e.g. YES),
     /// `-pitSignIn claude|codex` (the one-time sign-in sheet),
@@ -343,8 +352,8 @@ struct PitTabBar: View {
         }
         .foregroundStyle(isScreen ? Pit.onRed : (selected ? Pit.redInk : Pit.ink2))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // Narrow enough for a 320 pt Slide Over window: 4 x 44 + 60 + gaps.
-        .frame(minWidth: isScreen ? 60 : 44)
+        // Narrow enough for a 320 pt Slide Over window: 5 x 40 + 54 + gaps.
+        .frame(minWidth: isScreen ? 54 : 40)
         .background {
             if isScreen { Capsule().fill(Pit.red).shadow(color: Pit.red.opacity(0.5), radius: 8, y: 4) }
             else if selected { Capsule().fill(Color.white.opacity(0.08)) }

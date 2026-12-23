@@ -57,6 +57,7 @@ struct HostCapabilities: Equatable {
             case .wall, .screen: return true
             case .sessions: return features.contains("sessions")
             case .actions: return features.contains("actions")
+            case .files: return features.contains("files")
             case .accounts: return features.contains("accounts")
             }
         }

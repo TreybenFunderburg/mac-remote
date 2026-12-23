@@ -62,6 +62,7 @@ struct ScreenTab: View {
                     HStack(alignment: .top) {
                         // Always on screen: the Thumb Island can replace the puck.
                         FitToggle()
+                        ScreenshotButton()
                         Spacer()
                         MiniMap(grabber: grabber)
                     }
@@ -220,6 +221,39 @@ struct FitToggle: View {
         .buttonStyle(.plain)
         .accessibilityLabel(FitButton.label(model.fit))
         .accessibilityHint("Two-finger double tap does the same")
+    }
+}
+
+/// One tap: the PC's whole screen, at full resolution, saved to Photos.
+struct ScreenshotButton: View {
+    @EnvironmentObject var files: FilesModel
+    var rail = false
+
+    var body: some View {
+        Button {
+            Haptics.light()
+            guard files.available else { files.notice = "The PC's host needs the Files update for screenshots"; return }
+            Task { await files.screenshotToPhotos() }
+        } label: {
+            ZStack {
+                if files.busyOp == "Screenshot" { ProgressView().tint(Pit.ink) }
+                else { Image(systemName: "camera.viewfinder").font(.system(size: rail ? 18 : 14, weight: .bold)).foregroundStyle(Pit.ink) }
+            }
+            .frame(width: rail ? Pit.railButton : 44, height: rail ? Pit.railButton : 34)
+            .modifier(ScreenshotGlass(rail: rail))
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(files.busyOp == "Screenshot")
+        .accessibilityLabel("Save a PC screenshot to Photos")
+    }
+}
+
+private struct ScreenshotGlass: ViewModifier {
+    let rail: Bool
+    @ViewBuilder func body(content: Content) -> some View {
+        if rail { content.pitGlass(Circle(), interactive: true) } else { content.pitGlass(Capsule(), interactive: true) }
     }
 }
 
@@ -625,6 +659,7 @@ struct Rail: View {
                             if store.waiting.count > 0 { Circle().fill(Pit.red).frame(width: 10, height: 10) }
                         }
                     railButton(FitButton.symbol(model.fit), FitButton.label(model.fit)) { model.toggleFit() }
+                    ScreenshotButton(rail: true)
                     Spacer(minLength: 8)
                     HoldButton(title: "R", button: .right)
                 }
@@ -870,6 +905,9 @@ struct TraySheet: View {
                     }
                     if caps.shows(.actions) {
                         trayTile("bolt", "Actions") { dismiss(); router.tab = .actions }
+                    }
+                    if caps.shows(.files) {
+                        trayTile("folder", "Files") { dismiss(); router.tab = .files }
                     }
                 }
                 SectionHeader(title: "Display")

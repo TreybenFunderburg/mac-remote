@@ -7,16 +7,20 @@ struct PitWallHost: View {
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var switcher: HostSwitcher
     @StateObject private var store = PitWallStore()
+    @StateObject private var files = FilesModel()
+    @Environment(\.scenePhase) private var scenePhase
     let mock: Bool
     /// The switcher's connection serial this Pit Wall was made for.
     let serial: Int
     @State private var source: PitWallSource?
     @ObservedObject private var push = PushRegistrar.shared
+    @State private var channel: FileTransferChannel?
 
     var body: some View {
         PitWallRoot(videoLayer: videoLayer, grabber: grabber, contentSize: contentSize)
             .environmentObject(store)
             .environment(\.hostCaps, caps)
+            .environmentObject(files)
             .onAppear(perform: attach)
             .onAppear { if !mock { switcher.startPeeking() } }
             // After a switch the connection belongs to another machine: an
@@ -31,9 +35,48 @@ struct PitWallHost: View {
                     store.resubscribeAway()
                     registerPush()
                 }
+                filesConnection()
             }
             // The token can arrive after the connection.
             .onChange(of: push.token) { _, _ in registerPush() }
+            .onChange(of: client.hasFiles) { _, _ in filesConnection() }
+            .onChange(of: scenePhase) { _, phase in if phase == .active && files.available { files.processOutbox() } }
+            // The Share Extension offers these sessions.
+            .onReceive(store.$sessions) { files.saveSessionSnapshot($0) }
+    }
+
+    /// Files run on their own connection while the PC is connected and its
+    /// host has them; paused transfers resume, shared items go out.
+    private func filesConnection() {
+        guard !mock else { return }
+        let on = client.status == .connected && client.hasFiles
+        if !on {
+            channel?.close()
+            files.connectionLost()
+        }
+        files.setAvailable(on)
+        if on {
+            files.resumeWaiting()
+            files.processOutbox()
+        }
+    }
+
+    private func attachFiles() {
+        files.store = store
+        files.gate = LocalAuthGate()
+        #if DEBUG
+        if mock {
+            files.attach(FilesClient(transport: MockFilesHost.demo()), available: true)
+            return
+        }
+        #endif
+        let ch = FileTransferChannel(client: client)
+        ch.onLost = { [weak files] in files?.connectionLost() }
+        ch.busy = { [weak files] in files?.hasActive == true }
+        channel = ch
+        files.pairingKey = { [weak client] in client?.pairingKey }
+        files.attach(FilesClient(transport: ch), available: false)
+        filesConnection()
     }
 
     private func attach() {
@@ -49,6 +92,7 @@ struct PitWallHost: View {
             if store?.shouldPostLocalWait ?? true { PitNotifier.shared.post(session) }
         }
         store.gate = LocalAuthGate()
+        attachFiles()
         PitNotifierHook.clear = { PitNotifier.shared.clear($0) }
         PitNotifierHook.notSent = { PitNotifier.shared.postNotSent($0) }
         store.onBanner = { PitNotifier.shared.postSwitch($0) }

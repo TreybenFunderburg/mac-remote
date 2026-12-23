@@ -99,6 +99,16 @@ final class RemoteClient: ObservableObject {
         return link.key
     }
 
+    /// Where and how to open a second, control-only connection to this PC
+    /// (the Files transfer channel). Windows pairings only.
+    var transferRoute: (endpoint: NWEndpoint, link: PairingLink)? {
+        guard case .windowsV2(let link) = profile, let ep = connection?.endpoint ?? target else { return nil }
+        return (ep, link)
+    }
+
+    /// The host has the Files tab (hello features).
+    var hasFiles: Bool { hostInfo?.features?.contains("files") == true }
+
     /// Where the PC's pointer is (normalized), from `cursorPos`; nil until the
     /// host reports it. Not @Published: it changes at the video frame rate.
     private(set) var cursor: CGPoint?
