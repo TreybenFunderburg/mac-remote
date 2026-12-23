@@ -1,5 +1,7 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.IO;
 using System.Security.Cryptography;
 using System.Text;
@@ -119,9 +121,7 @@ static class FilesTests
         File.WriteAllText(Path.Combine(rootB, "secret-outside.txt"), "outside");
         File.WriteAllText(Path.Combine(rootA, "sub", "hello.txt"), "hello");
         File.WriteAllText(Path.Combine(rootA, ".credentials.json"), "{\"token\":\"x\"}");
-        bool junction = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{Path.Combine(rootA, "jump")}\" \"{rootB}\"")
-            { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true })!
-            .WaitForExit(10_000) && Directory.Exists(Path.Combine(rootA, "jump"));
+        bool junction = Junction.Create(Path.Combine(rootA, "jump"), rootB);
         bool symlink = false;
         try { File.CreateSymbolicLink(Path.Combine(rootA, "link.txt"), Path.Combine(rootB, "secret-outside.txt")); symlink = true; }
         catch (Exception) { }
@@ -391,5 +391,43 @@ static class FilesTests
             Check("screenshot: temp file removed on close", Ok(Ask("p2", new { op = "close", dl = shot.GetProperty("result").GetProperty("dl").GetString() }))
                 && !Directory.EnumerateFiles(Path.Combine(tmp, "ftemp")).Any());
         }
+    }
+}
+
+/// Makes a directory junction with DeviceIoControl (no cmd.exe, no window).
+static class Junction
+{
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inSize, IntPtr outBuf, int outSize, out int returned, IntPtr overlapped);
+
+    public static bool Create(string link, string target)
+    {
+        try
+        {
+            Directory.CreateDirectory(link);
+            var sub = Encoding.Unicode.GetBytes(@"\??\" + Path.GetFullPath(target));
+            var print = Encoding.Unicode.GetBytes(Path.GetFullPath(target));
+            // MOUNT_POINT_REPARSE_BUFFER: offsets, then both names each NUL-terminated.
+            int pathLen = sub.Length + 2 + print.Length + 2;
+            var buf = new byte[8 + 8 + pathLen];
+            BinaryPrimitives.WriteUInt32LittleEndian(buf.AsSpan(0), 0xA0000003);          // IO_REPARSE_TAG_MOUNT_POINT
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(4), (ushort)(8 + pathLen)); // ReparseDataLength
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(8), 0);                      // SubstituteNameOffset
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(10), (ushort)sub.Length);
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(12), (ushort)(sub.Length + 2));
+            BinaryPrimitives.WriteUInt16LittleEndian(buf.AsSpan(14), (ushort)print.Length);
+            sub.CopyTo(buf, 16);
+            print.CopyTo(buf, 16 + sub.Length + 2);
+            const uint GENERIC_WRITE = 0x40000000, OPEN_EXISTING = 3, BACKUP = 0x02000000, OPEN_REPARSE = 0x00200000;
+            using var h = CreateFileW(link, GENERIC_WRITE, 0, IntPtr.Zero, OPEN_EXISTING, BACKUP | OPEN_REPARSE, IntPtr.Zero);
+            if (h.IsInvalid) return false;
+            const uint FSCTL_SET_REPARSE_POINT = 0x000900A4;
+            return DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, buf, buf.Length, IntPtr.Zero, 0, out _, IntPtr.Zero)
+                   && Directory.Exists(Path.Combine(link));
+        }
+        catch (Exception) { return false; }
     }
 }
