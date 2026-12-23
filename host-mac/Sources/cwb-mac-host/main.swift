@@ -15,6 +15,14 @@ setvbuf(stdout, nil, _IOLBF, 0)
 let args = Array(CommandLine.arguments.dropFirst())
 let paths = HostPaths.standard
 
+// The LaunchAgent appends to host.log forever: start over past 5 MB.
+let logFile = paths.logs.appendingPathComponent("host.log")
+if let size = (try? FileManager.default.attributesOfItem(atPath: logFile.path))?[.size] as? Int, size > 5_000_000,
+   let h = try? FileHandle(forWritingTo: logFile) {
+    try? h.truncate(atOffset: 0)
+    try? h.close()
+}
+
 func flag(_ name: String) -> Bool { args.contains(name) }
 func value(_ name: String) -> String? {
     guard let i = args.firstIndex(of: name), i + 1 < args.count else { return nil }
