@@ -8,10 +8,12 @@
 
 /* Begin PBXBuildFile section */
 		1511267ADA70A5429325C75D /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD4E124629BD5F8059DBDCD4 /* Protocol.swift */; };
+		F11E50000000000000000A0C /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000A03 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MacRemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		F11E50000000000000000A03 /* ShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		127B55D1FDE02A777802AC55 /* MacRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MacRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DD4E124629BD5F8059DBDCD4 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -24,7 +26,28 @@
 			remoteGlobalIDString = 2EABD9CD80E34DA4289431DB;
 			remoteInfo = MacRemote;
 		};
+		F11E50000000000000000A0D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 45DBA50D26D3CCD5C2210937 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F11E50000000000000000A04;
+			remoteInfo = ShareExtension;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F11E50000000000000000A0B /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				F11E50000000000000000A0C /* ShareExtension.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
 		E8A5904E4087A10E8B4AE706 /* Sources */ = {
@@ -37,10 +60,27 @@
 			path = Tests;
 			sourceTree = "<group>";
 		};
+		F11E50000000000000000A01 /* ShareCore */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ShareCore;
+			sourceTree = "<group>";
+		};
+		F11E50000000000000000A02 /* ShareExtension */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = ShareExtension;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		9A1C0E5F2B7D4A6E8F0C1D04 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F11E50000000000000000A06 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -72,6 +112,7 @@
 			children = (
 				127B55D1FDE02A777802AC55 /* MacRemote.app */,
 				9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */,
+				F11E50000000000000000A03 /* ShareExtension.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -81,6 +122,8 @@
 			children = (
 				858B64B0131DF4C4BFB6B7E7 /* mac-remote */,
 				E8A5904E4087A10E8B4AE706 /* Sources */,
+				F11E50000000000000000A01 /* ShareCore */,
+				F11E50000000000000000A02 /* ShareExtension */,
 				9A1C0E5F2B7D4A6E8F0C1D03 /* Tests */,
 				A1539BBB6DF34C27D7C12054 /* Products */,
 			);
@@ -95,13 +138,16 @@
 			buildPhases = (
 				AF67F069F0BAAEA3295CA1E1 /* Sources */,
 				7C1E5A2B9D4F6E8A0B3C5D7B /* Resources */,
+				F11E50000000000000000A0B /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F11E50000000000000000A0E /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				E8A5904E4087A10E8B4AE706 /* Sources */,
+				F11E50000000000000000A01 /* ShareCore */,
 			);
 			name = MacRemote;
 			packageProductDependencies = (
@@ -133,6 +179,29 @@
 			productReference = 9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		F11E50000000000000000A04 /* ShareExtension */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F11E50000000000000000A08 /* Build configuration list for PBXNativeTarget "ShareExtension" */;
+			buildPhases = (
+				F11E50000000000000000A05 /* Sources */,
+				F11E50000000000000000A06 /* Frameworks */,
+				F11E50000000000000000A07 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				F11E50000000000000000A01 /* ShareCore */,
+				F11E50000000000000000A02 /* ShareExtension */,
+			);
+			name = ShareExtension;
+			packageProductDependencies = (
+			);
+			productName = ShareExtension;
+			productReference = F11E50000000000000000A03 /* ShareExtension.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -148,6 +217,10 @@
 					};
 					9A1C0E5F2B7D4A6E8F0C1D05 = {
 						TestTargetID = 2EABD9CD80E34DA4289431DB;
+					};
+					F11E50000000000000000A04 = {
+						DevelopmentTeam = FYNU3A59XZ;
+						ProvisioningStyle = Automatic;
 					};
 				};
 			};
@@ -167,6 +240,7 @@
 			targets = (
 				2EABD9CD80E34DA4289431DB /* MacRemote */,
 				9A1C0E5F2B7D4A6E8F0C1D05 /* MacRemoteTests */,
+				F11E50000000000000000A04 /* ShareExtension */,
 			);
 		};
 /* End PBXProject section */
@@ -180,6 +254,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		9A1C0E5F2B7D4A6E8F0C1D08 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F11E50000000000000000A07 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -204,6 +285,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		F11E50000000000000000A05 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -211,6 +299,11 @@
 			isa = PBXTargetDependency;
 			target = 2EABD9CD80E34DA4289431DB /* MacRemote */;
 			targetProxy = 9A1C0E5F2B7D4A6E8F0C1D02 /* PBXContainerItemProxy */;
+		};
+		F11E50000000000000000A0E /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F11E50000000000000000A04 /* ShareExtension */;
+			targetProxy = F11E50000000000000000A0D /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -230,7 +323,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.cjmiller.macremote.client;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID)";
 				PRODUCT_NAME = MacRemote;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -273,6 +366,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 2;
+				CWB_APP_ID = com.cjmiller.macremote.client;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = FYNU3A59XZ;
 				ENABLE_STRICT_OBJC_MSGSEND = YES;
@@ -340,6 +434,7 @@
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
 				CURRENT_PROJECT_VERSION = 2;
+				CWB_APP_ID = com.cjmiller.macremote.client;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = FYNU3A59XZ;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -379,7 +474,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.cjmiller.macremote.client;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID)";
 				PRODUCT_NAME = MacRemote;
 				SDKROOT = iphoneos;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -392,7 +487,7 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = com.cjmiller.macremote.client.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID).tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -407,12 +502,54 @@
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
 				GENERATE_INFOPLIST_FILE = YES;
-				PRODUCT_BUNDLE_IDENTIFIER = com.cjmiller.macremote.client.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID).tests";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SWIFT_EMIT_LOC_STRINGS = NO;
 				TARGETED_DEVICE_FAMILY = "1,2";
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MacRemote.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MacRemote";
+			};
+			name = Release;
+		};
+		F11E50000000000000000A09 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = "ShareExtension-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID).share";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F11E50000000000000000A0A /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = ShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = "ShareExtension-Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID).share";
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;
 		};
@@ -442,6 +579,15 @@
 			buildConfigurations = (
 				9A1C0E5F2B7D4A6E8F0C1D0A /* Debug */,
 				9A1C0E5F2B7D4A6E8F0C1D0B /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F11E50000000000000000A08 /* Build configuration list for PBXNativeTarget "ShareExtension" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F11E50000000000000000A09 /* Debug */,
+				F11E50000000000000000A0A /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

@@ -42,10 +42,16 @@ out=./.dd/testflight
 rm -rf "$out"
 mkdir -p "$out"
 
+# A command-line xcconfig overrides every target, so a PRODUCT_BUNDLE_IDENTIFIER
+# there would give the Share Extension the app's own ID. Pass it on as
+# CWB_APP_ID instead: the app uses it as is, the extension adds ".share" and
+# both name the App Group "group.<it>".
+sed 's/^PRODUCT_BUNDLE_IDENTIFIER/CWB_APP_ID/' Local.xcconfig > "$out/Ship.xcconfig"
+
 echo "== archive (Release; automatic signing, the export re-signs for App Store)"
 xcodebuild archive -project MacRemote.xcodeproj -scheme MacRemote -configuration Release \
   -destination generic/platform=iOS -derivedDataPath ./.dd -archivePath "$out/MacRemote.xcarchive" \
-  -xcconfig Local.xcconfig "${auth[@]}" -quiet
+  -xcconfig "$out/Ship.xcconfig" "${auth[@]}" -quiet
 
 opts="$out/ExportOptions.plist"
 cp ExportOptions-AppStore.plist "$opts"

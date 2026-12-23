@@ -13,6 +13,9 @@ settings:
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "2"
+    # The app's bundle ID; the Share Extension is $(CWB_APP_ID).share and the
+    # App Group group.$(CWB_APP_ID). testflight.sh sets it from Local.xcconfig.
+    CWB_APP_ID: com.cjmiller.macremote.client
 
 targets:
   MacRemote:
@@ -20,17 +23,28 @@ targets:
     platform: iOS
     sources:
       - path: Sources
+      - path: ShareCore
       - path: ../shared
+    dependencies:
+      # "Send to PC" in the share sheet; it only fills the App Group outbox.
+      - target: ShareExtension
+    entitlements:
+      # Push Notifications: aps-environment production in Release
+      # (TestFlight, App Store), development in Debug. Simulators ignore it.
+      # App Group shared with the Share Extension (its outbox and the session list).
+      path: CWBRemote.entitlements
+      properties:
+        aps-environment: $(APS_ENVIRONMENT)
+        com.apple.security.application-groups:
+          - group.$(CWB_APP_ID)
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.cjmiller.macremote.client
+        PRODUCT_BUNDLE_IDENTIFIER: $(CWB_APP_ID)
         PRODUCT_NAME: MacRemote
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         # Picked in Settings with setAlternateIconName.
         ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-Terminal AppIcon-Radar
-        # Push Notifications: aps-environment production in Release
-        # (TestFlight, App Store), development in Debug. Simulators ignore it.
         CODE_SIGN_ENTITLEMENTS: CWBRemote.entitlements
       configs:
         Debug:
@@ -41,6 +55,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: CWB Remote
+        CWBAppGroup: group.$(CWB_APP_ID)
         # From MARKETING_VERSION and CURRENT_PROJECT_VERSION above, so the
         # build number lives in one place (bump it for every upload).
         CFBundleShortVersionString: $(MARKETING_VERSION)
@@ -69,9 +84,15 @@ targets:
           MacRemote finds and connects to your Mac on this Wi-Fi network.
         NSBonjourServices:
           - _macremote._tcp
-        # Scanning the Windows host's pairing QR.
+        # Scanning the Windows host's pairing QR; photos for the Files tab.
         NSCameraUsageDescription: >-
-          The camera scans the pairing QR code your PC or Mac shows.
+          The camera scans the pairing QR code your PC or Mac shows, and takes photos you send to the PC.
+        # Screen tab: "save a PC screenshot to Photos" (add-only access).
+        NSPhotoLibraryAddUsageDescription: >-
+          PC screenshots you take from the Screen tab are saved to Photos.
+        # Files downloaded from the PC show in the Files app (On My iPhone > CWB Remote > From PC).
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         # Lets the app's own UI and haptics run at 120 Hz on ProMotion phones;
         # the stream itself stays at 60 fps or less.
         CADisableMinimumFrameDurationOnPhone: true
@@ -82,6 +103,42 @@ targets:
             CFBundleURLSchemes:
               - mrw2
 
+  ShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension
+      - path: ShareCore
+    info:
+      path: ShareExtension-Info.plist
+      properties:
+        CFBundleDisplayName: Send to PC
+        CWBAppGroup: group.$(CWB_APP_ID)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.share-services
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).ShareViewController
+          NSExtensionAttributes:
+            NSExtensionActivationRule:
+              NSExtensionActivationSupportsAttachmentsWithMaxCount: 20
+              NSExtensionActivationSupportsFileWithMaxCount: 20
+              NSExtensionActivationSupportsImageWithMaxCount: 20
+              NSExtensionActivationSupportsMovieWithMaxCount: 20
+              NSExtensionActivationSupportsText: true
+              NSExtensionActivationSupportsWebURLWithMaxCount: 1
+    entitlements:
+      path: ShareExtension.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(CWB_APP_ID)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(CWB_APP_ID).share
+        TARGETED_DEVICE_FAMILY: "1,2"
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+
   MacRemoteTests:
     type: bundle.unit-test
     platform: iOS
@@ -91,5 +148,5 @@ targets:
       - target: MacRemote
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.cjmiller.macremote.client.tests
+        PRODUCT_BUNDLE_IDENTIFIER: $(CWB_APP_ID).tests
         GENERATE_INFOPLIST_FILE: YES
