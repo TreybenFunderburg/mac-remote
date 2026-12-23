@@ -28,9 +28,197 @@ sealed class Server
     CancellationTokenSource? _idleStop;
     FocusMonitor? _focus;
 
+    /// The secure-desktop helper (lock screen, UAC), when this is the
+    /// user-level host and the WinRemoteSecure service is installed.
+    public SecureLink? Secure { get; init; }
+    /// Ctrl+Alt+Del handler for a host that is itself on the secure desktop
+    /// (the helper's sign-in screen listener).
+    public Func<bool>? SecureAttention { get; init; }
+    /// The helper's sign-in screen listener: raise the phone's keyboard at once.
+    public bool AnnounceTextInput { get; init; }
+    /// The helper's sign-in screen listener: type ASCII as real keys.
+    public bool TypeAsciiAsKeys { get; init; }
+
+    // While the input desktop is a secure one, video and input go through the
+    // helper instead of our own capture and SendInput (Windows lets neither a
+    // user process see nor touch that desktop).
+    bool _handedOff;
+    int _handoffBps;   // what the helper was asked for, for the ping's bitrate field
+    int _sentW, _sentH;
+
     public Server(Identity id, Options opt, Action<string> log)
     {
         _id = id; _opt = opt; _log = log;
+    }
+
+    void WireSecure()
+    {
+        var sec = Secure;
+        if (sec is null) return;
+        sec.DesktopChanged += name => OnDesktop(name);
+        sec.Config += cfg =>
+        {
+            lock (_gate)
+            {
+                if (!_handedOff) return;
+                _lastConfig = cfg;
+                if (_active is { Ready: true } a) a.Enqueue(MessageType.VideoConfig, cfg);
+            }
+        };
+        sec.Frame += (f, key) =>
+        {
+            Session? a;
+            lock (_gate) a = _handedOff ? _active : null;
+            if (a is { Ready: true }) a.EnqueueFrame(f, key);
+        };
+        sec.CursorPos += p =>
+        {
+            Session? a;
+            lock (_gate) a = _handedOff ? _active : null;
+            if (a is { Ready: true }) a.Enqueue(MessageType.CursorPos, p);
+        };
+        sec.Started += (w, h) => OnHelperStarted(w, h);
+        sec.Refused += reason => OnHelperRefused(reason);
+        sec.Lost += () => OnDesktop(SecureConstants.DefaultDesktop, "helper gone");
+        sec.Start();
+    }
+
+    /// Lock screen, UAC, Ctrl+Alt+Del screen: 1 if the session is locked, else 3.
+    static byte SecureStatus() => SecureWin32.IsSessionLocked(SecureWin32.CurrentSessionId()) == true ? (byte)1 : (byte)3;
+
+    void OnDesktop(string name, string? why = null)
+    {
+        lock (_gate)
+        {
+            var s = _active;
+            bool secure = SecureConstants.IsSecureDesktop(name);
+            if (secure && !_handedOff && s is not null)
+            {
+                if (s.SecureToken is null)
+                {
+                    _log($"input desktop is {name}: this session has no helper token, so the phone can't see or use it");
+                    s.Enqueue(MessageType.HostStatus, [SecureStatus()]);
+                    return;
+                }
+                BeginHandoff(s, $"input desktop {name}");
+            }
+            else if (!secure && _handedOff) EndHandoff(why ?? $"input desktop {name}");
+        }
+    }
+
+    /// Call under _gate.
+    void BeginHandoff(Session s, string why)
+    {
+        _handedOff = true;
+        s.ReleaseLocalInput();
+        var old = _streamer;
+        int bps = old?.Bitrate ?? (_ceilBps == 0 ? _opt.Bitrate : Math.Min(_ceilBps, 6_000_000));
+        int width = old?.MaxWidth ?? (_ceilWidth == 0 ? _opt.MaxWidth : _ceilWidth);
+        int fps = _ceilFps == 0 ? _opt.Fps : _ceilFps;
+        _streamer = null;
+        _lastConfig = null;
+        try { old?.Dispose(); } catch (Exception e) { _log($"releasing capture failed: {e.Message}"); }
+        _handoffBps = bps;
+        Secure!.StartStream(s.SecureToken!, width, fps, bps, _display);
+        byte status = SecureStatus();
+        if (s.Ready)
+        {
+            s.Enqueue(MessageType.HostStatus, [status]);
+            if (status == 1) s.Enqueue(MessageType.FocusState, [1]);   // PIN or password: raise the keyboard
+        }
+        _log($"handing video and input to the secure-desktop helper ({why}; {(status == 1 ? "locked" : "secure desktop")})");
+    }
+
+    /// Call under _gate.
+    void EndHandoff(string why)
+    {
+        _handedOff = false;
+        Secure?.StopStream();
+        _lastConfig = null;
+        var s = _active;
+        _log($"taking video and input back from the helper ({why})");
+        if (s is null) return;
+        RestoreOwnCapture(s, 0);
+    }
+
+    /// Our own capture again after the secure desktop. The desktop switch can
+    /// take a moment, so retry for a few seconds. Call under _gate.
+    void RestoreOwnCapture(Session s, int attempt)
+    {
+        if (_handedOff || !ReferenceEquals(_active, s)) return;
+        try
+        {
+            if (_ceilBps == 0) { _ceilBps = _opt.Bitrate; _ceilFps = _opt.Fps; _ceilWidth = _opt.MaxWidth; }
+            _streamer ??= CreateStreamer(_ceilWidth, _ceilFps, _ceilBps);
+        }
+        catch (Exception e)
+        {
+            if (attempt < 20)
+            {
+                _ = Task.Delay(500).ContinueWith(_ => { lock (_gate) RestoreOwnCapture(s, attempt + 1); });
+                if (attempt == 0) _log($"capture not back yet ({e.Message}); retrying");
+            }
+            else _log($"capture did not come back: {e.Message}");
+            return;
+        }
+        if (!s.Ready) { CompleteActivation(s, _streamer.Width, _streamer.Height); return; }
+        if (_streamer.Width != _sentW || _streamer.Height != _sentH) SendHelloOK(s, _streamer.Width, _streamer.Height);
+        var cfg = _streamer.CurrentConfig;
+        if (cfg is not null) s.Enqueue(MessageType.VideoConfig, cfg);
+        _streamer.RequestKeyframe();
+        s.Enqueue(MessageType.HostStatus, [2]);
+        s.Enqueue(MessageType.FocusState, [(byte)(_focus?.Current == true ? 1 : 0)]);
+        SendDisplayList(s);
+    }
+
+    void OnHelperStarted(int w, int h)
+    {
+        lock (_gate)
+        {
+            var s = _active;
+            if (!_handedOff || s is null) return;
+            _log($"helper is streaming the secure desktop at {w}x{h}");
+            if (!s.Ready) { CompleteActivation(s, w, h); return; }
+            if (w != _sentW || h != _sentH) SendHelloOK(s, w, h);
+        }
+    }
+
+    void OnHelperRefused(string reason)
+    {
+        lock (_gate)
+        {
+            _log($"helper refused to stream: {reason}");
+            if (!_handedOff) return;
+            _handedOff = false;
+            if (_active is { } s) RestoreOwnCapture(s, 0);
+        }
+    }
+
+    /// Video and input for this message go to the helper while handed off.
+    internal bool RouteSecureInput(Session s, MessageType type, byte[] payload)
+    {
+        lock (_gate)
+        {
+            if (!_handedOff || !ReferenceEquals(_active, s)) return false;
+        }
+        // Ctrl+Alt+Del typed here is caught by the helper's own injector,
+        // which tracks the modifiers it holds.
+        Secure!.Input(type, payload);
+        return true;
+    }
+
+    /// Ctrl+Alt+Del from the phone (SecureAttention message or the keys).
+    internal bool SendSecureAttention(Session s)
+    {
+        if (Secure is { Connected: true } sec && s.SecureToken is { } tok)
+        {
+            sec.SecureAttention(tok);
+            _log($"{s.Who}: Ctrl+Alt+Del: asked the helper for the Secure Attention Sequence");
+            return true;
+        }
+        if (SecureAttention is { } local) return local();
+        _log($"{s.Who}: Ctrl+Alt+Del: no secure-desktop helper for this session (is the WinRemoteSecure service installed?)");
+        return false;
     }
 
     public static List<IPAddress> TailscaleAddresses()
@@ -52,6 +240,7 @@ sealed class Server
 
     public async Task RunAsync(CancellationToken ct)
     {
+        WireSecure();
         var addrs = new List<IPAddress> { IPAddress.Loopback };
         if (!_opt.LoopbackOnly)
         {
@@ -108,6 +297,7 @@ sealed class Server
         tcp.SendBufferSize = 256 * 1024;
         var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
         Session? session = null;
+        byte[]? secureToken = null;
         try
         {
             // Pre-auth: TLS handshake plus hello within 5 s, frames of 1 KB or less.
@@ -122,7 +312,10 @@ sealed class Server
                     CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
                 }, pre.Token);
 
-                var nonce = RandomNumberGenerator.GetBytes(32);
+                // The helper's nonce when there is a helper, so it can check
+                // the phone's proof itself and trust this session.
+                var helperNonce = Secure is { Connected: true } sec ? await sec.GetNonceAsync() : null;
+                var nonce = helperNonce ?? RandomNumberGenerator.GetBytes(32);
                 var challenge = new byte[33];
                 challenge[0] = ProtocolConstants.Version2;
                 nonce.CopyTo(challenge, 1);
@@ -139,10 +332,18 @@ sealed class Server
                     return;
                 }
                 lock (_backoff) _backoff.Remove(remote);
+                if (helperNonce is not null)
+                {
+                    secureToken = await Secure!.VerifyAsync(nonce, hello!.Value.payload.AsMemory(1, 32));
+                    _log(secureToken is null ? $"{who}: secure desktop unavailable for this session"
+                                             : $"{who}: helper confirmed the phone (lock screen and UAC reachable)");
+                }
             }
 
-            var injector = new InputInjector(_opt.DryInput, _opt.ScrollFactor, _opt.PointerScale, _log) { Verbose = _opt.InputLog };
-            session = new Session(ssl, tcp.Client, who, injector, _log, _opt);
+            var injector = new InputInjector(_opt.DryInput, _opt.ScrollFactor, _opt.PointerScale, _log) { Verbose = _opt.InputLog, TypeAsciiAsKeys = TypeAsciiAsKeys };
+            session = new Session(ssl, tcp.Client, who, injector, _log, _opt) { SecureToken = secureToken };
+            var sess = session;
+            if (Secure is not null || SecureAttention is not null) injector.SecureAttention = () => SendSecureAttention(sess);
             Activate(session);
             await session.RunAsync(this, ct);
         }
@@ -226,42 +427,79 @@ sealed class Server
             _active = s;
             _idleStop?.Cancel();
             _idleStop = null;
-            if (_streamer is null)
+            if (_handedOff)
             {
-                if (_ceilBps == 0) { _ceilBps = _opt.Bitrate; _ceilFps = _opt.Fps; _ceilWidth = _opt.MaxWidth; }
-                _streamer = CreateStreamer(_ceilWidth, _ceilFps, _ceilBps);
-                _log($"streaming {_streamer.OutputName} at {_streamer.Width}x{_streamer.Height} {_ceilFps} fps, " +
-                     $"{_ceilBps / 1_000_000.0:0.#} Mbit/s via {_streamer.EncoderName}");
+                // The previous phone was on the secure desktop: stop that stream;
+                // this session decides afresh below.
+                Secure?.StopStream();
+                _handedOff = false;
             }
-            // helloOK goes first, then the parameter sets, then a fresh keyframe.
-            // Video for this session is gated on Ready so nothing overtakes helloOK.
-            var info = new HostInfo
+            if (_ceilBps == 0) { _ceilBps = _opt.Bitrate; _ceilFps = _opt.Fps; _ceilWidth = _opt.MaxWidth; }
+            if (Secure is { } sec && SecureConstants.IsSecureDesktop(sec.Desktop) && s.SecureToken is not null)
             {
-                DisplayWidth = _streamer.Width, DisplayHeight = _streamer.Height,
-                HostName = Environment.MachineName, Os = "windows", ProtocolVersion = 2,
-            };
-            s.Enqueue(MessageType.HelloOK, JsonSerializer.SerializeToUtf8Bytes(info));
-            var cfg = _lastConfig ?? _streamer.CurrentConfig;
-            if (cfg is not null) s.Enqueue(MessageType.VideoConfig, cfg);
-            s.Ready = true;
-            SendDisplayList(s);
-            _streamer.RequestKeyframe();
-            if (_opt.FocusDetection)
+                // Connected while the PC is locked or a UAC prompt is up: the
+                // helper streams; helloOK waits for its picture size.
+                BeginHandoff(s, $"connected while the input desktop is {sec.Desktop}");
+            }
+            else
             {
-                if (_focus is null)
+                if (_streamer is null)
                 {
-                    _focus = new FocusMonitor(_log);
-                    _focus.Changed += isText =>
-                    {
-                        var a = _active;
-                        if (a is { Ready: true }) a.Enqueue(MessageType.FocusState, [(byte)(isText ? 1 : 0)]);
-                    };
+                    _streamer = CreateStreamer(_ceilWidth, _ceilFps, _ceilBps);
+                    _log($"streaming {_streamer.OutputName} at {_streamer.Width}x{_streamer.Height} {_ceilFps} fps, " +
+                         $"{_ceilBps / 1_000_000.0:0.#} Mbit/s via {_streamer.EncoderName}");
                 }
-                else if (_focus.Current is bool cur) s.Enqueue(MessageType.FocusState, [(byte)(cur ? 1 : 0)]);
+                CompleteActivation(s, _streamer.Width, _streamer.Height);
             }
         }
         old?.Close();
         _log($"client connected ({s.Who})");
+    }
+
+    void SendHelloOK(Session s, int w, int h)
+    {
+        var info = new HostInfo
+        {
+            DisplayWidth = w, DisplayHeight = h,
+            HostName = Environment.MachineName, Os = "windows", ProtocolVersion = 2,
+        };
+        s.Enqueue(MessageType.HelloOK, JsonSerializer.SerializeToUtf8Bytes(info));
+        _sentW = w; _sentH = h;
+    }
+
+    /// helloOK first, then the parameter sets, then a fresh keyframe. Video
+    /// for this session is gated on Ready so nothing overtakes helloOK. Call under _gate.
+    void CompleteActivation(Session s, int w, int h)
+    {
+        SendHelloOK(s, w, h);
+        var cfg = _lastConfig ?? _streamer?.CurrentConfig;
+        if (cfg is not null) s.Enqueue(MessageType.VideoConfig, cfg);
+        s.Ready = true;
+        if (_handedOff)
+        {
+            Secure?.Keyframe();
+            byte status = SecureStatus();
+            s.Enqueue(MessageType.HostStatus, [status]);
+            if (status == 1) s.Enqueue(MessageType.FocusState, [1]);
+            return;
+        }
+        SendDisplayList(s);
+        _streamer?.RequestKeyframe();
+        if (AnnounceTextInput) s.Enqueue(MessageType.FocusState, [1]);
+        if (_opt.FocusDetection)
+        {
+            if (_focus is null)
+            {
+                _focus = new FocusMonitor(_log);
+                _focus.Changed += isText =>
+                {
+                    Session? a;
+                    lock (_gate) a = _handedOff ? null : _active;
+                    if (a is { Ready: true }) a.Enqueue(MessageType.FocusState, [(byte)(isText ? 1 : 0)]);
+                };
+            }
+            else if (_focus.Current is bool cur) s.Enqueue(MessageType.FocusState, [(byte)(cur ? 1 : 0)]);
+        }
     }
 
     /// setQuality2 / setQuality from the client: new ceilings. Auto adapts below them.
@@ -407,7 +645,7 @@ sealed class Server
             await Task.Delay(1000, ct);
             Session? s;
             int bps;
-            lock (_gate) { s = _active; bps = _streamer?.Bitrate ?? 0; }
+            lock (_gate) { s = _active; bps = _handedOff ? _handoffBps : _streamer?.Bitrate ?? 0; }
             if (s is null || !s.Ready) continue;
             if (s.SilentMs > 10_000)
             {
@@ -425,6 +663,8 @@ sealed class Server
         {
             if (!ReferenceEquals(_active, s)) return;
             _active = null;
+            if (_handedOff) { Secure?.StopStream(); _handedOff = false; }
+            if (s.SecureToken is not null) Secure?.EndSession();
             _log($"client left ({s.Who}); capture stops in {_opt.IdleGraceSeconds} s unless a client returns");
             var cts = new CancellationTokenSource();
             _idleStop = cts;
@@ -446,7 +686,14 @@ sealed class Server
         }
     }
 
-    internal void RequestKeyframe() { lock (_gate) _streamer?.RequestKeyframe(); }
+    internal void RequestKeyframe()
+    {
+        lock (_gate)
+        {
+            if (_handedOff) Secure?.Keyframe();
+            else _streamer?.RequestKeyframe();
+        }
+    }
 
     async Task StatsLoop(CancellationToken ct)
     {
@@ -516,6 +763,12 @@ sealed class Session
 
     /// Set once helloOK is queued; video is withheld until then.
     public volatile bool Ready;
+
+    /// From the secure-desktop helper, if it confirmed this phone itself.
+    public byte[]? SecureToken { get; init; }
+
+    /// Before the helper takes over input: nothing stays pressed here.
+    public void ReleaseLocalInput() => _input.ReleaseAll();
 
     public long QueuedBytes => Interlocked.Read(ref _queuedBytes);
     public double RttMs => _rttMs;
@@ -652,7 +905,10 @@ sealed class Session
                     case MessageType.MouseMove or MessageType.MouseDown or MessageType.MouseUp
                         or MessageType.MouseMoveRel or MessageType.Scroll or MessageType.ScrollPhased
                         or MessageType.Key or MessageType.Text:
-                        _input.Handle(type, payload);
+                        if (_server is null || !_server.RouteSecureInput(this, type, payload)) _input.Handle(type, payload);
+                        break;
+                    case MessageType.SecureAttention:
+                        _server?.SendSecureAttention(this);
                         break;
                     case MessageType.Pong:
                         OnPong(payload);

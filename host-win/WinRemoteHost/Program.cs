@@ -21,6 +21,16 @@
 // --repair generates a new certificate and key, revoking every paired device.
 // --quit-on-stdin-eof stops cleanly (held keys released) when standard input
 // closes: how WinRemoteTray stops it, and it also stops if the tray dies.
+//
+// Secure desktop (lock screen, UAC, sign-in screen; see Secure/SecureHelper.cs):
+//   --secure-helper        the SYSTEM helper the WinRemoteSecure service starts
+//   --provision-secure     install.ps1's elevated step: copy this user's identity
+//                          for the helper (SYSTEM and Administrators only)
+//   --no-secure            don't look for the helper
+// Tests only: --test-user (helper as this user, its own identity),
+//   --test-desktop <name> and --test-desktop-flip <s> (pretend the input desktop
+//   is <name>, then Default after <s> seconds), --secure-pipe <name>,
+//   --secure-test-pipe (the host accepts a helper owned by this user).
 
 using System.IO;
 using WinRemote;
@@ -33,6 +43,9 @@ double scrollFactor = 2.0, pointerScale = 1.0;
 string? pairingFile = null, pairHost = null, qrFile = null;
 bool testAllKeyframes = false, quitOnStdinEof = false;
 double stallAfter = 0, stallFor = 0;
+bool secureHelper = false, provisionSecure = false, noSecure = false, testUser = false, secureTestPipe = false;
+string? testDesktop = null, securePipe = null;
+double testDesktopFlip = 0;
 for (int i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -56,6 +69,14 @@ for (int i = 0; i < args.Length; i++)
         case "--write-pairing-qr": qrFile = Next(); break;
         case "--test-all-keyframes": testAllKeyframes = true; break;
         case "--quit-on-stdin-eof": quitOnStdinEof = true; break;
+        case "--secure-helper": secureHelper = true; break;
+        case "--provision-secure": provisionSecure = true; break;
+        case "--no-secure": noSecure = true; break;
+        case "--test-user": testUser = true; break;
+        case "--test-desktop": testDesktop = Next(); break;
+        case "--test-desktop-flip": testDesktopFlip = double.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
+        case "--secure-pipe": securePipe = Next(); break;
+        case "--secure-test-pipe": secureTestPipe = true; break;
         case "--test-stall":
             {
                 var parts = Next().Split(',');
@@ -67,6 +88,42 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 fps = Math.Clamp(fps, 1, 60);
+
+if (provisionSecure)
+{
+    if (!Identity.IsElevated()) { Log("--provision-secure needs administrator rights (install.ps1 runs it elevated)"); return 65; }
+    try { Identity.ProvisionMachineCopy(Log); return 0; }
+    catch (Exception e) { Log($"--provision-secure failed: {e.Message}"); return 1; }
+}
+
+if (secureHelper)
+{
+    // Real runs (SYSTEM, no console) log to a file; tests log to the console.
+    Action<string> hlog = Log;
+    StreamWriter? file = null;
+    if (!testUser)
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(SecureHelper.LogPath)!);
+            if (File.Exists(SecureHelper.LogPath) && new FileInfo(SecureHelper.LogPath).Length > 5 * 1024 * 1024)
+                File.Move(SecureHelper.LogPath, Path.ChangeExtension(SecureHelper.LogPath, ".1.log"), overwrite: true);
+            file = new StreamWriter(new FileStream(SecureHelper.LogPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true };
+            var sync = new object();
+            hlog = m => { lock (sync) file.WriteLine($"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} {m}"); };
+        }
+        catch { }
+    }
+    using var hcts = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; hcts.Cancel(); };
+    if (quitOnStdinEof)
+        new Thread(() => { try { while (Console.In.ReadLine() is not null) { } } catch (IOException) { } hcts.Cancel(); }) { IsBackground = true }.Start();
+    var helper = new SecureHelper(new SecureHelper.Options(testUser, testDesktop, testDesktopFlip, securePipe, dryInput, inputLog,
+        scrollFactor, pointerScale, port), hlog);
+    int rc = await helper.RunAsync(hcts.Token);
+    file?.Dispose();
+    return rc;
+}
 
 using var id = Identity.LoadOrCreate(repair, Log);
 if (pairingFile is not null || qrFile is not null)
@@ -102,8 +159,10 @@ if (quitOnStdinEof)
     stdinReader.Start();
 }
 Log($"WinRemoteHost pid {Environment.ProcessId}");
+using var secure = noSecure ? null
+    : new SecureLink(securePipe ?? SecureConstants.HelperPipe(SecureWin32.CurrentSessionId()), secureTestPipe, Log);
 var server = new Server(id, new Server.Options(port, fps, mbps * 1_000_000, maxWidth, loopbackOnly, 30, constantRate,
-    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log);
+    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure };
 try { await server.RunAsync(cts.Token); }
 catch (OperationCanceledException) { }
 Log("stopped");

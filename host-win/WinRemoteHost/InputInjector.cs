@@ -221,6 +221,15 @@ sealed class InputInjector : IDisposable
             Log($"key: no Windows mapping for mac keycode {macCode}; ignored");
             return;
         }
+        if (down && vk == VK_DELETE && IsCtrlAlt(mods) && SecureAttention is { } sas)
+        {
+            // Ctrl+Alt+Del can't be injected (Windows ignores it from SendInput);
+            // it goes to the service's SendSAS instead, and nothing is pressed.
+            _sasSwallowed = true;
+            Log(sas() ? "Ctrl+Alt+Del: Secure Attention Sequence requested" : "Ctrl+Alt+Del: no secure-desktop service to send it");
+            return;
+        }
+        if (!down && vk == VK_DELETE && _sasSwallowed) { _sasSwallowed = false; return; }
         if (down)
         {
             var auto = PressModifiers(mods);
@@ -235,6 +244,22 @@ sealed class InputInjector : IDisposable
     }
 
     readonly Dictionary<ushort, List<ushort>> _pendingAuto = new();
+
+    const ushort VK_DELETE = 0x2E;
+    bool _sasSwallowed;
+
+    /// Ctrl+Alt+Del handler (SendSAS through the service). Returns false if
+    /// it couldn't be sent. Null: the keys are injected like any other.
+    public Func<bool>? SecureAttention { get; set; }
+
+    /// Ctrl and Alt both down, from the message's modifier bits (1 Cmd or 8
+    /// Control = Ctrl, 4 Option = Alt) or from latched modifier keys.
+    internal bool IsCtrlAlt(ushort mods)
+    {
+        bool ctrl = (mods & (1 | 8)) != 0 || _heldKeys.Contains(0xA2) || _heldKeys.Contains(0xA3) || _heldKeys.Contains(0x11);
+        bool alt = (mods & 4) != 0 || _heldKeys.Contains(0xA4) || _heldKeys.Contains(0xA5) || _heldKeys.Contains(0x12);
+        return ctrl && alt;
+    }
 
     /// Presses the modifiers in `mods` that aren't already held; returns them.
     List<ushort> PressModifiers(ushort mods)
@@ -266,6 +291,12 @@ sealed class InputInjector : IDisposable
         Send(Keyboard(vk, true), $"key up {KeyMap.Name(vk)} (vk 0x{vk:X2}) {why}");
     }
 
+    /// Type printable ASCII as real virtual keys (with Shift when needed)
+    /// instead of VK_PACKET Unicode events. The secure-desktop helper turns
+    /// this on: the sign-in and PIN fields are the place a Unicode packet is
+    /// most likely to be ignored. Anything else still goes as Unicode.
+    public bool TypeAsciiAsKeys { get; set; }
+
     void TypeText(string text)
     {
         var inputs = new List<INPUT>();
@@ -277,6 +308,20 @@ sealed class InputInjector : IDisposable
                 inputs.Add(Keyboard(KeyMap.VK_RETURN, false));
                 inputs.Add(Keyboard(KeyMap.VK_RETURN, true));
                 continue;
+            }
+            if (TypeAsciiAsKeys && ch is >= ' ' and <= '~')
+            {
+                short scan = VkKeyScanW(ch);
+                int shiftState = (scan >> 8) & 0xFF;
+                if (scan != -1 && shiftState is 0 or 1)
+                {
+                    ushort vk = (ushort)(scan & 0xFF);
+                    if (shiftState == 1) inputs.Add(Keyboard(KeyMap.VK_SHIFT, false));
+                    inputs.Add(Keyboard(vk, false));
+                    inputs.Add(Keyboard(vk, true));
+                    if (shiftState == 1) inputs.Add(Keyboard(KeyMap.VK_SHIFT, true));
+                    continue;
+                }
             }
             // One UTF-16 unit per event, so surrogate pairs (emoji) go through intact.
             inputs.Add(new INPUT { type = INPUT_KEYBOARD, ki = new KEYBDINPUT { wScan = ch, dwFlags = KEYEVENTF_UNICODE, dwExtraInfo = ExtraInfoTag } });
@@ -349,6 +394,9 @@ sealed class InputInjector : IDisposable
     public bool Verbose { get; set; }
 
     void Log(string s) => _log($"input: {s}");
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    static extern short VkKeyScanW(char ch);
 
     public void Dispose()
     {

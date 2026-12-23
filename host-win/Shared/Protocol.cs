@@ -33,6 +33,11 @@ public enum MessageType : byte
     /// client -> host puts the text on the PC's clipboard.
     ClipboardText = 0x24,
     Pong = 0x25,
+    /// Empty. Ctrl+Alt+Del: the host asks its secure-desktop service for
+    /// SendSAS (Windows ignores Ctrl+Alt+Del from SendInput). Host-side only so
+    /// far; shared/Protocol.swift needs the same case for a client button.
+    /// Until then the key bar's Ctrl+Alt (held) + Del does the same.
+    SecureAttention = 0x26,
 
     // host -> client
     /// The PC's monitors, sent after helloOK and after every switch:
