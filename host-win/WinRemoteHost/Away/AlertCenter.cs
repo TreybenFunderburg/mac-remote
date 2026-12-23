@@ -26,6 +26,9 @@ sealed class AwaySettings
     [JsonPropertyName("urgentInQuiet")] public bool UrgentInQuiet { get; set; } = true;
     [JsonPropertyName("kinds")] public Dictionary<string, bool> Kinds { get; set; } = DefaultKinds();
     [JsonPropertyName("tz")] public string Tz { get; set; } = "";
+    /// Send the APNs key to the Mac watchdog (so it can push "PC offline").
+    /// Off until Trey says yes; set only in the PC's settings file, never by the phone.
+    [JsonPropertyName("syncApnsToMac")] public bool SyncApnsToMac { get; set; }
 
     public static readonly string[] KindGroups = ["claude", "pc", "disk", "account", "health", "work"];
     static Dictionary<string, bool> DefaultKinds() => KindGroups.ToDictionary(k => k, _ => true);
@@ -52,6 +55,7 @@ sealed class AwaySettings
         try { s = JsonSerializer.Deserialize<AwaySettings>(json); }
         catch (JsonException) { error = "settings are not valid JSON"; return null; }
         if (s is null) { error = "no settings"; return null; }
+        s.SyncApnsToMac = false;   // the phone can't turn this on; AwayHub keeps the PC's value
         if (!ValidTime(s.QuietHours.Start) || !ValidTime(s.QuietHours.End)) { error = "quiet hours must be HH:mm"; return null; }
         if (s.Tz.Length > 64 || s.Tz.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '/' or '_' or '-' or '+'))) { error = "bad time zone"; return null; }
         var kinds = DefaultKinds();

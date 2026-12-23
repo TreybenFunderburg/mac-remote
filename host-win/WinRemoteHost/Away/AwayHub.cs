@@ -152,6 +152,7 @@ sealed class AwayHub : IDisposable
                     {
                         var s = AwaySettings.FromPhone(payload, out var err);
                         if (s is null) { _log($"{c.Who}: away settings refused: {err}"); return; }
+                        s.SyncApnsToMac = _settings.SyncApnsToMac;
                         _settings = s;
                         try { s.Save(_opt.SettingsPath); } catch (IOException e) { _log($"away: settings not saved: {e.Message}"); }
                         _lastSyncHash = null;
@@ -338,7 +339,8 @@ sealed class AwayHub : IDisposable
         _checklist = Checklist.Build(x);
     }
 
-    /// The Mac watchdog's copy: device tokens, the push key, how to reach and
+    /// The Mac watchdog's copy: device tokens, the push key (only with
+    /// syncApnsToMac, off by default), how to reach and
     /// wake the PC, the wake key and the settings (README-away.md).
     public JsonObject? SyncDocument()
     {
@@ -349,7 +351,8 @@ sealed class AwayHub : IDisposable
             ["v"] = 1,
             ["teamId"] = devices.FirstOrDefault()?.TeamId,
             ["devices"] = new JsonArray(devices.Select(d => (JsonNode)new JsonObject { ["token"] = d.Token, ["env"] = d.Env, ["topic"] = d.Topic }).ToArray()),
-            ["apns"] = _key is null ? null : new JsonObject { ["keyId"] = _key.KeyId, ["p8"] = _key.Pem },
+            // The push key goes to the Mac only when the PC's settings allow it.
+            ["apns"] = _key is null || !_settings.SyncApnsToMac ? null : new JsonObject { ["keyId"] = _key.KeyId, ["p8"] = _key.Pem },
             ["pc"] = new JsonObject
             {
                 ["tailscaleIp"] = WindowsProbes.TailscaleIp(),

@@ -313,6 +313,8 @@ static class AwayTests
             Check("day: claude time-sensitive", s.Delivery(new Alert("claude", "t", "b"), day) == (true, "time-sensitive", true));
             Check("kind off: not sent", !s.Delivery(new Alert("work", "t", "b"), day).send);
             Check("test always sent", s.Delivery(new Alert("test", "t", "b"), day).send);
+            Check("APNs key stays off the Mac by default", !new AwaySettings().SyncApnsToMac);
+            Check("the phone can't send the key to the Mac", AwaySettings.FromPhone("""{"syncApnsToMac":true}"""u8.ToArray(), out _) is { SyncApnsToMac: false });
             Check("bad time refused", AwaySettings.FromPhone("""{"quietHours":{"on":true,"start":"25:00","end":"07:00"}}"""u8.ToArray(), out _) is null);
             Check("bad zone refused", AwaySettings.FromPhone("""{"tz":"../../etc"}"""u8.ToArray(), out _) is null);
             Check("kind groups", AwaySettings.Group("pcOffline") == "pc" && AwaySettings.Group("update") == "pc" && AwaySettings.Group("blast") == "work");

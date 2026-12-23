@@ -26,10 +26,13 @@ Drop the key file into
 That is all. The key id comes from the file name, the team id and topic
 (bundle id) come from the phone's registration. The host checks the folder
 every minute; the folder must be writable only by this user, SYSTEM and
-Administrators (like `power-tools.json`). The key is never logged. The host
-copies it (with the device tokens) to the Mac watchdog over ssh
-(`~/.cwb-remote/sync.json`, mode 600), so "PC offline" works while the PC is
-down.
+Administrators (like `power-tools.json`). The key is never logged. The key
+stays on the PC unless `"syncApnsToMac": true` is set in the PC's
+`%LOCALAPPDATA%\WinRemoteHost\away-settings.json` (off by default; the phone
+can't change it). Only then does the host copy it to the Mac watchdog over ssh
+(`~/.cwb-remote/sync.json`, mode 600), so "PC offline" can be pushed while
+the PC is down. Without it the watchdog still wakes the PC but sends no
+pushes; device tokens and the wake key always sync.
 
 Without the key everything else works; the app's Before-trip page shows
 "Push key missing".
@@ -180,7 +183,7 @@ whenever it changes):
 
 ```json
 { "v": 1, "teamId": "...", "devices": [ { "token": "hex", "env": "production", "topic": "bundle id" } ],
-  "apns": { "keyId": "...", "p8": "-----BEGIN PRIVATE KEY-----..." },
+  "apns": null,   // or { "keyId": "...", "p8": "..." } only with syncApnsToMac
   "pc": { "tailscaleIp": "100.x", "hostPort": 7788, "wolMac": "aa:bb:cc:dd:ee:ff", "broadcast": "192.0.2.255" },
   "wakeKey": "hex", "settings": { "...": "Settings" } }
 ```
