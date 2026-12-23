@@ -31,6 +31,10 @@ enum PitWallEvent {
     case accountsLog([AccountsLogEntry])
     /// A switch happened (or failed): the top banner, with Undo.
     case banner(AccountsBanner)
+    /// Health, before-trip checklist, push and alert settings (0x74).
+    case away(AwaySnapshotWire)
+    /// An alert the host just pushed (0x75), for the toast.
+    case awayAlert(AwayAlertWire)
 }
 
 /// What the phone asks the host to do. All of these are typed verbs.
@@ -86,6 +90,12 @@ enum PitWallRequest: Equatable {
     /// Cheap Upright: the host resizes the focused Windows Terminal window to
     /// a phone shape (and back when false). No virtual display driver.
     case upright(Bool)
+    /// Health and checklist updates while the Wall or the Away pages show.
+    case awaySubscribe(Bool)
+    /// Push alert settings (quiet hours, kinds).
+    case awaySettings(AwaySettings)
+    /// This phone's APNs token, sent on every connect.
+    case pushRegister(PushRegisterWire)
 }
 
 /// A source of Wall data: the live control channel, or the DEBUG mock.
@@ -139,6 +149,14 @@ final class PitWallStore: ObservableObject {
     @Published private(set) var accountsLog: [AccountsLogEntry] = []
     /// The latest switch banner (dismissed by the user or after its undo window).
     @Published var banner: AccountsBanner?
+    /// Health, checklist, push and alert settings (host-win/README-away.md).
+    @Published private(set) var away: AwaySnapshotWire?
+    /// The token this phone last sent the PC in this connection.
+    @Published private(set) var pushTokenSent: String?
+    /// Screens showing away data (Wall, Away pages); subscribed while > 0.
+    private var awayWanted = 0
+    /// Where the watchdog's address is remembered (tests use their own).
+    var watchdogDefaults: UserDefaults = .standard
 
     let labels: AccountLabels
     private(set) var source: PitWallSource?
@@ -395,6 +413,41 @@ final class PitWallStore: ObservableObject {
         return id
     }
 
+    // MARK: Away
+
+    /// A screen with away data appeared (true) or went (false).
+    func wantAway(_ on: Bool) {
+        let before = awayWanted
+        awayWanted = max(0, awayWanted + (on ? 1 : -1))
+        if (before == 0) != (awayWanted == 0) { send(.awaySubscribe(awayWanted > 0)) }
+    }
+
+    /// After a (re)connect: the host forgot the subscription and the token.
+    func resubscribeAway() {
+        if awayWanted > 0 { send(.awaySubscribe(true)) }
+    }
+
+    /// Sends this phone's APNs token if connected and not sent on this connection yet.
+    func registerPush(_ r: PushRegisterWire) {
+        guard source?.isConnected == true, pushTokenSent != r.token, !r.token.isEmpty else { return }
+        send(.pushRegister(r))
+        pushTokenSent = r.token
+    }
+
+    func updateAwaySettings(_ s: AwaySettings) {
+        if var a = away { a.settings = s; away = a }
+        send(.awaySettings(s))
+    }
+
+    /// The PC pushes "Claude needs you" itself once it has this phone's token
+    /// and an APNs key, so the app's own local notifications would double up.
+    var remotePushActive: Bool {
+        guard let push = away?.push, push.keyPresent, push.devices > 0 else { return false }
+        return pushTokenSent != nil
+    }
+
+    var shouldPostLocalWait: Bool { !remotePushActive }
+
     // MARK: Events
 
     func apply(_ event: PitWallEvent) {
@@ -444,12 +497,17 @@ final class PitWallStore: ObservableObject {
         case .banner(let b):
             banner = b
             onBanner?(b)
+        case .away(let a):
+            away = a
+            if let w = a.watchdog, let host = w.host, !host.isEmpty { WatchdogStore.save(host: host, port: w.port, watchdogDefaults) }
+        case .awayAlert(let a):
+            notice = a.body.isEmpty ? a.title : "\(a.title): \(a.body)"
         }
     }
 
     /// Clears the source's state on disconnect so the next list primes again.
     func connectionChanged(connected: Bool) {
-        if !connected { primedList = false }
+        if !connected { primedList = false; pushTokenSent = nil }
     }
 
     /// Finds sessions that started waiting since the last update. A session

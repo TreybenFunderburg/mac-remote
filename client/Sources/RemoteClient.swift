@@ -70,7 +70,7 @@ final class RemoteClient: ObservableObject {
     /// 4 capture lost, 5 displays changed. nil until the host reports one.
     @Published var hostStatus: UInt8?
 
-    /// Power-tools and accounts messages (0x40-0x6F) for LiveControlSource.
+    /// Power-tools and accounts messages and away-ready messages (0x40-0x8F) for LiveControlSource.
     var onControlMessage: ((UInt8, Data) -> Void)?
     /// The streamed monitor's taskbar and DPI scale (Windows host, 0x54).
     @Published var displayInfo: DisplayInfoWire?

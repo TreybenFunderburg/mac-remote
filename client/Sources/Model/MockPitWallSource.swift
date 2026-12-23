@@ -77,10 +77,59 @@ final class MockPitWallSource: PitWallSource {
             onEvent?(.actionResult(ActionResult(actionId: p.title, requestId: p.requestId, state: "done", message: "Done")))
         case .requestLog:
             onEvent?(.accountsLog(Self.log(now: now)))
+        case .awaySubscribe(let on):
+            if on { onEvent?(.away(away)) }
+        case .awaySettings(let settings):
+            away.settings = settings
+            onEvent?(.away(away))
         default:
             break
         }
     }
+
+    /// Health, checklist and push for the Away screens. Placeholder values only.
+    private lazy var away: AwaySnapshotWire = {
+        let ms = Int64(now.timeIntervalSince1970 * 1000)
+        return AwaySnapshotWire(
+            at: ms,
+            health: AwayHealth(checkedAt: ms - 35_000, worst: "warn", items: [
+                AwayHealthItem(id: "host", label: "Host", state: "ok", value: "up 3 d"),
+                AwayHealthItem(id: "wsl", label: "WSL", state: "ok", value: "up"),
+                AwayHealthItem(id: "tailscale", label: "Tailscale", state: "ok", value: "connected"),
+                AwayHealthItem(id: "disk.M:", label: "M:", state: "warn", value: "31 GiB free", detail: "Floor 25 GiB"),
+                AwayHealthItem(id: "disk.C:", label: "C:", state: "ok", value: "212 GiB free"),
+                AwayHealthItem(id: "disk.linux", label: "Linux", state: "ok", value: "88 GiB free"),
+                AwayHealthItem(id: "ram", label: "Memory", state: "ok", value: "41% used"),
+                AwayHealthItem(id: "sessions", label: "Sessions", state: "ok", value: "7 running"),
+                AwayHealthItem(id: "watchdog", label: "Mac watchdog", state: "ok", value: "synced 2m ago"),
+            ]),
+            checklist: [
+                AwayCheckItem(id: "wu", label: "Windows Update paused", state: "warn", value: "not paused",
+                              detail: "A forced restart could leave the PC at the sign-in screen.",
+                              fix: AwayFix(action: "wu.pause", label: "Pause 5 weeks", params: ["days": .number(35)], risk: "medium")),
+                AwayCheckItem(id: "tailscale.pc", label: "Tailscale key (PC)", state: "ok", value: "expires in 179 days"),
+                AwayCheckItem(id: "tailscale.mac", label: "Tailscale key (Mac)", state: "bad", value: "expires in 18 days",
+                              manual: "In the Tailscale admin console, open Machines, pick the Mac, and choose Disable key expiry."),
+                AwayCheckItem(id: "rdp", label: "Remote Desktop backup", state: "ok", value: "on, Tailscale only"),
+                AwayCheckItem(id: "power", label: "Never sleeps on power", state: "ok", value: "sleep off, hibernate off"),
+                AwayCheckItem(id: "wol", label: "Wake-on-LAN", state: "warn", value: "off on the network adapter",
+                              fix: AwayFix(action: "power.fix", label: "Turn on", risk: "medium")),
+                AwayCheckItem(id: "accounts", label: "Accounts signed in", state: "ok", value: "7 of 7"),
+                AwayCheckItem(id: "disk", label: "Disk free", state: "ok", value: "all above 25 GiB"),
+                AwayCheckItem(id: "push", label: "Push alerts", state: "ok", value: "2 devices",
+                              fix: AwayFix(action: "push.test", label: "Send a test", risk: "low")),
+                AwayCheckItem(id: "watchdog", label: "Mac watchdog", state: "ok", value: "installed, synced"),
+                AwayCheckItem(id: "update", label: "Self-update", state: "ok", value: "ready"),
+                AwayCheckItem(id: "bios", label: "Power back on after an outage", state: "manual",
+                              manual: "In the PC's BIOS, set Restore after AC power loss to Power On."),
+            ],
+            push: AwayPush(keyPresent: true, keyId: "ABCDE12345", devices: 2, lastSentAt: ms - 3_600_000),
+            settings: AwaySettings(quietHours: AwayQuietHours(on: true, start: "22:30", end: "07:00")),
+            watchdog: AwayWatchdog(host: "watchdog.example", port: 7789, installed: true, lastSyncAt: ms - 120_000),
+            update: AwayUpdate(available: true, installed: "1.0.3", staged: nil,
+                               last: AwayUpdate.Last(at: ms - 86_400_000, result: "applied", detail: "1.0.3"))
+        )
+    }()
 
     private func publishAll() {
         onEvent?(.pc(Self.pc))

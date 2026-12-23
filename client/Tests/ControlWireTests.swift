@@ -115,7 +115,7 @@ final class ControlWireTests: XCTestCase {
         XCTAssertEqual(sent.last?.1["preArm"] as? Int, 50, "never above the threshold (the helper refuses that)")
         source.send(.signInInput(signInId: "si-1", text: "abc"))
         XCTAssertEqual(sent.last?.0, 0x62)
-        XCTAssertTrue(sent.allSatisfy { (0x40...0x6F).contains($0.0) })
+        XCTAssertTrue(sent.allSatisfy { (0x40...0x8F).contains($0.0) })
     }
 
     func testTailResultBecomesTranscript() {

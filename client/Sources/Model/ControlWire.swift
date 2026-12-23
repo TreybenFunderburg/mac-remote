@@ -3,8 +3,8 @@ import Foundation
 // The seam between the control messages and PitWallStore.
 //
 // Message numbers and JSON shapes come from shared/Protocol.swift (one source
-// of truth, mirrored by host-win/Shared/Protocol.cs): power tools 0x40-0x5F
-// and accounts 0x60-0x6F and 0x8C-0x8E. This file maps them onto the client's view models
+// of truth, mirrored by host-win/Shared/Protocol.cs): power tools 0x40-0x5F,
+// accounts 0x60-0x6F and 0x8C-0x8E, away-ready 0x70-0x77. This file maps them onto the client's view models
 // and turns the phone's requests into catalog actions and accounts ops.
 // A message that doesn't parse is dropped, never fatal; one bad item in a
 // list is dropped alone.
@@ -143,6 +143,9 @@ enum ControlCoding {
         "proc.kill": "xmark.octagon", "text.send": "text.cursor", "clip.pull": "clipboard", "clip.push": "doc.on.clipboard",
         "app.open": "app.badge", "pc.lock": "lock", "pc.signout": "rectangle.portrait.and.arrow.right",
         "pc.restart": "arrow.clockwise", "pc.shutdown": "power", "mac.check": "laptopcomputer", "audit.tail": "list.bullet.rectangle",
+        "host.restart": "arrow.triangle.2.circlepath", "wu.pause": "pause.circle", "power.fix": "bolt.badge.checkmark",
+        "rdp.fix": "rectangle.connected.to.line.below", "update.apply": "arrow.down.app", "push.test": "bell.badge",
+        "health.check": "stethoscope",
     ]
 
     static let consequences: [String: String] = [
@@ -152,6 +155,11 @@ enum ControlCoding {
         "pc.restart": "The PC restarts and waits at the sign-in screen. This app reconnects after.",
         "pc.shutdown": "The PC turns off. Nothing on this phone can turn it back on.",
         "claude.stop": "The session stops at its prompt. Its conversation is kept and can be resumed.",
+        "host.restart": "The remote host stops and starts again. This app reconnects in a few seconds; sessions keep running.",
+        "wu.pause": "Windows Update waits until the date shown. Security updates wait too.",
+        "power.fix": "The PC is set to never sleep on power, hibernation off, Wake-on-LAN on. The network drops for a few seconds.",
+        "rdp.fix": "Remote Desktop turns on as a backup, reachable over Tailscale only, with Network Level Authentication.",
+        "update.apply": "The new host build installs now. If it doesn't come back within 60 s, the old one returns by itself.",
     ]
 
     static func actions(_ c: PowerCatalog) -> [ActionItem] {
@@ -344,6 +352,12 @@ final class LiveControlSource: PitWallSource {
         case .accountsBanner:
             guard let b = AccountsWire.decode(AccountsBanner.self, payload), !b.message.isEmpty else { return }
             emit(.banner(b))
+        case .awaySnapshot:
+            guard let a = AwayWire.decode(AwaySnapshotWire.self, payload) else { return }
+            emit(.away(a))
+        case .awayAlert:
+            guard let a = AwayWire.decode(AwayAlertWire.self, payload), !(a.title.isEmpty && a.body.isEmpty) else { return }
+            emit(.awayAlert(a))
         default:
             break
         }
@@ -500,6 +514,12 @@ final class LiveControlSource: PitWallSource {
             out(.accountsSignInInput, AccountsWire.signInInput(sid, text))
         case .upright(let on):
             action(on ? "upright.on" : "upright.off", [:])
+        case .awaySubscribe(let on):
+            out(.awaySubscribe, AwayWire.subscribe(on))
+        case .awaySettings(let settings):
+            out(.awaySettings, AwayWire.settings(settings))
+        case .pushRegister(let r):
+            out(.pushRegister, AwayWire.register(r))
         }
     }
 

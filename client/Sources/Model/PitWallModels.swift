@@ -428,6 +428,8 @@ struct ActionItem: Hashable, Identifiable {
     /// The host's parameters; required ones the phone can't fill by itself
     /// open a form first.
     var params: [PowerParam] = []
+    /// Params already chosen (a before-trip fix): sent as is, not asked for.
+    var preset: [String: JSONValue] = [:]
 }
 
 struct ActionResult: Hashable {

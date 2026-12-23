@@ -31,8 +31,9 @@ struct PairingLink: Equatable {
         self.pin = pin
     }
 
-    /// The hello payload answering an authChallenge.
-    func helloPayload(challenge: Data) -> Data? {
+    /// The hello payload answering an authChallenge. `caps`: hello's u32
+    /// clientCaps (ClientCaps.control for a control channel).
+    func helloPayload(challenge: Data, caps: UInt32 = 0) -> Data? {
         guard challenge.count >= 33, challenge.u8(0) == 2 else { return nil }
         let nonce = challenge.subdata(in: (challenge.startIndex + 1)..<(challenge.startIndex + 33))
         var message = Data("mrw2".utf8)
@@ -41,7 +42,7 @@ struct PairingLink: Equatable {
         let mac = HMAC<SHA256>.authenticationCode(for: message, using: SymmetricKey(data: key))
         var out = Data([2])
         out.append(Data(mac))
-        out.append(Data.from(u32: 0))   // client capabilities: none yet
+        out.append(Data.from(u32: caps))
         return out
     }
 
