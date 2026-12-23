@@ -106,8 +106,9 @@ is locked" instead of a frozen picture. Running elevated doesn't fix UAC either:
 can't drive elevated windows (Task Manager, admin shells). An optional second task, "Run with highest privileges", fixes that, at
 the cost of a network-facing elevated process. **Off by default.** Lock-screen fallback: enable RDP limited to tailnet addresses and
 unlock with the Windows App. To give the session back to the console afterward, run an admin shortcut doing `tscon <session>
-/dest:console`, then reconnect with this app. Real lock-screen and UAC capture would need a SYSTEM service that launches a helper on
-Winlogon, the way Sunshine works. That's out of scope.
+/dest:console`, then reconnect with this app. Real lock-screen and UAC capture needs a SYSTEM service that launches a helper on
+Winlogon, the way Sunshine works. *Update 12-22: built as the WinRemoteSecure service, see
+host-win/README.md "Secure desktop".*
 
 **1.8 Budget (targets, measured in M1/M3).** With no client: listening socket only, about 0% CPU, under 60 MB working set; the D3D
 device and encoder are released 30 s after the last client leaves (that grace period also makes reconnects instant). Streaming

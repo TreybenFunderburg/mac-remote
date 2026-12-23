@@ -2,8 +2,9 @@
 
 C#/.NET 10 host for the MacRemote iOS client. See `../PLAN-windows-ipad-iphone.md`.
 
-Status: **M5 written** (M3 plus install scripts, tray and monitor picker; the
-scripts have only been dry-run with `-WhatIf`). Desktop Duplication of the
+Status: **M5 installed** on Trey's PC (tray, logon task, firewall rule);
+**secure desktop written** (service + helper, unit- and loopback-tested, not
+installed yet). Desktop Duplication of the
 chosen monitor (primary by default) →
 D3D11 video processor (BGRA → NV12 on the GPU) → Media Foundation hardware
 H.264 (NVIDIA's NVENC MFT) → AVCC `videoFrame`s, SPS/PPS as `videoConfig`,
@@ -25,8 +26,9 @@ into the video (DXGI pointer shape blended into the captured frame). UI
 Automation watches the focused element; when it accepts typing (an editable
 Edit, Document or ComboBox, or a caret in the foreground window) the host
 sends `focusState` 1 and the iPhone/iPad raises its keyboard. Input runs as a
-normal user process, so it cannot reach elevated windows (UAC prompts, admin
-apps) or the secure desktop: that is Windows policy.
+normal user process, so it cannot reach elevated windows (admin apps) or the
+secure desktop on its own; the optional secure-desktop service below covers
+the lock screen, UAC prompts and Ctrl+Alt+Del.
 
 ## Build and run (on Windows)
 
@@ -106,6 +108,106 @@ given to the tray are passed to the host.
 left to right. The client shows a monitor menu when there are two or more;
 `selectDisplay` (0x21) rebuilds capture on that monitor (keeping size, rate and
 bitrate) and input maps onto it. The choice lasts while the host runs.
+
+## Secure desktop: lock screen, UAC, Ctrl+Alt+Del, sign-in screen
+
+Windows keeps the lock screen, UAC prompts and the Ctrl+Alt+Del screen on a
+separate desktop (Winlogon) that a normal user process can neither capture
+nor type into. `install.ps1` therefore also installs a small service, as
+AnyDesk and TeamViewer do (skip it with `-NoSecureDesktop`):
+
+- **WinRemoteSecure** (`WinRemoteSvc.exe`, LocalSystem, Automatic: starts at
+  boot, before anyone signs in) keeps one helper running in the active
+  console session: `WinRemoteHost.exe --secure-helper`, started as SYSTEM with
+  `CreateProcessAsUser` on `winsta0\winlogon` (its own SYSTEM token, duplicated,
+  `TokenSessionId` set to `WTSGetActiveConsoleSessionId()`). It restarts the
+  helper when it exits (backoff 1, 2, 4 ... 60 s), when the console moves to
+  another session, and when someone signs in or out. Both live in
+  `%ProgramFiles%\WinRemoteHost\secure`, which only administrators can change.
+- **The helper** serves `\\.\pipe\WinRemoteSecure-<session>` to the user's host
+  only: owner SYSTEM, read/write for SYSTEM and the session's user, network
+  logons denied, remote clients rejected, first instance only (the host also
+  checks the owner is SYSTEM, so a squatting pipe can't pose as the helper).
+  It opens no network port (except with `-SignInScreen`, below).
+- **Who it works for.** For each phone connection the host asks the helper for
+  the `authChallenge` nonce and passes the phone's `hello` HMAC back. The
+  helper checks it against its own copy of the pairing key and certificate pin
+  (`--provision-secure`, run elevated by `install.ps1`, copies it to
+  `%ProgramData%\WinRemoteHost\secure`, SYSTEM and Administrators only) and
+  only then issues a session token. Without a valid token it streams nothing
+  and injects nothing, and even with one only while the input desktop is not
+  the user's `Default` desktop. The token is revoked when the phone leaves.
+  After a re-pair the copy is stale: the helper refuses every phone (the host
+  logs why) until `install.ps1` runs again.
+- **Handoff.** The helper reports the input desktop's name every time it
+  changes. On `Winlogon` (Win+L, idle lock, UAC, Ctrl+Alt+Del) the user host
+  stops its own capture and relays the helper's video and the phone's input
+  over the pipe; on `Default` it takes them back and sends a fresh keyframe.
+  The phone keeps its one connection. `hostStatus` says 1 (locked) or 3 (secure
+  desktop) and 2 when it's over; on the lock screen `focusState` 1 raises the
+  phone's keyboard for the PIN. Typed ASCII goes in as real keys there.
+- **Ctrl+Alt+Del.** Ctrl and Alt (held, or as modifiers) plus Del from the
+  phone, or the new message `secureAttention` (0x26, not in the client yet),
+  never reach SendInput: the helper asks the service, which checks the caller
+  is the helper it started and calls `SendSAS`. Windows honors that only if the
+  policy value `SoftwareSASGeneration` allows services (1 or 3); `install.ps1`
+  sets it (and only it), recording the old value for `uninstall.ps1`.
+- **`-SignInScreen` (off by default).** After a reboot nobody is signed in, so
+  there is no user host. With this switch the helper itself serves the phone
+  while nobody is signed in to the console: same port, same certificate and
+  key (the phone sees the same PC), Tailscale and loopback only, plus a second
+  Tailscale-only firewall rule for the Program Files copy. It closes the port
+  as soon as someone signs in, and the user's host takes over.
+- **Logs:** `%ProgramData%\WinRemoteHost\logs\secure-service.log` and
+  `secure-helper.log` (readable by Users; never typed text or keys).
+
+Known limit: the user's own host holds the pairing key (it authenticates the
+phone), so malware already running as this user could read it and drive the
+secure desktop through the helper, including clicking Yes on a UAC prompt.
+Moving the key into the SYSTEM side only (the host would ask the helper to
+check every phone, and the tray would get its pairing QR from the helper)
+closes that; not done yet.
+
+Tests without installing anything (`Tests` project, and the helper in test
+mode as the signed-in user, which pretends the input desktop is Winlogon):
+
+```powershell
+dotnet build host-win.slnx -c Release
+.\Tests\bin\Release\net10.0-windows\Tests.exe              # unit tests, exit 0 = all passed
+# end to end: helper (test mode) + host + Probe on loopback, input dry-run
+.\WinRemoteHost\...\WinRemoteHost.exe --secure-helper --test-user --test-desktop Winlogon --test-desktop-flip 25 --secure-pipe T1 --dry-input
+.\WinRemoteHost\...\WinRemoteHost.exe --loopback-only --port 7790 --secure-pipe T1 --secure-test-pipe --dry-input --no-focus --write-pairing pair.txt
+.\Probe\...\Probe.exe 127.0.0.1 --port 7790 --pair pair.txt --seconds 38 --script script.txt
+```
+
+### Test plan on the real PC (after `install.ps1`, with Trey)
+
+Watch `secure-service.log`, `secure-helper.log` and `host.log` while testing.
+
+1. **Install.** `install.ps1` (one UAC prompt). Expect in `secure-service.log`:
+   `SoftwareSASGeneration = 1`, `helper started in session N on
+   winsta0\winlogon`; in `secure-helper.log`: `input desktop: Default`, then
+   `host connected over the pipe`; in `host.log`: `secure desktop: connected to
+   the helper`. Connect from the phone: `helper confirmed the phone`.
+2. **Lock, then unlock from the phone.** Win+L on the PC (or let it idle-lock).
+   Expect `handing video and input to the secure-desktop helper (... locked)`;
+   the phone shows the lock screen. Tap it, type the PIN or password, press
+   return: the desktop comes back and `taking video and input back`.
+3. **UAC.** Start something that asks for elevation (for example Task Manager
+   > Run new task > tick "administrator"). The phone shows the dimmed UAC
+   prompt (`secure desktop`); tap **Yes**. Also try **No**.
+4. **Ctrl+Alt+Del.** On the phone hold Ctrl and Alt (long-press each) and tap
+   Del. Expect `SendSAS (Ctrl+Alt+Del) for helper pid ...` and the Ctrl+Alt+Del
+   screen on the phone; tap Cancel.
+5. **Reboot to the sign-in screen** (only after `install.ps1 -SignInScreen`).
+   Restart the PC; don't sign in at the PC. The service starts at boot; when
+   Tailscale is up, `secure-helper.log` says `nobody is signed in: serving the
+   sign-in screen`. Connect from the phone, sign in with PIN or password. Expect
+   `someone signed in: closing the sign-in screen listener`, the helper
+   restarted for the new session, and the phone reconnecting to the user's
+   host within a few seconds.
+6. **Re-pair warning.** After "Re-pair" (`--repair`) the helper refuses the
+   phone (`helper refused this phone`) until `install.ps1` runs again.
 
 ## Network behavior (M3)
 
