@@ -12,6 +12,8 @@ struct AccountsView: View {
     @State private var signInFor: AgentAccount?
     @State private var renaming: AgentAccount?
     @State private var settingsFor: AgentTool?
+    @State private var orderFor: AgentTool?
+    @State private var showLog = false
     @AppStorage("accountsPage") private var page: Page = .cards
 
     var body: some View {
@@ -36,11 +38,15 @@ struct AccountsView: View {
                         if let plan = store.switchPlans[tool], plan.running { SwitchProgressCard(plan: plan) }
                         else { SwitchBanner(tool: tool) }
                     }
+                    if !store.accounts(.claude).isEmpty, store.switchPlans[.claude]?.running != true {
+                        SwitchAllCard(tool: .claude, onOrder: { orderFor = .claude }, onLog: { showLog = true })
+                    }
                     if page == .usage {
                         ForEach(AgentTool.allCases) { tool in UsageSection(tool: tool, onSignIn: startSignIn).id(tool) }
                     } else {
                         ForEach(AgentTool.allCases) { tool in section(tool).id(tool) }
                     }
+                    RemoteLinksSection()
                     Text("Names come from this \(deviceName) or the PC's config. Long-press a card to rename it. Tokens never leave the PC.")
                         .font(.pitFootnote).foregroundStyle(Pit.ink3)
                 }
@@ -56,6 +62,13 @@ struct AccountsView: View {
                     try? await Task.sleep(for: .milliseconds(600))
                     proxy.scrollTo(tool, anchor: .top)
                 }
+                if args["pitOrder"] != nil { orderFor = .claude }
+                if args["pitAutoSwitch"] != nil { settingsFor = .claude }
+                if args["pitLog"] != nil { showLog = true }
+                if args["pitLinks"] != nil {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    proxy.scrollTo("remoteLinks", anchor: .top)
+                }
             }
             #endif
         }
@@ -65,6 +78,8 @@ struct AccountsView: View {
         .sheet(item: $signInFor) { SignInSheet(account: $0) }
         .sheet(item: $renaming) { RenameSheet(account: $0) }
         .sheet(item: $settingsFor) { AutoSwitchSheet(tool: $0) }
+        .sheet(item: $orderFor) { OrderSheet(tool: $0) }
+        .sheet(isPresented: $showLog) { SwitchLogSheet() }
         .onAppear {
             if let f = store.signIn, f.isOpen, signInFor == nil { signInFor = store.account(f.accountId) }
         }
@@ -197,6 +212,17 @@ struct UsageRow: View {
             } else {
                 ForEach(UsageText.windows(a)) { w in bar(w) }
             }
+            if a.hasRoom && !a.active && a.isSignedIn {
+                Label("Has room", systemImage: "checkmark.seal.fill").font(.pitCaption).foregroundStyle(Pit.goInk)
+            }
+            if let warn = UsageText.loginWarning(a) {
+                HStack(spacing: 8) {
+                    Label(warn, systemImage: "clock.badge.exclamationmark").font(.pitCaption).foregroundStyle(Pit.amberInk)
+                    Spacer(minLength: 4)
+                    Button("Sign in again", action: onSignIn).font(.pitCaption.weight(.semibold)).foregroundStyle(Pit.redInk)
+                        .fixedSize().frame(minHeight: 44).contentShape(Rectangle())
+                }
+            }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .accessibilityElement(children: .combine)
@@ -247,6 +273,16 @@ enum UsageText {
     static func windows(_ a: AgentAccount) -> [UsageWindow] {
         func rank(_ w: UsageWindow) -> Int { w.key == "5h" ? 0 : (w.key == "week" ? 1 : 2) }
         return a.windows.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+    }
+
+    /// "Sign-in ends in 6 days" when the login ends within 10 days.
+    static func loginWarning(_ a: AgentAccount, now: Date = Date()) -> String? {
+        guard let end = a.loginExpiresAt, a.loginWarn || end.timeIntervalSince(now) < 10 * 86400 else { return nil }
+        let s = end.timeIntervalSince(now)
+        if s <= 0 { return "Sign-in has ended" }
+        let days = Int(s / 86400)
+        if days == 0 { return "Sign-in ends today" }
+        return "Sign-in ends in \(days) day\(days == 1 ? "" : "s")"
     }
 
     static func title(_ w: UsageWindow) -> String {
@@ -321,6 +357,7 @@ struct AutoSwitchSheet: View {
     let tool: AgentTool
     @State private var threshold = 100
     @State private var mode: AutoSwitchMode = .ask
+    @State private var idleWait = 10
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -341,9 +378,22 @@ struct AutoSwitchSheet: View {
                 Text("The warning shows from \(preArm)%.").font(.pitFootnote).foregroundStyle(Pit.ink3)
             }
             .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
+            VStack(alignment: .leading, spacing: 6) {
+                Stepper(value: $idleWait, in: 1...60) {
+                    HStack {
+                        Text("Wait for busy sessions").font(.pitTitle).foregroundStyle(Pit.ink)
+                        Spacer()
+                        Text("\(idleWait) min").font(.pitMono).foregroundStyle(Pit.ink).contentTransition(.numericText())
+                    }
+                }
+                Text("A switch never cuts a turn. After this long, the other sessions move and busy ones follow as soon as their turn ends.")
+                    .font(.pitFootnote).foregroundStyle(Pit.ink2)
+            }
+            .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
             Button {
                 store.send(.setAutoSwitch(tool: tool, mode: mode))
                 store.send(.setThreshold(tool: tool, threshold: threshold, preArm: preArm))
+                if idleWait != Int(store.meta[tool]?.idleWaitMinutes ?? 10) { store.send(.setIdleWait(tool: tool, minutes: idleWait)) }
                 Haptics.success()
                 dismiss()
             } label: { Text("Save").frame(maxWidth: .infinity, minHeight: 52) }
@@ -351,11 +401,12 @@ struct AutoSwitchSheet: View {
             Spacer()
         }
         .padding(20)
-        .presentationDetents([.medium])
+        .presentationDetents([.large])
         .presentationBackground(Pit.surface1)
         .onAppear {
             threshold = Int(store.meta[tool]?.threshold ?? 100)
             mode = store.autoSwitch[tool] ?? .ask
+            idleWait = max(1, Int((store.meta[tool]?.idleWaitMinutes ?? 10).rounded()))
         }
     }
 
@@ -367,7 +418,7 @@ struct AutoSwitchSheet: View {
     private var modeText: String {
         switch mode {
         case .ask: return "Ask: a banner here and a notification; one tap moves everything."
-        case .auto: return "Auto: moves without asking. Busy sessions move after their turn."
+        case .auto: return "Auto: moves without asking, to the signed-in account with the most room, after checking its sign-in. Busy sessions move after their turn."
         case .off: return "Off: nothing moves by itself."
         }
     }
@@ -394,6 +445,9 @@ struct AccountCardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .layoutPriority(1)
                 chip.fixedSize()
+            }
+            if let warn = UsageText.loginWarning(a) {
+                Label(warn, systemImage: "clock.badge.exclamationmark").font(.pitFootnote).foregroundStyle(Pit.amberInk)
             }
             if a.isSignedIn, let empty = UsageText.emptyReason(a) {
                 Text(empty).font(.pitFootnote).foregroundStyle(Pit.ink2)
@@ -509,12 +563,12 @@ struct SwitchPlanSheet: View {
                 }
             }
             .background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
-            Text("Each session stops at a prompt, then continues the same conversation in the same tab on the new account. New sessions start on \(store.label(target)) right away.")
+            Text("First the PC checks that \(store.label(target)) is signed in. Then each session stops when idle and continues the same conversation in the same tab on the new account, with Remote Control back on. New sessions start on \(store.label(target)) right away.")
                 .font(.pitFootnote).foregroundStyle(Pit.ink2)
             Button {
-                store.send(.setActive(tool: target.tool, accountId: target.id))
-                Haptics.success()
+                let t = target, label = store.label(target)
                 dismiss()
+                Task { await store.setActive(t.tool, accountId: t.id, label: label) }
             } label: {
                 Text("Only new sessions use \(store.label(target))").font(.pitSubhead).frame(maxWidth: .infinity, minHeight: 44)
             }
@@ -524,11 +578,11 @@ struct SwitchPlanSheet: View {
                     .font(.pitTitle).frame(maxWidth: .infinity, minHeight: 52)
                     .buttonStyle(PressStyle())
                 Button {
-                    store.send(.switchAll(tool: target.tool, toAccountId: target.id))
-                    Haptics.success()
+                    let t = target, label = store.label(target)
                     dismiss()
+                    Task { await store.switchAll(t.tool, to: t.id, label: label) }
                 } label: {
-                    Text("Switch \(moving.count) sessions").frame(maxWidth: .infinity, minHeight: 52)
+                    Label("Switch \(moving.count) sessions", systemImage: "faceid").frame(maxWidth: .infinity, minHeight: 52)
                 }
                 .buttonStyle(RedButtonStyle())
             }
@@ -616,6 +670,11 @@ struct SignInSheet: View {
         openButton(flow)
         Text("2  Paste the code it shows").font(.pitTitle).foregroundStyle(Pit.ink)
         HStack(spacing: 10) {
+            PasteButton(payloadType: String.self) { strings in
+                pasted = strings.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            }
+            .labelStyle(.iconOnly).buttonBorderShape(.roundedRectangle(radius: 12)).tint(Pit.surface3)
+            .frame(minWidth: 44, minHeight: 44)
             TextField("Code from the page", text: $pasted)
                 .font(.pitMono).textInputAutocapitalization(.never).autocorrectionDisabled()
                 .textContentType(.oneTimeCode)
@@ -637,13 +696,36 @@ struct SignInSheet: View {
     }
 
     private func openButton(_ flow: SignInFlow?) -> some View {
-        Button {
-            if let s = flow?.url, let url = URL(string: s), url.scheme == "https" { openURL(url) }
-        } label: {
-            Label("Open sign-in on this \(deviceName)", systemImage: "arrow.up.right.square").frame(maxWidth: .infinity, minHeight: 52)
+        let url = flow?.url.flatMap(URL.init(string:)).flatMap { $0.scheme == "https" ? $0 : nil }
+        return VStack(spacing: 10) {
+            Button {
+                if let url { openURL(url) }
+            } label: {
+                Label("Open sign-in page", systemImage: "arrow.up.right.square").font(.pitHeadline)
+                    .frame(maxWidth: .infinity, minHeight: 60)
+            }
+            .buttonStyle(RedButtonStyle())
+            .disabled(url == nil)
+            HStack(spacing: 10) {
+                Button {
+                    UIPasteboard.general.url = url
+                    Haptics.success()
+                } label: {
+                    Label("Copy link", systemImage: "doc.on.doc").font(.pitTitle).frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(PressStyle(fill: Pit.surface3))
+                .disabled(url == nil)
+                if let url {
+                    ShareLink(item: url, subject: Text("Sign-in link"),
+                              message: Text("Please sign in with your account on this page, then send me the code it shows.")) {
+                        Label("Share", systemImage: "square.and.arrow.up").font(.pitTitle).frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .buttonStyle(PressStyle(fill: Pit.surface3))
+                }
+            }
+            Text("Not your account? Share the link with whoever owns it. When they approve it, this turns to Signed in by itself (or paste the code they send you).")
+                .font(.pitFootnote).foregroundStyle(Pit.ink3)
         }
-        .buttonStyle(RedButtonStyle())
-        .disabled(flow?.url == nil)
     }
 
     private func status(_ flow: SignInFlow?) -> some View {
@@ -660,6 +742,9 @@ struct SignInSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(flow == nil ? "Starting sign-in on the PC…" : (sentCode ? "Checking the code…" : "Waiting for approval"))
                         .font(.pitTitle).foregroundStyle(Pit.ink)
+                    if flow != nil && !sentCode {
+                        Text("Checking every few seconds").font(.pitFootnote).foregroundStyle(Pit.ink3)
+                    }
                     if let exp = flow?.expiresAt {
                         Text("Expires in \(Text(exp, style: .timer).monospacedDigit())")
                             .font(.pitFootnote).foregroundStyle(Pit.ink2)
@@ -697,6 +782,360 @@ struct RenameSheet: View {
         .presentationDetents([.medium])
         .presentationBackground(Pit.surface1)
         .onAppear { name = store.label(account) }
+    }
+}
+
+// MARK: - Seamless switching (wave 3)
+
+/// One tap moves every session to the signed-in account with the most room.
+/// Shows the pre-arm check, Undo for a recent switch, and the order and log.
+struct SwitchAllCard: View {
+    @EnvironmentObject var store: PitWallStore
+    let tool: AgentTool
+    let onOrder: () -> Void
+    let onLog: () -> Void
+
+    var body: some View {
+        let _ = store.labelsVersion
+        let m = store.meta[tool]
+        let best = store.bestAccount(tool)
+        let bestLabel = best.map(store.label) ?? "the best account"
+        VStack(alignment: .leading, spacing: 12) {
+            if let ls = m?.lastSwitch, ls.canUndo, let from = ls.from {
+                let fromLabel = store.account(from).map(store.label) ?? ls.fromLabel ?? from
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Pit.goInk)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Moved \(ls.moved) session\(ls.moved == 1 ? "" : "s") to \(store.account(ls.to).map(store.label) ?? ls.toLabel ?? ls.to)")
+                            .font(.pitSubhead).foregroundStyle(Pit.ink).lineLimit(2).truncationMode(.middle)
+                        if let until = ControlCoding.date(iso: ls.undoUntil) {
+                            Text("Undo until \(until.formatted(date: .omitted, time: .shortened))").font(.pitFootnote).foregroundStyle(Pit.ink3)
+                        }
+                    }
+                    Spacer(minLength: 6)
+                    Button {
+                        Task { await store.undoSwitch(tool, label: fromLabel) }
+                    } label: {
+                        Label("Switch back", systemImage: "arrow.uturn.backward").font(.pitCaption.weight(.semibold))
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                    }
+                    .buttonStyle(PressStyle(fill: Pit.surface3))
+                    .accessibilityHint("Needs Face ID. Every session moves back to \(fromLabel).")
+                }
+                Divider().overlay(Pit.hairline)
+            }
+            Button {
+                Task { await store.switchAll(tool, to: nil, label: bestLabel) }
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "arrow.left.arrow.right").font(.headline)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Switch all \(tool.title) sessions").font(.pitTitle)
+                        Text(best.map { "to \(store.label($0)) · \(Int(max(0, 100 - $0.peakPct)))% room" } ?? "No signed-in account has room")
+                            .font(.pitFootnote).opacity(0.85).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "faceid").accessibilityHidden(true)
+                }
+                .padding(.horizontal, 14).frame(maxWidth: .infinity, minHeight: 60)
+            }
+            .buttonStyle(RedButtonStyle())
+            .disabled(best == nil || store.activeAccount(tool) == nil)
+            .accessibilityHint("Needs Face ID. Idle sessions move now; busy ones after their turn.")
+            if let p = m?.prearm, let best, p.account == best.id {
+                Label(p.ok ? "Sign-in of \(store.label(best)) checked \(ControlCoding.date(iso: p.at)?.shortAge() ?? "") ago"
+                           : "Sign-in check of \(store.label(best)) failed: \(p.error ?? "unknown error")",
+                      systemImage: p.ok ? "checkmark.shield" : "exclamationmark.shield")
+                    .font(.pitFootnote).foregroundStyle(p.ok ? Pit.goInk : Pit.amberInk).lineLimit(2)
+            }
+            HStack(spacing: 10) {
+                Button(action: onOrder) {
+                    Label("Order", systemImage: "arrow.up.arrow.down").font(.pitCaption.weight(.semibold))
+                        .padding(.horizontal, 12).frame(minHeight: 44)
+                }
+                .buttonStyle(PressStyle(fill: Pit.surface2))
+                .accessibilityLabel("Auto-switch order")
+                Button(action: onLog) {
+                    Label("Log", systemImage: "list.bullet.rectangle").font(.pitCaption.weight(.semibold))
+                        .padding(.horizontal, 12).frame(minHeight: 44)
+                }
+                .buttonStyle(PressStyle(fill: Pit.surface2))
+                .accessibilityLabel("Switch log")
+                Spacer()
+                if let w = m?.idleWaitMinutes {
+                    Text("Waits up to \(Int(w.rounded())) min for busy ones").font(.pitCaption).foregroundStyle(Pit.ink3)
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                }
+            }
+        }
+        .padding(14)
+        .pitCard()
+    }
+}
+
+/// Every live Claude session's Remote Control link, grouped by the account
+/// it runs on: the Claude app lists a session only while it is signed in to
+/// that account.
+struct RemoteLinksSection: View {
+    @EnvironmentObject var store: PitWallStore
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let _ = store.labelsVersion
+        let groups = Dictionary(grouping: store.remoteLinks) { $0.account ?? "" }
+        let keys = groups.keys.sorted { (store.account($0)?.index ?? 99, $0) < (store.account($1)?.index ?? 99, $1) }
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Remote Control").font(.pitHeadline).foregroundStyle(Pit.ink)
+                Spacer()
+                Text("\(store.remoteLinks.filter(\.remoteControl).count) of \(store.remoteLinks.count) on")
+                    .font(.pitCaption).foregroundStyle(Pit.ink3)
+            }
+            Text("The Claude app shows a session only while it is signed in to that session's account. Open a link, or sign the app in to the account named here.")
+                .font(.pitFootnote).foregroundStyle(Pit.ink2)
+            if store.remoteLinks.isEmpty {
+                Text("No Claude sessions running.").font(.pitSubhead).foregroundStyle(Pit.ink2)
+                    .padding(16).frame(maxWidth: .infinity, alignment: .leading).pitCard()
+            }
+            ForEach(keys, id: \.self) { key in
+                let list = groups[key] ?? []
+                let label = store.account(key).map(store.label) ?? list.first?.accountLabel ?? "Unknown account"
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "person.crop.circle").foregroundStyle(Pit.ink2)
+                        Text("On \(label)").font(.pitTitle).foregroundStyle(Pit.ink)
+                            .lineLimit(2).truncationMode(.middle)
+                        Spacer(minLength: 4)
+                        if store.account(key)?.active == true {
+                            Text("Active").font(.pitCaption).foregroundStyle(Pit.redInk)
+                                .padding(.horizontal, 7).padding(.vertical, 3).background(Pit.redWash, in: Capsule())
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    ForEach(list) { link in
+                        Divider().overlay(Pit.hairline)
+                        row(link, account: label)
+                    }
+                }
+                .background(Pit.surface1, in: RoundedRectangle(cornerRadius: Pit.rContainer, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Pit.rContainer, style: .continuous).strokeBorder(Pit.hairline))
+            }
+        }
+        .id("remoteLinks")
+    }
+
+    private func row(_ link: RemoteLink, account: String) -> some View {
+        let url = link.url.flatMap(URL.init(string:))
+        return HStack(spacing: 10) {
+            StatusDot(color: link.status == "busy" ? Pit.go : (link.status == "waiting" ? Pit.amber : Pit.idle))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(link.name.isEmpty ? "session" : link.name).font(.pitSubhead).foregroundStyle(Pit.ink).lineLimit(1)
+                Text(url == nil ? "Remote Control is off" : "Remote Control on").font(.pitFootnote)
+                    .foregroundStyle(url == nil ? Pit.amberInk : Pit.ink3)
+            }
+            Spacer(minLength: 6)
+            if let url {
+                Button {
+                    openURL(url)
+                } label: {
+                    Label("Open", systemImage: "arrow.up.right.square").font(.pitCaption.weight(.semibold))
+                        .padding(.horizontal, 12).frame(minHeight: 44)
+                }
+                .buttonStyle(PressStyle(fill: Pit.surface3))
+                .accessibilityLabel("Open \(link.name) in the Claude app")
+                .accessibilityHint("The Claude app must be signed in to \(account)")
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .contextMenu {
+            if let url {
+                Button { UIPasteboard.general.url = url } label: { Label("Copy link", systemImage: "doc.on.doc") }
+                ShareLink(item: url) { Label("Share link", systemImage: "square.and.arrow.up") }
+            }
+        }
+    }
+}
+
+/// Drag to set which account auto-switch prefers when several have about
+/// the same room (the one with the most room still wins).
+struct OrderSheet: View {
+    @EnvironmentObject var store: PitWallStore
+    @Environment(\.dismiss) private var dismiss
+    let tool: AgentTool
+    @State private var ids: [String] = []
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(ids, id: \.self) { id in
+                        let a = store.account(id)
+                        HStack(spacing: 10) {
+                            Text("\((ids.firstIndex(of: id) ?? 0) + 1)").font(.pitMono).foregroundStyle(Pit.ink3)
+                                .frame(width: 24, alignment: .trailing)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(a.map(store.label) ?? id).font(.pitSubhead).foregroundStyle(Pit.ink)
+                                    .lineLimit(2).truncationMode(.middle)
+                                if let a {
+                                    Text(a.isSignedIn ? "\(Int(max(0, 100 - a.peakPct)))% room" : "Not signed in")
+                                        .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                                }
+                            }
+                        }
+                        .listRowBackground(Pit.surface2)
+                    }
+                    .onMove { ids.move(fromOffsets: $0, toOffset: $1) }
+                } footer: {
+                    Text("Auto-switch moves to the signed-in account with the most room. When several are within 5 points of each other, the one higher here wins.")
+                        .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .scrollContentBackground(.hidden)
+            .background(Pit.surface1)
+            .navigationTitle("\(tool.title) order")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        store.send(.setOrder(tool: tool, order: ids))
+                        Haptics.success()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationBackground(Pit.surface1)
+        .onAppear { ids = store.ordered(tool).map(\.id) }
+    }
+}
+
+/// Every switch and every session move, newest first (the PC's moves.jsonl).
+struct SwitchLogSheet: View {
+    @EnvironmentObject var store: PitWallStore
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if store.accountsLog.isEmpty {
+                    Text("No switches yet.").font(.pitSubhead).foregroundStyle(Pit.ink2).listRowBackground(Pit.surface2)
+                }
+                ForEach(store.accountsLog.reversed()) { e in
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text(SwitchLogText.title(e, label: name)).font(.pitSubhead).foregroundStyle(Pit.ink)
+                                .lineLimit(2).truncationMode(.middle)
+                            Spacer(minLength: 6)
+                            if let d = ControlCoding.date(iso: e.ts) {
+                                Text(d.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
+                                    .font(.pitCaption).foregroundStyle(Pit.ink3).fixedSize()
+                            }
+                        }
+                        if let detail = SwitchLogText.detail(e) {
+                            Text(detail).font(.pitFootnote).foregroundStyle(Pit.ink2).lineLimit(3)
+                        }
+                    }
+                    .listRowBackground(Pit.surface2)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(Pit.surface1)
+            .navigationTitle("Switch log")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+            .refreshable { store.send(.requestLog) }
+        }
+        .presentationDetents([.large])
+        .presentationBackground(Pit.surface1)
+        .onAppear { store.send(.requestLog) }
+    }
+
+    private func name(_ id: String?) -> String {
+        guard let id else { return "?" }
+        return store.account(id).map(store.label) ?? id
+    }
+}
+
+/// Words for the switch log, kept apart so they can be tested.
+enum SwitchLogText {
+    static func title(_ e: AccountsLogEntry, label: (String?) -> String) -> String {
+        switch e.event ?? "" {
+        case "switchStart": return "Switch to \(label(e.to)) started"
+        case "switchEnd": return "Switch to \(label(e.to)): \(e.state ?? "done")"
+        default: break
+        }
+        switch e.result ?? "" {
+        case "active": return "New sessions use \(label(e.to))"
+        case "moved": return "\(e.session ?? "Session") moved to \(label(e.to))"
+        case "failed": return "\(e.session ?? "Session") did not move"
+        case "gone": return "\(e.session ?? "Session") ended before it moved"
+        case "left-busy": return "\(e.session ?? "Session") stayed (busy too long)"
+        case let r where !r.isEmpty: return "\(e.session ?? "Session"): \(r)"
+        default: return e.event ?? "Entry"
+        }
+    }
+
+    static func detail(_ e: AccountsLogEntry) -> String? {
+        var parts: [String] = []
+        if let r = e.reason, !r.isEmpty { parts.append(r == "limit" ? "usage limit" : r) }
+        if let i = e.initiator, !i.isEmpty { parts.append("by \(i)") }
+        if let s = e.seconds { parts.append("\(Int(s.rounded())) s") }
+        if let c = e.checks, !c.isEmpty {
+            let names = [("process", "process"), ("transcript", "transcript"), ("remoteControl", "Remote Control")]
+            parts.append(names.compactMap { k, n in c[k].map { ($0 ? "✓ " : "✗ ") + n } }.joined(separator: " "))
+        }
+        if let n = e.note, !n.isEmpty { parts.append(n) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+/// The banner across the top after a switch (also a notification in the
+/// background), with Switch back while the undo window is open.
+struct AccountsBannerView: View {
+    @EnvironmentObject var store: PitWallStore
+    let banner: AccountsBanner
+
+    var body: some View {
+        let failed = banner.kind == "switchFailed"
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: failed ? "exclamationmark.triangle.fill" : (banner.kind == "autoSwitching" ? "arrow.left.arrow.right" : "checkmark.circle.fill"))
+                .font(.headline).foregroundStyle(failed ? Pit.amberInk : Pit.goInk)
+                .frame(width: 32, height: 32)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(banner.message).font(.pitSubhead).foregroundStyle(Pit.ink).lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                if banner.canUndo, let from = banner.from, let tool = AgentTool(rawValue: banner.provider) {
+                    let label = store.account(from).map(store.label) ?? from
+                    Button {
+                        Task { await store.undoSwitch(tool, label: label) }
+                    } label: {
+                        Label("Switch back", systemImage: "arrow.uturn.backward").font(.pitCaption.weight(.semibold))
+                            .padding(.horizontal, 12).frame(minHeight: 44)
+                    }
+                    .buttonStyle(PressStyle(fill: Pit.surface3))
+                    .accessibilityHint("Needs Face ID. Every session moves back to \(label).")
+                }
+            }
+            Spacer(minLength: 4)
+            Button {
+                withAnimation(Motion.snap) { store.banner = nil }
+            } label: { Image(systemName: "xmark").font(.caption.weight(.bold)).frame(width: 44, height: 44) }
+            .buttonStyle(.plain).foregroundStyle(Pit.ink2)
+            .accessibilityLabel("Dismiss")
+        }
+        .padding(.leading, 12).padding(.vertical, 8)
+        .pitGlass(RoundedRectangle(cornerRadius: Pit.rContainer, style: .continuous))
+        .frame(maxWidth: 560)
+        .transition(.move(edge: .top).combined(with: .opacity))
+        .task(id: banner) {
+            // Stays while Undo is offered (up to 2 minutes here; Undo stays on
+            // the Accounts page longer), otherwise 8 seconds.
+            try? await Task.sleep(for: .seconds(banner.canUndo ? 120 : 8))
+            if store.banner == banner { withAnimation(Motion.snap) { store.banner = nil } }
+        }
     }
 }
 

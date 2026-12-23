@@ -259,4 +259,78 @@ final class StoreTests: XCTestCase {
         await store.confirmPending(p)
         XCTAssertFalse(mock.sent.contains { if case .confirm = $0 { return true }; return false })
     }
+
+    func testSwitchAllAndUndoNeedFaceIDFirst() async {
+        let store = PitWallStore(queueStore: defaults)
+        let mock = MockPitWallSource()
+        store.attach(mock)
+        store.gate = Gate(ok: false)
+        await store.switchAll(.claude, to: nil, label: "Claude 6")
+        await store.undoSwitch(.claude, label: "Claude 1")
+        await store.answerSuggestion(.claude, accept: true, label: "Claude 6")
+        XCTAssertTrue(mock.sent.isEmpty || !mock.sent.contains {
+            switch $0 { case .switchAll, .undoSwitch, .answerSuggestion: return true; default: return false }
+        }, "nothing goes out without Face ID")
+        // Declining a suggestion moves nothing: no Face ID needed.
+        await store.answerSuggestion(.claude, accept: false, label: "Claude 6")
+        XCTAssertTrue(mock.sent.contains { if case .answerSuggestion(_, _, false) = $0 { return true }; return false })
+        store.gate = Gate(ok: true)
+        await store.switchAll(.claude, to: nil, label: "Claude 6")
+        guard case .switchAll(let rid, .claude, nil)? = mock.sent.last else { return XCTFail("\(mock.sent)") }
+        // The host asks for the proof: it goes out at once, no second prompt.
+        store.apply(.needsConfirm(PendingConfirm(requestId: rid, kind: .accounts, title: "Switch accounts", summary: nil,
+                                                 nonce: String(repeating: "00", count: 32))))
+        for _ in 0..<20 where !mock.sent.contains(where: { if case .confirm = $0 { return true }; return false }) {
+            await Task.yield()
+        }
+        XCTAssertTrue(mock.sent.contains { if case .confirm(let p) = $0 { return p.requestId == rid }; return false })
+        store.banner = AccountsBanner(kind: "autoSwitched", from: "c1", canUndo: true, message: "Moved")
+        await store.undoSwitch(.claude, label: "Claude 1")
+        XCTAssertNil(store.banner, "the banner goes away once Undo is tapped")
+        XCTAssertTrue(mock.sent.contains { if case .undoSwitch(_, .claude) = $0 { return true }; return false })
+    }
+
+    func testBestAccountUsesTheOrderForNearTies() {
+        let store = PitWallStore(queueStore: defaults)
+        let now = Date()
+        func acct(_ id: String, _ pct: Double, rank: Int) -> AgentAccount {
+            var a = AgentAccount(id: id, tool: .claude, index: Int(id.dropFirst()) ?? 0, label: nil, state: .ok, plan: nil,
+                                 windows: [UsageWindow(key: "week", label: "Week", pct: pct, resetsAt: now.addingTimeInterval(86400))],
+                                 sessionCount: 0, waitingCount: nil, active: false, inUseByOther: false, checkedAt: now)
+            a.rank = rank
+            return a
+        }
+        var active = acct("c1", 99, rank: 0)
+        active.active = true
+        store.apply(.accounts([active, acct("c2", 20, rank: 3), acct("c3", 23, rank: 1), acct("c4", 50, rank: 0)]))
+        // c2 has the most room; c3 is within 5 points and higher in the order.
+        XCTAssertEqual(store.bestAccount(.claude)?.id, "c3")
+        XCTAssertEqual(store.ordered(.claude).map(\.id), ["c1", "c4", "c3", "c2"])
+        store.apply(.accounts([active, acct("c2", 10, rank: 3), acct("c3", 23, rank: 1)]))
+        XCTAssertEqual(store.bestAccount(.claude)?.id, "c2", "more than 5 points ahead: most room wins")
+    }
+
+    func testLoginWarningWords() {
+        let now = Date()
+        var a = AgentAccount(id: "c1", tool: .claude, index: 1, label: nil, state: .ok, plan: nil, windows: [],
+                             sessionCount: 0, waitingCount: nil, active: false, inUseByOther: false, checkedAt: now)
+        XCTAssertNil(UsageText.loginWarning(a, now: now))
+        a.loginExpiresAt = now.addingTimeInterval(6.5 * 86400)
+        XCTAssertEqual(UsageText.loginWarning(a, now: now), "Sign-in ends in 6 days")
+        a.loginExpiresAt = now.addingTimeInterval(30 * 86400)
+        XCTAssertNil(UsageText.loginWarning(a, now: now))
+        a.loginExpiresAt = now.addingTimeInterval(-60)
+        XCTAssertEqual(UsageText.loginWarning(a, now: now), "Sign-in has ended")
+    }
+
+    func testMockShowsRemoteLinksAndTheLog() {
+        let store = PitWallStore(queueStore: defaults)
+        let mock = MockPitWallSource()
+        store.attach(mock)
+        XCTAssertFalse(store.remoteLinks.isEmpty)
+        XCTAssertNotNil(store.remoteLink(for: store.sessions.first { $0.id == "s-api" }!)?.url)
+        store.send(.requestLog)
+        XCTAssertFalse(store.accountsLog.isEmpty)
+        XCTAssertEqual(store.meta[.claude]?.lastSwitch?.canUndo, true)
+    }
 }

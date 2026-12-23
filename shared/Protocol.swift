@@ -108,6 +108,13 @@ public enum MessageType: UInt8 {
     case accountsSignIn = 0x6B
     /// `AccountsAlert`: worth a notification (pre-arm, maxed, suggestion, done).
     case accountsAlert = 0x6C
+    // Accounts, wave 3 (0x88-0x8F), host -> client.
+    /// `AccountsRemoteLinks`: every live session's Remote Control link and account.
+    case accountsRemoteLinks = 0x8C
+    /// `AccountsLog`: the switch log (answer to op "log").
+    case accountsLog = 0x8D
+    /// `AccountsBanner`: one line for a banner after a switch (with Undo).
+    case accountsBanner = 0x8E
 }
 
 /// Bits of hello's u32 clientCaps.
@@ -676,7 +683,7 @@ public enum PowerWire {
         try? JSONDecoder().decode(T.self, from: payload)
     }
     /// The message types this group uses (power tools, accounts, displayInfo).
-    public static func isControl(_ raw: UInt8) -> Bool { (0x40...0x6F).contains(raw) }
+    public static func isControl(_ raw: UInt8) -> Bool { (0x40...0x6F).contains(raw) || (0x88...0x8F).contains(raw) }
 }
 
 // MARK: - Accounts (0x60-0x6F)
@@ -725,12 +732,20 @@ public struct AccountCard: Codable, Hashable, Identifiable {
     public var backAt: String?
     public var loginExpiresAt: String?
     public var remoteControl: Bool
+    /// The login ends within 10 days.
+    public var loginWarn: Bool
+    /// Could take sessions now (signed in, not maxed, room left).
+    public var hasRoom: Bool
+    /// Place in the order dragged on the phone (0 = first choice).
+    public var rank: Int
 
     public init(id: String, label: String, kind: String = "native", signedIn: Bool? = true, status: String = "ok",
                 plan: String? = nil, windows: [AccountWindow] = [], checkedAt: String? = nil, sessions: Int = 0,
                 headroom: Double? = nil, maxed: Bool = false, eligible: Bool = true, reason: String? = nil,
                 chip: String = "free", active: Bool = false, best: Bool = false, backAt: String? = nil,
-                loginExpiresAt: String? = nil, remoteControl: Bool = false) {
+                loginExpiresAt: String? = nil, remoteControl: Bool = false, loginWarn: Bool = false,
+                hasRoom: Bool? = nil, rank: Int = 0) {
+        self.loginWarn = loginWarn; self.hasRoom = hasRoom ?? eligible; self.rank = rank
         self.id = id; self.label = label; self.kind = kind; self.signedIn = signedIn; self.status = status
         self.plan = plan; self.windows = windows; self.checkedAt = checkedAt; self.sessions = sessions
         self.headroom = headroom; self.maxed = maxed; self.eligible = eligible; self.reason = reason; self.chip = chip
@@ -740,7 +755,7 @@ public struct AccountCard: Codable, Hashable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, label, kind, signedIn, status, plan, windows, checkedAt, sessions, headroom, maxed, eligible, reason,
-             chip, active, best, backAt, loginExpiresAt, remoteControl
+             chip, active, best, backAt, loginExpiresAt, remoteControl, loginWarn, hasRoom, rank
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -751,6 +766,7 @@ public struct AccountCard: Codable, Hashable, Identifiable {
         maxed = c.soft(.maxed, false); eligible = c.soft(.eligible, false); reason = c.soft(.reason)
         chip = c.soft(.chip, "unknown"); active = c.soft(.active, false); best = c.soft(.best, false)
         backAt = c.soft(.backAt); loginExpiresAt = c.soft(.loginExpiresAt); remoteControl = c.soft(.remoteControl, false)
+        loginWarn = c.soft(.loginWarn, false); hasRoom = c.soft(.hasRoom, eligible); rank = c.soft(.rank, 0)
     }
 }
 
@@ -764,6 +780,49 @@ public struct AccountsUsageSource: Codable, Hashable {
     public var name: String
     public var error: String?
     public var fetchedAt: String?
+}
+
+/// The next account's last sign-in check (pre-arm).
+public struct AccountsPrearm: Codable, Hashable {
+    public var account: String
+    public var ok: Bool
+    public var at: String?
+    public var method: String?
+    public var error: String?
+    public init(account: String, ok: Bool, at: String? = nil, method: String? = nil, error: String? = nil) {
+        self.account = account; self.ok = ok; self.at = at; self.method = method; self.error = error
+    }
+    enum CodingKeys: String, CodingKey { case account, ok, at, method, error }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        account = c.soft(.account, ""); ok = c.soft(.ok, false); at = c.soft(.at); method = c.soft(.method); error = c.soft(.error)
+    }
+}
+
+/// The last finished switch, for Undo.
+public struct AccountsLastSwitch: Codable, Hashable {
+    public var from: String?
+    public var fromLabel: String?
+    public var to: String
+    public var toLabel: String?
+    public var moved: Int
+    public var state: String?
+    public var at: String?
+    public var undo: Bool
+    public var canUndo: Bool
+    public var undoUntil: String?
+    public init(from: String?, fromLabel: String? = nil, to: String, toLabel: String? = nil, moved: Int = 0,
+                state: String? = "done", at: String? = nil, undo: Bool = false, canUndo: Bool = true, undoUntil: String? = nil) {
+        self.from = from; self.fromLabel = fromLabel; self.to = to; self.toLabel = toLabel; self.moved = moved
+        self.state = state; self.at = at; self.undo = undo; self.canUndo = canUndo; self.undoUntil = undoUntil
+    }
+    enum CodingKeys: String, CodingKey { case from, fromLabel, to, toLabel, moved, state, at, undo, canUndo, undoUntil }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        from = c.soft(.from); fromLabel = c.soft(.fromLabel); to = c.soft(.to, ""); toLabel = c.soft(.toLabel)
+        moved = c.soft(.moved, 0); state = c.soft(.state); at = c.soft(.at); undo = c.soft(.undo, false)
+        canUndo = c.soft(.canUndo, false); undoUntil = c.soft(.undoUntil)
+    }
 }
 
 public struct ProviderAccounts: Codable {
@@ -781,16 +840,28 @@ public struct ProviderAccounts: Codable {
     public var attention: Int
     public var sessions: Int
     public var usageSource: AccountsUsageSource?
+    /// Auto-switch preference order (account ids, first = first choice).
+    public var order: [String]
+    /// How long a switch waits for a busy session before moving the rest.
+    public var idleWaitMinutes: Double
+    public var prearm: AccountsPrearm?
+    public var lastSwitch: AccountsLastSwitch?
+    public var loginWarnings: Int
 
     public init(active: String? = nil, activeLabel: String? = nil, autoSwitch: String = "ask", threshold: Double = 100,
                 preArm: Double = 95, best: String? = nil, next: String? = nil, nextBack: AccountsNextBack? = nil,
-                accounts: [AccountCard] = [], attention: Int = 0, sessions: Int = 0, usageSource: AccountsUsageSource? = nil) {
+                accounts: [AccountCard] = [], attention: Int = 0, sessions: Int = 0, usageSource: AccountsUsageSource? = nil,
+                order: [String] = [], idleWaitMinutes: Double = 10, prearm: AccountsPrearm? = nil,
+                lastSwitch: AccountsLastSwitch? = nil, loginWarnings: Int = 0) {
+        self.order = order; self.idleWaitMinutes = idleWaitMinutes; self.prearm = prearm; self.lastSwitch = lastSwitch
+        self.loginWarnings = loginWarnings
         self.active = active; self.activeLabel = activeLabel; self.autoSwitch = autoSwitch; self.threshold = threshold
         self.preArm = preArm; self.best = best; self.next = next; self.nextBack = nextBack; self.accounts = accounts
         self.attention = attention; self.sessions = sessions; self.usageSource = usageSource
     }
     enum CodingKeys: String, CodingKey {
         case active, activeLabel, autoSwitch, threshold, preArm, best, next, nextBack, accounts, attention, sessions, usageSource
+        case order, idleWaitMinutes, prearm, lastSwitch, loginWarnings
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -798,6 +869,8 @@ public struct ProviderAccounts: Codable {
         threshold = c.softDouble(.threshold) ?? 100; preArm = c.softDouble(.preArm) ?? 95
         best = c.soft(.best); next = c.soft(.next); nextBack = c.soft(.nextBack); accounts = c.lossy(.accounts)
         attention = c.soft(.attention, 0); sessions = c.soft(.sessions, 0); usageSource = c.soft(.usageSource)
+        order = c.soft(.order, []); idleWaitMinutes = c.softDouble(.idleWaitMinutes) ?? 10; prearm = c.soft(.prearm)
+        lastSwitch = c.soft(.lastSwitch); loginWarnings = c.soft(.loginWarnings, 0)
     }
 }
 
@@ -812,18 +885,28 @@ public struct SwitchSessionState: Codable, Identifiable, Hashable {
     public var status: String?
     public var note: String?
     public var seconds: Double?
+    /// After a move: process, transcript, remoteControl -> passed?
+    public var checks: [String: Bool]
+    public var remoteControlUrl: String?
+    /// The account it is on now (after a move).
+    public var account: String?
     public var id: String { sessionId }
     public init(sessionId: String, name: String, from: String, fromLabel: String, state: String,
-                status: String? = nil, note: String? = nil, seconds: Double? = nil) {
+                status: String? = nil, note: String? = nil, seconds: Double? = nil, checks: [String: Bool] = [:],
+                remoteControlUrl: String? = nil, account: String? = nil) {
         self.sessionId = sessionId; self.name = name; self.from = from; self.fromLabel = fromLabel
         self.state = state; self.status = status; self.note = note; self.seconds = seconds
+        self.checks = checks; self.remoteControlUrl = remoteControlUrl; self.account = account
     }
-    enum CodingKeys: String, CodingKey { case sessionId, name, from, fromLabel, state, status, note, seconds }
+    enum CodingKeys: String, CodingKey {
+        case sessionId, name, from, fromLabel, state, status, note, seconds, checks, remoteControlUrl, account
+    }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionId = try c.decode(String.self, forKey: .sessionId)
         name = c.soft(.name, ""); from = c.soft(.from, ""); fromLabel = c.soft(.fromLabel, "")
         state = c.soft(.state, "unknown"); status = c.soft(.status); note = c.soft(.note); seconds = c.softDouble(.seconds)
+        checks = c.soft(.checks, [:]); remoteControlUrl = c.soft(.remoteControlUrl); account = c.soft(.account)
     }
 }
 
@@ -840,15 +923,22 @@ public struct AccountsSwitch: Codable {
     public var finishedAt: String?
     public var counts: [String: Int]
     public var sessions: [SwitchSessionState]
+    /// The account active before this switch (Undo goes back to it).
+    public var previous: String?
+    /// The target's sign-in check before the cutover.
+    public var prearm: AccountsPrearm?
+    public var undo: Bool
     public init(provider: String, state: String, reason: String = "manual", initiator: String = "phone", to: String,
                 toLabel: String, from: [String] = [], startedAt: String? = nil, finishedAt: String? = nil,
-                counts: [String: Int] = [:], sessions: [SwitchSessionState] = []) {
+                counts: [String: Int] = [:], sessions: [SwitchSessionState] = [], previous: String? = nil,
+                prearm: AccountsPrearm? = nil, undo: Bool = false) {
         self.provider = provider; self.state = state; self.reason = reason; self.initiator = initiator; self.to = to
         self.toLabel = toLabel; self.from = from; self.startedAt = startedAt; self.finishedAt = finishedAt
-        self.counts = counts; self.sessions = sessions
+        self.counts = counts; self.sessions = sessions; self.previous = previous; self.prearm = prearm; self.undo = undo
     }
     enum CodingKeys: String, CodingKey {
         case provider, state, reason, initiator, to, toLabel, from, startedAt, finishedAt, counts, sessions
+        case previous, prearm, undo
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -856,10 +946,10 @@ public struct AccountsSwitch: Codable {
         state = c.soft(.state, "unknown"); reason = c.soft(.reason, ""); initiator = c.soft(.initiator, "")
         to = c.soft(.to, ""); toLabel = c.soft(.toLabel, ""); from = c.soft(.from, [])
         startedAt = c.soft(.startedAt); finishedAt = c.soft(.finishedAt); counts = c.soft(.counts, [:])
-        sessions = c.lossy(.sessions)
+        sessions = c.lossy(.sessions); previous = c.soft(.previous); prearm = c.soft(.prearm); undo = c.soft(.undo, false)
     }
     /// Still moving sessions (not finished).
-    public var isRunning: Bool { state == "planning" || state == "running" }
+    public var isRunning: Bool { state == "planning" || state == "running" || state == "checking" }
 }
 
 public struct AccountsSuggestion: Codable {
@@ -993,6 +1083,116 @@ public struct AccountsAlert: Codable {
     }
 }
 
+/// One live session's Remote Control link and the account it runs on.
+public struct RemoteLink: Codable, Identifiable, Hashable {
+    public var sessionId: String
+    public var name: String
+    public var status: String?
+    public var account: String?
+    public var accountLabel: String?
+    public var remoteControl: Bool
+    public var url: String?
+    public var id: String { sessionId }
+    public init(sessionId: String, name: String, status: String? = "idle", account: String?, accountLabel: String?,
+                remoteControl: Bool, url: String?) {
+        self.sessionId = sessionId; self.name = name; self.status = status; self.account = account
+        self.accountLabel = accountLabel; self.remoteControl = remoteControl; self.url = url
+    }
+    enum CodingKeys: String, CodingKey { case sessionId, name, status, account, accountLabel, remoteControl, url }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        name = c.soft(.name, ""); status = c.soft(.status); account = c.soft(.account); accountLabel = c.soft(.accountLabel)
+        remoteControl = c.soft(.remoteControl, false)
+        // Only claude.ai links: the phone opens this URL.
+        let u: String? = c.soft(.url)
+        url = u.flatMap { $0.hasPrefix("https://claude.ai/code/") ? $0 : nil }
+    }
+}
+
+/// `accountsRemoteLinks` (0x8C).
+public struct AccountsRemoteLinks: Codable {
+    public var sessions: [RemoteLink]
+    public var accounts: [String]
+    public init(sessions: [RemoteLink], accounts: [String] = []) { self.sessions = sessions; self.accounts = accounts }
+    enum CodingKeys: String, CodingKey { case sessions, accounts }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessions = c.lossy(.sessions); accounts = c.soft(.accounts, [])
+    }
+}
+
+/// One line of the switch log (moves.jsonl).
+public struct AccountsLogEntry: Codable, Hashable, Identifiable {
+    public var ts: String?
+    public var provider: String?
+    public var event: String?
+    public var result: String?
+    public var session: String?
+    public var from: String?
+    public var to: String?
+    public var reason: String?
+    public var initiator: String?
+    public var note: String?
+    public var seconds: Double?
+    public var state: String?
+    public var checks: [String: Bool]?
+    public var id: String { [ts ?? "", event ?? result ?? "", session ?? "", to ?? ""].joined(separator: "|") }
+    public init(ts: String?, provider: String? = "claude", event: String? = nil, result: String? = nil, session: String? = nil,
+                from: String? = nil, to: String? = nil, reason: String? = nil, initiator: String? = nil, note: String? = nil,
+                seconds: Double? = nil, state: String? = nil, checks: [String: Bool]? = nil) {
+        self.ts = ts; self.provider = provider; self.event = event; self.result = result; self.session = session
+        self.from = from; self.to = to; self.reason = reason; self.initiator = initiator; self.note = note
+        self.seconds = seconds; self.state = state; self.checks = checks
+    }
+    enum CodingKeys: String, CodingKey { case ts, provider, event, result, session, from, to, reason, initiator, note, seconds, state, checks }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ts = c.soft(.ts); provider = c.soft(.provider); event = c.soft(.event); result = c.soft(.result)
+        session = c.soft(.session); from = c.soft(.from); to = c.soft(.to); reason = c.soft(.reason)
+        initiator = c.soft(.initiator); note = c.soft(.note); seconds = c.softDouble(.seconds); state = c.soft(.state)
+        checks = c.soft(.checks)
+    }
+}
+
+/// `accountsLog` (0x8D).
+public struct AccountsLog: Codable {
+    public var entries: [AccountsLogEntry]
+    public init(entries: [AccountsLogEntry]) { self.entries = entries }
+    enum CodingKeys: String, CodingKey { case entries }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        entries = c.lossy(.entries)
+    }
+}
+
+/// `accountsBanner` (0x8E): shown at the top of the app after a switch.
+public struct AccountsBanner: Codable, Hashable {
+    public var provider: String
+    /// switched, autoSwitching, autoSwitched, switchedBack, switchFailed
+    public var kind: String
+    public var to: String?
+    public var toLabel: String?
+    public var from: String?
+    public var moved: Int?
+    public var canUndo: Bool
+    public var undoUntil: String?
+    public var message: String
+    public var at: String?
+    public init(provider: String = "claude", kind: String, to: String? = nil, toLabel: String? = nil, from: String? = nil,
+                moved: Int? = nil, canUndo: Bool = false, undoUntil: String? = nil, message: String, at: String? = nil) {
+        self.provider = provider; self.kind = kind; self.to = to; self.toLabel = toLabel; self.from = from
+        self.moved = moved; self.canUndo = canUndo; self.undoUntil = undoUntil; self.message = message; self.at = at
+    }
+    enum CodingKeys: String, CodingKey { case provider, kind, to, toLabel, from, moved, canUndo, undoUntil, message, at }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = c.soft(.provider, "claude"); kind = c.soft(.kind, "switched"); to = c.soft(.to); toLabel = c.soft(.toLabel)
+        from = c.soft(.from); moved = c.soft(.moved); canUndo = c.soft(.canUndo, false); undoUntil = c.soft(.undoUntil)
+        message = c.soft(.message, ""); at = c.soft(.at)
+    }
+}
+
 /// One `accountsRequest`. Use the static builders; `id` matches the reply.
 public struct AccountsRequest: Encodable, Equatable {
     public var id: String = UUID().uuidString
@@ -1008,13 +1208,33 @@ public struct AccountsRequest: Encodable, Equatable {
     public var label: String?
     public var signInId: String?
     public var n: Int?
-    /// forceMove only: the host's nonce and the Face ID proof (hex).
+    public var order: [String]?
+    public var idleWaitMinutes: Int?
+    /// Ops that need Face ID: the host's nonce and the proof (hex).
     public var nonce: String?
     public var proof: String?
 
     /// The action name and params the forceMove proof covers.
     public static let forceMoveAction = "accounts.forceMove"
-    public var proofParams: [String: String] { ["provider": provider ?? "", "sessionId": sessionId ?? ""] }
+    /// Does the host want the Face ID proof for this request? (Account
+    /// switches and Move anyway; the host decides, this only labels the UI.)
+    public var needsProof: Bool {
+        ["forceMove", "switchAll", "setActive", "undoSwitch"].contains(op) || (op == "answerSuggestion" && accept == true)
+    }
+    /// "accounts.<op>": the action name the proof covers.
+    public var proofAction: String { "accounts." + op }
+    /// The params the proof covers (same as the host's ProofParams).
+    public var proofParams: [String: String] {
+        var d = ["provider": provider ?? ""]
+        switch op {
+        case "forceMove": d["sessionId"] = sessionId ?? ""
+        case "switchAll": d["target"] = target ?? ""
+        case "setActive": d["account"] = account ?? ""
+        case "answerSuggestion": d["accept"] = "true"
+        default: break
+        }
+        return d
+    }
 
     public static func refresh() -> Self { .init(op: "refresh") }
     public static func setActive(_ provider: String, _ account: String) -> Self {
@@ -1046,6 +1266,21 @@ public struct AccountsRequest: Encodable, Equatable {
     }
     public static func signInCancel(_ signInId: String) -> Self { .init(op: "signInCancel", signInId: signInId) }
     public static func moves(_ n: Int = 50) -> Self { .init(op: "moves", n: n) }
+    /// Switch back to the account active before the last switch.
+    public static func undoSwitch(_ provider: String) -> Self { .init(op: "undoSwitch", provider: provider) }
+    /// Auto-switch preference: account ids, first = first choice.
+    public static func setOrder(_ provider: String, _ order: [String]) -> Self {
+        .init(op: "setOrder", provider: provider, order: order)
+    }
+    public static func setIdleWait(_ provider: String, minutes: Int) -> Self {
+        .init(op: "setAutoSwitch", provider: provider, idleWaitMinutes: minutes)
+    }
+    /// Check an account's sign-in now (one tiny prompt on the PC).
+    public static func prearm(_ provider: String, _ account: String) -> Self {
+        .init(op: "prearm", provider: provider, account: account)
+    }
+    /// Ask for the switch log; it arrives as `accountsLog`.
+    public static func log(_ n: Int = 100) -> Self { .init(op: "log", n: n) }
 }
 
 public enum AccountsWire {

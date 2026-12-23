@@ -209,12 +209,12 @@ struct SwitchBanner: View {
         } else if let sug = store.suggestions[tool] {
             banner(title: "\(sug.fromLabel) is at \(Int(sug.pct ?? 0))%",
                    detail: "Move its \(sug.sessions) sessions to \(sug.toLabel)? Idle ones move now, busy ones after their turn.",
-                   primary: "Switch all", onPrimary: { store.send(.answerSuggestion(tool: tool, accept: true)) },
-                   onLater: { store.send(.answerSuggestion(tool: tool, accept: false)) })
+                   primary: "Switch all", onPrimary: { Task { await store.answerSuggestion(tool, accept: true, label: sug.toLabel) } },
+                   onLater: { Task { await store.answerSuggestion(tool, accept: false, label: sug.toLabel) } })
         } else if !dismissed, store.needsSwitch(tool), let active = store.activeAccount(tool), let next = store.bestAccount(tool) {
             banner(title: "\(store.label(active)) is at \(Int(active.peakPct))%",
                    detail: "Move its \(active.sessionCount) sessions to \(store.label(next)) (\(Int(next.peakPct))% used)?",
-                   primary: "Switch all", onPrimary: { store.send(.switchAll(tool: tool, toAccountId: next.id)) },
+                   primary: "Switch all", onPrimary: { Task { await store.switchAll(tool, to: nil, label: store.label(next)) } },
                    onLater: { dismissed = true })
         }
     }
@@ -257,26 +257,41 @@ struct SwitchProgressCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Image(systemName: "arrow.left.arrow.right").foregroundStyle(Pit.redInk)
-                Text("Moving \(plan.tool.title) to \(plan.toLabel ?? store.account(plan.toAccountId).map(store.label) ?? "the next account")")
-                    .font(.pitTitle).foregroundStyle(Pit.ink)
+                Image(systemName: plan.undo ? "arrow.uturn.backward" : "arrow.left.arrow.right").foregroundStyle(Pit.redInk)
+                Text("\(plan.undo ? "Switching back" : "Moving") \(plan.tool.title) to \(plan.toLabel ?? store.account(plan.toAccountId).map(store.label) ?? "the next account")")
+                    .font(.pitTitle).foregroundStyle(Pit.ink).lineLimit(2).truncationMode(.middle)
                 Spacer()
                 Text("\(plan.doneCount) of \(plan.items.count)").font(.pitMono).foregroundStyle(Pit.ink2).fixedSize()
+            }
+            if plan.state == "checking" {
+                HStack(spacing: 8) {
+                    ProgressView().tint(Pit.red)
+                    Text("Checking the new account's sign-in before anything stops…").font(.pitFootnote).foregroundStyle(Pit.ink2)
+                }
+            } else if plan.prearmOk == true {
+                Label("Sign-in checked", systemImage: "checkmark.shield").font(.pitFootnote).foregroundStyle(Pit.goInk)
             }
             UsageBar(pct: plan.items.isEmpty ? 0 : Double(plan.finishedCount) / Double(plan.items.count) * 100)
                 .tint(Pit.red)
             ForEach(plan.items) { item in
                 HStack(spacing: 10) {
-                    StatusDot(color: item.step == "moved" ? Pit.go : (item.step == "failed" ? Pit.red : (item.step == "moving" ? Pit.amber : Pit.idle)))
-                    VStack(alignment: .leading, spacing: 1) {
+                    stepIcon(item)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(item.name.isEmpty ? "session" : item.name).font(.pitSubhead).foregroundStyle(Pit.ink)
-                        Text(item.note ?? item.phrase).font(.pitFootnote).foregroundStyle(Pit.ink2).lineLimit(1)
+                        Text(item.note ?? item.phrase).font(.pitFootnote).foregroundStyle(Pit.ink2).lineLimit(2)
+                        if !item.checks.isEmpty { checks(item) }
                     }
                     Spacer()
                     if plan.running, item.canForce, let s = store.sessions.first(where: { $0.id == item.sessionId }) {
                         Button("Move now") { forceFor = s }
                             .font(.pitCaption).padding(.horizontal, 10).frame(minHeight: 44)
                             .buttonStyle(PressStyle(fill: Pit.surface3))
+                    } else if let s = item.remoteControlUrl, let url = URL(string: s) {
+                        Link(destination: url) {
+                            Image(systemName: "arrow.up.right.square").frame(width: 44, height: 44)
+                        }
+                        .foregroundStyle(Pit.ink2)
+                        .accessibilityLabel("Open \(item.name) in the Claude app")
                     }
                 }
             }
@@ -288,6 +303,35 @@ struct SwitchProgressCard: View {
         .padding(14)
         .pitCard()
         .forceMoveDialog(session: forceFor, isPresented: Binding(get: { forceFor != nil }, set: { if !$0 { forceFor = nil } }))
+    }
+
+    @ViewBuilder
+    private func stepIcon(_ item: SwitchPlan.Item) -> some View {
+        switch item.step {
+        case "moved":
+            Image(systemName: item.verified || item.checks.isEmpty ? "checkmark.circle.fill" : "checkmark.circle")
+                .foregroundStyle(item.verified || item.checks.isEmpty ? Pit.goInk : Pit.amberInk)
+                .frame(width: 20).accessibilityLabel(item.verified ? "Moved and verified" : "Moved")
+        case "failed", "left-busy":
+            Image(systemName: "xmark.circle.fill").foregroundStyle(Pit.redInk).frame(width: 20).accessibilityLabel("Not moved")
+        case "moving":
+            ProgressView().controlSize(.mini).tint(Pit.amber).frame(width: 20)
+        default:
+            StatusDot(color: item.step == "still-busy" ? Pit.go : Pit.idle).frame(width: 20)
+        }
+    }
+
+    /// Process up, transcript going, Remote Control back: a tick each.
+    private func checks(_ item: SwitchPlan.Item) -> some View {
+        HStack(spacing: 10) {
+            ForEach([("process", "Running"), ("transcript", "Continuing"), ("remoteControl", "Remote Control")], id: \.0) { key, title in
+                if let ok = item.checks[key] {
+                    Label(title, systemImage: ok ? "checkmark" : "xmark").font(.pitCaption)
+                        .foregroundStyle(ok ? Pit.goInk : Pit.amberInk).labelStyle(.titleAndIcon)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
     }
 }
 

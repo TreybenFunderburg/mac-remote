@@ -4,7 +4,7 @@ import Foundation
 //
 // Message numbers and JSON shapes come from shared/Protocol.swift (one source
 // of truth, mirrored by host-win/Shared/Protocol.cs): power tools 0x40-0x5F
-// and accounts 0x60-0x6F. This file maps them onto the client's view models
+// and accounts 0x60-0x6F and 0x8C-0x8E. This file maps them onto the client's view models
 // and turns the phone's requests into catalog actions and accounts ops.
 // A message that doesn't parse is dropped, never fatal; one bad item in a
 // list is dropped alone.
@@ -181,21 +181,28 @@ enum ControlCoding {
             return AgentAccount(id: c.id, tool: tool, index: i + 1, label: c.label, state: accountState(c), plan: c.plan,
                                 windows: windows, sessionCount: c.sessions, waitingCount: nil, active: c.active,
                                 inUseByOther: c.chip == "inUse", checkedAt: date(iso: c.checkedAt), chip: c.chip,
-                                reason: c.reason, best: c.best, backAt: date(iso: c.backAt), kind: c.kind)
+                                reason: c.reason, best: c.best, backAt: date(iso: c.backAt), kind: c.kind,
+                                loginExpiresAt: date(iso: c.loginExpiresAt), loginWarn: c.loginWarn, hasRoom: c.hasRoom,
+                                rank: c.rank)
         }
     }
 
     static func meta(_ p: ProviderAccounts) -> AccountsMeta {
         AccountsMeta(autoSwitch: AutoSwitchMode(rawValue: p.autoSwitch) ?? .ask, threshold: p.threshold, preArm: p.preArm,
                      next: p.next, nextBack: p.nextBack.map { ($0.account, $0.label, date(iso: $0.at)) },
-                     usageError: p.usageSource?.error, usageAt: date(iso: p.usageSource?.fetchedAt), attention: p.attention)
+                     usageError: p.usageSource?.error, usageAt: date(iso: p.usageSource?.fetchedAt), attention: p.attention,
+                     order: p.order, idleWaitMinutes: p.idleWaitMinutes, prearm: p.prearm, lastSwitch: p.lastSwitch,
+                     loginWarnings: p.loginWarnings)
     }
 
     static func plan(_ s: AccountsSwitch) -> SwitchPlan? {
         guard let tool = AgentTool(rawValue: s.provider) else { return nil }
         return SwitchPlan(tool: tool, fromAccountId: s.from.first ?? "", toAccountId: s.to,
-                          items: s.sessions.map { .init(sessionId: $0.sessionId, name: $0.name, step: $0.state, note: $0.note) },
-                          running: s.isRunning, toLabel: s.toLabel, state: s.state)
+                          items: s.sessions.map { .init(sessionId: $0.sessionId, name: $0.name, step: $0.state, note: $0.note,
+                                                        checks: $0.checks, remoteControlUrl: $0.remoteControlUrl,
+                                                        account: $0.account) },
+                          running: s.isRunning, toLabel: s.toLabel, state: s.state,
+                          prearmOk: s.prearm?.ok, prearmError: s.prearm?.error, undo: s.undo)
     }
 
     static func flow(_ s: AccountsSignIn) -> SignInFlow {
@@ -328,6 +335,15 @@ final class LiveControlSource: PitWallSource {
         case .accountsReply:
             guard let r = AccountsWire.decode(AccountsReply.self, payload) else { return }
             accountsReply(r, emit: emit)
+        case .accountsRemoteLinks:
+            guard let l = AccountsWire.decode(AccountsRemoteLinks.self, payload) else { return }
+            emit(.remoteLinks(l.sessions))
+        case .accountsLog:
+            guard let l = AccountsWire.decode(AccountsLog.self, payload) else { return }
+            emit(.accountsLog(l.entries))
+        case .accountsBanner:
+            guard let b = AccountsWire.decode(AccountsBanner.self, payload), !b.message.isEmpty else { return }
+            emit(.banner(b))
         default:
             break
         }
@@ -385,7 +401,15 @@ final class LiveControlSource: PitWallSource {
 
     private func accountsReply(_ r: AccountsReply, emit: (PitWallEvent) -> Void) {
         if r.needsConfirm == true, let id = r.id, let nonce = r.nonce {
-            emit(.needsConfirm(PendingConfirm(requestId: id, kind: .forceMove, title: "Move anyway",
+            let force = r.op == "forceMove"
+            let title: String
+            switch r.op {
+            case "forceMove": title = "Move anyway"
+            case "undoSwitch": title = "Switch back"
+            case "setActive": title = "Change the account"
+            default: title = "Switch accounts"
+            }
+            emit(.needsConfirm(PendingConfirm(requestId: id, kind: force ? .forceMove : .accounts, title: title,
                                               summary: r.summary, nonce: nonce)))
             return
         }
@@ -438,14 +462,24 @@ final class LiveControlSource: PitWallSource {
             action(aid, params, confirm: confirm, id: rid)
         case .confirm(let pending):
             confirm(pending)
-        case .switchAll(let tool, let to):
-            accounts(.switchAll(tool.rawValue, target: to))
-        case .setActive(let tool, let account):
-            accounts(.setActive(tool.rawValue, account))
+        case .switchAll(let rid, let tool, let to):
+            accounts(.switchAll(tool.rawValue, target: to), id: rid)
+        case .setActive(let rid, let tool, let account):
+            accounts(.setActive(tool.rawValue, account), id: rid)
         case .cancelSwitch(let tool):
             accounts(.cancelSwitch(tool.rawValue))
-        case .answerSuggestion(let tool, let accept):
-            accounts(.answerSuggestion(tool.rawValue, accept: accept))
+        case .answerSuggestion(let rid, let tool, let accept):
+            accounts(.answerSuggestion(tool.rawValue, accept: accept), id: rid)
+        case .undoSwitch(let rid, let tool):
+            accounts(.undoSwitch(tool.rawValue), id: rid)
+        case .setOrder(let tool, let order):
+            accounts(.setOrder(tool.rawValue, order))
+        case .setIdleWait(let tool, let minutes):
+            accounts(.setIdleWait(tool.rawValue, minutes: min(max(minutes, 1), 60)))
+        case .prearm(let tool, let account):
+            accounts(.prearm(tool.rawValue, account))
+        case .requestLog:
+            accounts(.log(100))
         case .forceMove(let rid, let tool, let sid):
             var r = AccountsRequest.forceMove(tool.rawValue, sessionId: sid)
             r.id = rid
@@ -485,7 +519,12 @@ final class LiveControlSource: PitWallSource {
         return id
     }
 
-    private func accounts(_ r: AccountsRequest) {
+    /// Sends an accounts op. One the host answers with needsConfirm is kept
+    /// by id, so the proof can be made when the nonce comes back.
+    private func accounts(_ r: AccountsRequest, id: String? = nil) {
+        var r = r
+        if let id, !id.isEmpty { r.id = id }
+        if r.needsProof && r.proof == nil { accountRequests[r.id] = r }
         out(.accountsRequest, AccountsWire.request(r))
     }
 
@@ -529,9 +568,9 @@ final class LiveControlSource: PitWallSource {
             r.proof = proof.hexString
             r.confirm = true
             out(.actionRequest, PowerWire.request(r))
-        case .forceMove:
-            guard var r = accountRequests[p.requestId] else { return }
-            let proof = ConfirmProof.proof(confirmKey: key, nonce: nonce, id: r.id, action: AccountsRequest.forceMoveAction,
+        case .forceMove, .accounts:
+            guard var r = accountRequests.removeValue(forKey: p.requestId) else { return }
+            let proof = ConfirmProof.proof(confirmKey: key, nonce: nonce, id: r.id, action: r.proofAction,
                                            params: r.proofParams)
             r.nonce = p.nonce
             r.proof = proof.hexString

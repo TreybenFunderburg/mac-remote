@@ -34,6 +34,7 @@ struct PitWallHost: View {
         store.gate = LocalAuthGate()
         PitNotifierHook.clear = { PitNotifier.shared.clear($0) }
         PitNotifierHook.notSent = { PitNotifier.shared.postNotSent($0) }
+        store.onBanner = { PitNotifier.shared.postSwitch($0) }
         #if DEBUG
         if mock {
             let m = MockPitWallSource()

@@ -189,6 +189,14 @@ struct AgentAccount: Codable, Identifiable, Hashable {
     var backAt: Date? = nil
     /// native, pool or codex.
     var kind: String? = nil
+    /// When the login on the PC ends (Claude accounts with a config folder).
+    var loginExpiresAt: Date? = nil
+    /// The login ends within 10 days.
+    var loginWarn: Bool = false
+    /// Could take sessions now (the helper's "eligible").
+    var hasRoom: Bool = false
+    /// Place in the auto-switch order (0 = first choice).
+    var rank: Int = 0
 
     var week: UsageWindow? { windows.first { $0.key == "week" } }
     var fiveHour: UsageWindow? { windows.first { $0.key == "5h" } }
@@ -213,11 +221,18 @@ struct SwitchPlan: Codable, Hashable {
         /// moving, moved, gone, still-busy, failed, skipped, cancelled.
         var step: String
         var note: String? = nil
+        /// After a move: process, transcript, remoteControl -> passed.
+        var checks: [String: Bool] = [:]
+        var remoteControlUrl: String? = nil
+        /// The account it is on now.
+        var account: String? = nil
         var id: String { sessionId }
 
         /// Still waiting for a busy turn or background task: "Move anyway" can cut it.
         var canForce: Bool { ["waiting-turn", "waiting-background", "still-busy", "queued"].contains(step) }
-        var isFinished: Bool { ["moved", "gone", "failed", "skipped", "cancelled"].contains(step) }
+        var isFinished: Bool { ["moved", "gone", "failed", "skipped", "cancelled", "left-busy"].contains(step) }
+        /// Every check after the move passed (process up, transcript going, Remote Control back).
+        var verified: Bool { step == "moved" && !checks.isEmpty && checks.values.allSatisfy { $0 } }
         var phrase: String {
             switch step {
             case "queued": return "Waiting its turn"
@@ -226,7 +241,8 @@ struct SwitchPlan: Codable, Hashable {
             case "moving": return "Moving now"
             case "moved": return "Moved"
             case "gone": return "Ended before it moved"
-            case "still-busy": return "Still busy · left in place"
+            case "still-busy": return "Still busy · moves when its turn ends"
+            case "left-busy": return "Busy too long · left on the old account"
             case "failed": return "Failed · put back"
             case "skipped": return "Skipped"
             case "cancelled": return "Cancelled"
@@ -241,8 +257,13 @@ struct SwitchPlan: Codable, Hashable {
     /// true while sessions are still moving.
     var running: Bool
     var toLabel: String? = nil
-    /// planning, running, done, partial, cancelled, failed
+    /// checking, planning, running, done, partial, cancelled, failed
     var state: String? = nil
+    /// The target's sign-in check before any session stopped.
+    var prearmOk: Bool? = nil
+    var prearmError: String? = nil
+    /// This switch is an undo (switch back).
+    var undo: Bool = false
 
     var doneCount: Int { items.filter { $0.step == "moved" || $0.step == "done" }.count }
     var finishedCount: Int { items.filter(\.isFinished).count }
@@ -281,10 +302,21 @@ struct AccountsMeta: Hashable {
     var usageError: String?
     var usageAt: Date?
     var attention: Int = 0
+    /// Auto-switch preference (account ids, first choice first).
+    var order: [String] = []
+    /// Minutes a switch waits for a busy session before moving the rest.
+    var idleWaitMinutes: Double = 10
+    /// The next account's last sign-in check.
+    var prearm: AccountsPrearm?
+    /// The last finished switch (Undo).
+    var lastSwitch: AccountsLastSwitch?
+    var loginWarnings: Int = 0
 
     static func == (a: Self, b: Self) -> Bool {
         a.autoSwitch == b.autoSwitch && a.threshold == b.threshold && a.preArm == b.preArm && a.next == b.next
             && a.nextBack?.account == b.nextBack?.account && a.usageError == b.usageError && a.attention == b.attention
+            && a.order == b.order && a.idleWaitMinutes == b.idleWaitMinutes && a.prearm == b.prearm
+            && a.lastSwitch == b.lastSwitch && a.loginWarnings == b.loginWarnings
     }
     func hash(into h: inout Hasher) { h.combine(threshold); h.combine(next) }
 }
@@ -413,7 +445,9 @@ extension ActionResult: Identifiable { var id: String { requestId } }
 /// The host wants the Face ID proof for a request (high-risk action or
 /// accounts "Move anyway").
 struct PendingConfirm: Identifiable, Hashable {
-    enum Kind: Hashable { case action, forceMove }
+    /// action: a catalog action; forceMove: Move anyway; accounts: an
+    /// account switch (switchAll, setActive, undoSwitch, accepting a suggestion).
+    enum Kind: Hashable { case action, forceMove, accounts }
     var requestId: String
     var kind: Kind
     var title: String

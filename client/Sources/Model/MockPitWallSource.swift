@@ -75,6 +75,8 @@ final class MockPitWallSource: PitWallSource {
             }
         case .confirm(let p):
             onEvent?(.actionResult(ActionResult(actionId: p.title, requestId: p.requestId, state: "done", message: "Done")))
+        case .requestLog:
+            onEvent?(.accountsLog(Self.log(now: now)))
         default:
             break
         }
@@ -85,9 +87,21 @@ final class MockPitWallSource: PitWallSource {
         onEvent?(.sessions(sessions))
         onEvent?(.accounts(Self.accounts(now: now)))
         onEvent?(.accountsMeta(.claude, AccountsMeta(autoSwitch: .ask, threshold: 100, preArm: 95, next: "c6",
-                                                     usageAt: now.addingTimeInterval(-120))))
+                                                     usageAt: now.addingTimeInterval(-120),
+                                                     order: ["c6", "c2", "c3", "c9", "c11", "c1"], idleWaitMinutes: 10,
+                                                     prearm: AccountsPrearm(account: "c6", ok: true,
+                                                                            at: ISO8601DateFormatter().string(from: now.addingTimeInterval(-240)),
+                                                                            method: "message"),
+                                                     lastSwitch: AccountsLastSwitch(from: "c1", to: "c2", moved: 4, state: "done",
+                                                                                    canUndo: true,
+                                                                                    undoUntil: ISO8601DateFormatter().string(from: now.addingTimeInterval(5400))),
+                                                     loginWarnings: 1)))
         onEvent?(.accountsMeta(.codex, AccountsMeta(autoSwitch: .ask, threshold: 95, preArm: 90, next: "x3",
                                                     usageAt: now.addingTimeInterval(-60))))
+        onEvent?(.remoteLinks(sessions.filter { $0.tool == .claude }.enumerated().map { i, s in
+            RemoteLink(sessionId: s.id, name: s.name, status: s.status.rawValue, account: s.accountId, accountLabel: nil,
+                       remoteControl: i != 3, url: i != 3 ? "https://claude.ai/code/session_01DEMO\(i)" : nil)
+        }))
         onEvent?(.actions(Self.catalog))
         onEvent?(.catalogRefs(dirs: [PowerNamed(id: "dev", label: "~/dev"), PowerNamed(id: "app", label: "~/dev/demo-app")],
                               accounts: [PowerNamed(id: "root1", label: "Claude 1", provider: "claude"),
@@ -134,6 +148,14 @@ final class MockPitWallSource: PitWallSource {
         // A maxed week shows when it resets (the helper's chip, as live).
         list[4].chip = "maxed"
         list[4].windows[0].resetsAt = days(2).addingTimeInterval(3600 * 3)
+        // A login that ends soon warns 10 days ahead.
+        list[2].loginExpiresAt = days(6)
+        list[2].loginWarn = true
+        for i in list.indices { list[i].hasRoom = list[i].isSignedIn && !list[i].isMaxed && list[i].inUseByOther != true }
+        for (rank, id) in ["c6", "c2", "c3", "c9", "c11", "c1"].enumerated() {
+            if let i = list.firstIndex(where: { $0.id == id }) { list[i].rank = rank }
+        }
+        for i in list.indices where !["c6", "c2", "c3", "c9", "c11", "c1"].contains(list[i].id) { list[i].rank = 6 + i }
         // Codex reports no usage windows, as live: the rows say so.
         list.append(AgentAccount(id: "x1", tool: .codex, index: 1, label: "codex.builder.example-address@example.net",
                                  state: .ok, plan: "Pro",
@@ -172,6 +194,22 @@ final class MockPitWallSource: PitWallSource {
                    consequence: "The PC turns off. Nothing on this phone can turn it back on.", typedConfirm: "shutdown",
                    params: [PowerParam(name: "word", type: "enum", options: ["shutdown"])]),
     ]
+
+    static func log(now: Date) -> [AccountsLogEntry] {
+        let f = ISO8601DateFormatter()
+        func at(_ m: Double) -> String { f.string(from: now.addingTimeInterval(-m * 60)) }
+        let ok = ["process": true, "transcript": true, "remoteControl": true]
+        return [
+            AccountsLogEntry(ts: at(42), event: "switchStart", to: "c2", reason: "limit", initiator: "auto"),
+            AccountsLogEntry(ts: at(42), result: "active", from: "c1", to: "c2"),
+            AccountsLogEntry(ts: at(41), result: "moved", session: "api-refactor", from: "c1", to: "c2", seconds: 9, checks: ok),
+            AccountsLogEntry(ts: at(41), result: "moved", session: "ios-build", from: "c1", to: "c2", seconds: 11, checks: ok),
+            AccountsLogEntry(ts: at(40), result: "moved", session: "web-checkout", from: "c1", to: "c2", seconds: 8, checks: ok),
+            AccountsLogEntry(ts: at(31), result: "moved", session: "night-tests", from: "c1", to: "c2", note: "waited for its turn to end",
+                             seconds: 12, checks: ok),
+            AccountsLogEntry(ts: at(31), event: "switchEnd", to: "c2", state: "done"),
+        ]
+    }
 
     static let top: [String] = [
         "pid: 4120 · name: node · rssMB: 1840", "pid: 3311 · name: claude · rssMB: 612", "pid: 2988 · name: python3 · rssMB: 240",

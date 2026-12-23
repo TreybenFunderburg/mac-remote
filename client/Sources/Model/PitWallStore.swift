@@ -25,6 +25,12 @@ enum PitWallEvent {
     case catalogRefs(dirs: [PowerNamed], accounts: [PowerNamed], apps: [PowerNamed])
     /// A one-line notice for the toast (an accounts alert or a refused request).
     case notice(String)
+    /// Every live session's Remote Control link and account.
+    case remoteLinks([RemoteLink])
+    /// The switch log (answer to `.requestLog`).
+    case accountsLog([AccountsLogEntry])
+    /// A switch happened (or failed): the top banner, with Undo.
+    case banner(AccountsBanner)
 }
 
 /// What the phone asks the host to do. All of these are typed verbs.
@@ -52,10 +58,21 @@ enum PitWallRequest: Equatable {
     case runAction(requestId: String, actionId: String, params: [String: JSONValue], confirm: Bool)
     /// The same request again with the host's nonce and the Face ID proof.
     case confirm(PendingConfirm)
-    case switchAll(tool: AgentTool, toAccountId: String?)
-    case setActive(tool: AgentTool, accountId: String)
+    /// Account switches need Face ID: the store runs it first, then sends
+    /// these with that request id; the proof follows the host's nonce.
+    case switchAll(requestId: String, tool: AgentTool, toAccountId: String?)
+    case setActive(requestId: String, tool: AgentTool, accountId: String)
     case cancelSwitch(tool: AgentTool)
-    case answerSuggestion(tool: AgentTool, accept: Bool)
+    case answerSuggestion(requestId: String, tool: AgentTool, accept: Bool)
+    /// Switch back to the account active before the last switch.
+    case undoSwitch(requestId: String, tool: AgentTool)
+    /// Auto-switch preference order (account ids, first choice first).
+    case setOrder(tool: AgentTool, order: [String])
+    case setIdleWait(tool: AgentTool, minutes: Int)
+    /// Check an account's sign-in now.
+    case prearm(tool: AgentTool, accountId: String)
+    /// Ask for the switch log (arrives as `.accountsLog`).
+    case requestLog
     /// Move one busy session now (cuts its turn). Needs Face ID.
     case forceMove(requestId: String, tool: AgentTool, sessionId: String)
     case setAutoSwitch(tool: AgentTool, mode: AutoSwitchMode)
@@ -117,6 +134,11 @@ final class PitWallStore: ObservableObject {
     @Published var dismissedWaits: Set<String> = []
     /// Bumped when the account labels change, so views re-read them.
     @Published private(set) var labelsVersion = 0
+    /// Every live Claude session's Remote Control link and account.
+    @Published private(set) var remoteLinks: [RemoteLink] = []
+    @Published private(set) var accountsLog: [AccountsLogEntry] = []
+    /// The latest switch banner (dismissed by the user or after its undo window).
+    @Published var banner: AccountsBanner?
 
     let labels: AccountLabels
     private(set) var source: PitWallSource?
@@ -127,6 +149,8 @@ final class PitWallStore: ObservableObject {
     private let queueStore: UserDefaults
     /// New waits since the last check, for notifications and the haptic.
     var onNewWait: ((AgentSession) -> Void)?
+    /// A switch banner arrived (a local notification for the background).
+    var onBanner: ((AccountsBanner) -> Void)?
     private var knownWaits: [String: Date] = [:]
     /// The first session list after connecting only primes `knownWaits`:
     /// prompts already open then are on the Wall, not re-notified.
@@ -194,16 +218,22 @@ final class PitWallStore: ObservableObject {
         labelsVersion += 1
     }
 
-    /// The best other account to move to: most headroom, then soonest weekly
-    /// reset among those within 15 points of the top (PLAN-power-tools 4.2).
-    /// The host decides for real; this is for the banner text.
+    /// The best other account to move to: the most room; among those within
+    /// 5 points of the top, the dragged order, then the soonest weekly reset.
+    /// The host decides for real (and checks the sign-in first); this is for
+    /// the button text.
     func bestAccount(_ tool: AgentTool) -> AgentAccount? {
         if let next = meta[tool]?.next, let a = account(next) { return a }
         let eligible = accounts(tool).filter { !$0.active && $0.isSignedIn && !$0.isMaxed && $0.inUseByOther != true }
             .filter { 100 - $0.peakPct >= 10 }
         guard let top = eligible.map({ 100 - $0.peakPct }).max() else { return nil }
-        return eligible.filter { 100 - $0.peakPct >= top - 15 }
-            .min { ($0.week?.resetsAt ?? .distantFuture) < ($1.week?.resetsAt ?? .distantFuture) }
+        return eligible.filter { 100 - $0.peakPct >= top - 5 }
+            .min { ($0.rank, $0.week?.resetsAt ?? .distantFuture) < ($1.rank, $1.week?.resetsAt ?? .distantFuture) }
+    }
+
+    /// Accounts in the auto-switch order (the host's order, then the rest).
+    func ordered(_ tool: AgentTool) -> [AgentAccount] {
+        accounts(tool).sorted { ($0.rank, $0.index) < ($1.rank, $1.index) }
     }
 
     /// The pre-arm line: the active account is at 95% or more.
@@ -291,6 +321,52 @@ final class PitWallStore: ObservableObject {
         send(.confirm(p))
     }
 
+    /// Account switches: Face ID first, then the request (the host asks for
+    /// the proof; it goes out without a second prompt).
+    func switchAll(_ tool: AgentTool, to accountId: String?, label: String) async {
+        let id = UUID().uuidString
+        guard await authorize(id, reason: "Switch every \(tool.title) session to \(label)") else {
+            notice = "Face ID didn't confirm. Nothing was sent."
+            return
+        }
+        send(.switchAll(requestId: id, tool: tool, toAccountId: accountId))
+    }
+
+    func setActive(_ tool: AgentTool, accountId: String, label: String) async {
+        let id = UUID().uuidString
+        guard await authorize(id, reason: "Start new \(tool.title) sessions on \(label)") else {
+            notice = "Face ID didn't confirm. Nothing was sent."
+            return
+        }
+        send(.setActive(requestId: id, tool: tool, accountId: accountId))
+    }
+
+    func answerSuggestion(_ tool: AgentTool, accept: Bool, label: String) async {
+        let id = UUID().uuidString
+        if accept {
+            guard await authorize(id, reason: "Switch every \(tool.title) session to \(label)") else {
+                notice = "Face ID didn't confirm. Nothing was sent."
+                return
+            }
+        }
+        send(.answerSuggestion(requestId: id, tool: tool, accept: accept))
+    }
+
+    func undoSwitch(_ tool: AgentTool, label: String) async {
+        let id = UUID().uuidString
+        guard await authorize(id, reason: "Switch every \(tool.title) session back to \(label)") else {
+            notice = "Face ID didn't confirm. Nothing was sent."
+            return
+        }
+        banner = nil
+        send(.undoSwitch(requestId: id, tool: tool))
+    }
+
+    /// The Remote Control link of a session, if it has one.
+    func remoteLink(for session: AgentSession) -> RemoteLink? {
+        remoteLinks.first { $0.sessionId == session.id }
+    }
+
     func forceMove(_ tool: AgentTool, sessionId: String, name: String) async {
         let id = UUID().uuidString
         guard await authorize(id, reason: "Move \(name) now, even though it is busy") else {
@@ -363,6 +439,11 @@ final class PitWallStore: ObservableObject {
             startAccounts = a
             apps = ap
         case .notice(let text): notice = text
+        case .remoteLinks(let l): remoteLinks = l
+        case .accountsLog(let l): accountsLog = l
+        case .banner(let b):
+            banner = b
+            onBanner?(b)
         }
     }
 

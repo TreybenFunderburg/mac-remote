@@ -120,6 +120,15 @@ struct PitWallRoot: View {
                     .padding(.bottom, router.tab == .screen ? 140 : 96)
             }
         }
+        // An account switch happened: a banner across the top, with Switch back.
+        .overlay(alignment: .top) {
+            if let b = store.banner {
+                AccountsBannerView(banner: b)
+                    .padding(.horizontal, Pit.margin)
+                    .padding(.top, Pit.isPad ? 28 : 4)
+            }
+        }
+        .animation(Motion.snap, value: store.banner)
         // Sheets sit inside the environment objects so their content gets them.
         .sheet(isPresented: $router.showSettings) { SettingsView() }
         .sheet(item: $router.composer) { target in ComposerSheet(target: target) }
@@ -224,12 +233,23 @@ struct PitWallRoot: View {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
         }
         if args["pitSwitchPlan"] != nil, let to = store.bestAccount(.claude) {
-            let steps = ["moved", "moving", "waiting-turn", "queued"]
+            let steps = ["moved", "moved", "moving", "still-busy", "queued"]
+            let ok = ["process": true, "transcript": true, "remoteControl": true]
             let plan = SwitchPlan(tool: .claude, fromAccountId: store.activeAccount(.claude)?.id ?? "", toAccountId: to.id,
-                                  items: store.sessions.filter { $0.tool == .claude }.prefix(4).enumerated().map {
-                                      SwitchPlan.Item(sessionId: $0.element.id, name: $0.element.name, step: steps[$0.offset]) },
-                                  running: true, toLabel: store.label(to), state: "running")
+                                  items: store.sessions.filter { $0.tool == .claude }.prefix(5).enumerated().map {
+                                      SwitchPlan.Item(sessionId: $0.element.id, name: $0.element.name, step: steps[$0.offset],
+                                                      checks: steps[$0.offset] == "moved" ? ok : [:],
+                                                      remoteControlUrl: steps[$0.offset] == "moved" ? "https://claude.ai/code/session_01DEMO\($0.offset)" : nil,
+                                                      account: steps[$0.offset] == "moved" ? to.id : nil) },
+                                  running: true, toLabel: store.label(to), state: "running", prearmOk: true)
             store.apply(.switchPlans([.claude: plan]))
+        }
+        if let kind = args["pitBanner"] as? String {
+            store.apply(.banner(AccountsBanner(provider: "claude", kind: kind == "failed" ? "switchFailed" : "autoSwitched",
+                                               to: "c6", toLabel: "Claude 6", from: "c2", moved: 5, canUndo: kind != "failed",
+                                               message: kind == "failed"
+                                                   ? "Nothing moved: Claude 6's sign-in check failed. Sign in again from Accounts."
+                                                   : "Claude 2 reached its limit: moved 5 sessions to Claude 6.")))
         }
         if let which = args["pitSignIn"] as? String {
             if which == "claude" {

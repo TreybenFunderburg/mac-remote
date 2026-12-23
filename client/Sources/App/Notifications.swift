@@ -77,6 +77,19 @@ final class PitNotifier: NSObject, UNUserNotificationCenterDelegate {
                                                                      content: content, trigger: nil))
     }
 
+    /// An account switch happened (or failed): the same line as the in-app
+    /// banner, for when the app is in the background.
+    func postSwitch(_ banner: AccountsBanner) {
+        guard UserDefaults.standard.object(forKey: "notifySwitches") as? Bool ?? true else { return }
+        let content = UNMutableNotificationContent()
+        content.title = banner.kind == "switchFailed" ? "Account switch failed" : "Accounts switched"
+        content.body = banner.message
+        content.threadIdentifier = "pit.accounts"
+        content.sound = .default
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "switch.\(banner.provider)",
+                                                                     content: content, trigger: nil))
+    }
+
     // MARK: Delegate
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async
