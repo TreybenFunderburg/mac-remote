@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- A Windows app (no console window): started at logon by the task install.ps1 registers. -->
+    <OutputType>WinExe</OutputType>
+    <RootNamespace>WinRemoteTray</RootNamespace>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Shared code uses names (Timer, Message) that WinForms would make ambiguous. -->
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- The pairing QR needs the host's identity (same user, DPAPI) and link format. -->
+    <Compile Include="..\Shared\Pairing.cs" Link="Shared\Pairing.cs" />
+    <Compile Include="..\Shared\Protocol.cs" Link="Shared\Protocol.cs" />
+    <Compile Include="..\WinRemoteHost\Identity.cs" Link="Host\Identity.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="QRCoder" Version="1.6.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="67108864" />
+  </ItemGroup>
+</Project>

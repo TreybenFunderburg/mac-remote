@@ -2,14 +2,16 @@
 
 C#/.NET 10 host for the MacRemote iOS client. See `../PLAN-windows-ipad-iphone.md`.
 
-Status: **M3** (picture, input, cursor, focus, adaptive bitrate, reconnect,
-QR pairing, clipboard). Desktop Duplication of the primary monitor →
+Status: **M5 written** (M3 plus install scripts, tray and monitor picker; the
+scripts have only been dry-run with `-WhatIf`). Desktop Duplication of the
+chosen monitor (primary by default) →
 D3D11 video processor (BGRA → NV12 on the GPU) → Media Foundation hardware
 H.264 (NVIDIA's NVENC MFT) → AVCC `videoFrame`s, SPS/PPS as `videoConfig`,
 exactly as `shared/Protocol.swift` defines them. Transport is protocol v2:
 TLS 1.3 (Schannel) with a self-signed ECDSA P-256 certificate pinned by the
 client, then a 256-bit key challenge. It listens only on Tailscale addresses
-(100.64.0.0/10) and loopback. The tray UI and the logon task come in M5.
+(100.64.0.0/10) and loopback. `WinRemoteTray` runs it in the background with a
+tray icon, and `install.ps1` starts the tray at logon.
 
 Input (M2): mouse moves (absolute and trackpad-relative), clicks, wheel and
 trackpad scrolling (with momentum after a flick; a pinch is Ctrl+wheel), keys
@@ -51,7 +53,53 @@ iPhone/iPad's **Scan pairing QR**; it contains the key too),
 
 The first time it listens on the Tailscale address, Windows Firewall asks
 whether to allow it. Allow **private networks only** (Tailscale is a private
-network on this PC), or let `install.ps1` (M5) create the tailnet-only rule.
+network on this PC), or let `install.ps1` create the tailnet-only rule.
+
+## Install, tray and uninstall (M5)
+
+```powershell
+dotnet publish WinRemoteHost -c Release -o publish
+dotnet publish WinRemoteTray -c Release -o publish
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf   # shows every step, changes nothing
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1           # one UAC prompt
+```
+
+`install.ps1` (safe to run again; `-Source`, `-Port`, `-NoStart`):
+
+1. stops a running copy (only processes started from the install folder; the
+   tray first, so the host stops cleanly);
+2. replaces `%LOCALAPPDATA%\WinRemoteHost\app` with the build and `uninstall.ps1`;
+3. registers the logon task `WinRemoteHost`: runs `WinRemoteTray.exe` when this
+   user signs in, as this user, **not elevated** (RunLevel Limited), restarted
+   every minute if it fails to start, no time limit;
+4. adds the inbound firewall rule `WinRemoteHost-Tailscale-In`: TCP on the port,
+   for `WinRemoteHost.exe` only, remote addresses `100.64.0.0/10` and
+   `fd7a:115c:a1e0::/48` only;
+5. starts the task.
+
+Only steps 3-5 run elevated (a temporary copy of the script, started with one
+UAC prompt; its log goes to `logs\install-elevated.log`). It warns if an old
+"Block" answer to Windows' firewall prompt would override the rule.
+
+`uninstall.ps1` (also in the app folder; safe to run again) stops the copy,
+removes the task and the rule (UAC only if either exists), and deletes the app
+folder and logs (`-KeepLogs` keeps them). The pairing identity stays, so a
+reinstall keeps paired devices; `-RemoveIdentity` deletes it.
+
+**Tray** (`WinRemoteTray.exe`): starts the host hidden with
+`--quit-on-stdin-eof`, appends its output to `logs\host.log` (rolled to
+`host.1.log` at 5 MB), and restarts it after a crash (1, 2, 4 ... 30 s apart,
+reset after a minute up; exit code 64, bad options, is not retried). Menu:
+status, **Show pairing QR** (a window that closes itself after 3 minutes; the
+link is never logged), **Open log folder**, **Quit** (closes the host's input
+so it releases held keys, then exits). One tray per user session. Arguments
+given to the tray are passed to the host.
+
+**Monitor picker:** after helloOK and after every switch the host sends
+`displayList` (0x0B): the monitors attached to the desktop, primary first, then
+left to right. The client shows a monitor menu when there are two or more;
+`selectDisplay` (0x21) rebuilds capture on that monitor (keeping size, rate and
+bitrate) and input maps onto it. The choice lasts while the host runs.
 
 ## Network behavior (M3)
 
@@ -86,7 +134,8 @@ network on this PC), or let `install.ps1` (M5) create the tailnet-only rule.
 
 `--throttle-kbps 1500 --throttle-after 12 --throttle-for 30` reads slowly for a
 while to watch the host adapt (run the host with `--test-all-keyframes` so a
-still desktop still makes a full-bitrate stream). `--clipboard-get` prints the
+still desktop still makes a full-bitrate stream). `--select-display 2` switches to monitor 2 three seconds after the display
+list arrives (prints both lists). `--clipboard-get` prints the
 size of the PC's clipboard text. The host's `--test-stall 45,6` pauses one
 session for 6 s at 45 s, like a dead network path, to test reconnects.
 

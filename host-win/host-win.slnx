@@ -1,5 +1,6 @@
 <Solution>
   <Project Path="WinRemoteHost/WinRemoteHost.csproj" />
+  <Project Path="WinRemoteTray/WinRemoteTray.csproj" />
   <Project Path="Probe/Probe.csproj" />
   <Project Path="InputTarget/InputTarget.csproj" />
 </Solution>
