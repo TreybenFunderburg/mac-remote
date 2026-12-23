@@ -533,8 +533,8 @@ class Service:
             p = self._provider(req)
             a = self._account(p, req)
             label = str(req.get("label") or "").strip()
-            if not 0 < len(label) <= 40 or "@" in label or any(ord(c) < 32 for c in label):
-                raise OpError("label must be 1-40 characters and not an email")
+            if not 0 < len(label) <= 64 or any(ord(c) < 32 for c in label):
+                raise OpError("label must be 1-64 characters")
             for raw in self.cfg.data[p]["accounts"]:
                 if raw["id"] == a.id:
                     raw["label"] = label

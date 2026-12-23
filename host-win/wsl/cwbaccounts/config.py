@@ -1,7 +1,7 @@
 """The local accounts config (untracked) and the helper's own state file.
 
 Config: `~/.config/cwb-remote/accounts.json` (or --config). It holds labels,
-config dirs, Codex homes and ccpool ids. It must never hold an email, a token
+config dirs, Codex homes and ccpool ids. Labels may be the account email (local file, shown only on paired devices). It must never hold a token
 or a password. See ../accounts.example.json.
 
 State: `<stateDir>/state.json` holds the active account per tool, when each
@@ -191,8 +191,8 @@ class Config:
                     raise ConfigError(f"{p}: account id {a['id']} is listed twice")
                 seen.add(a["id"])
                 label = a.get("label")
-                if label is not None and (not isinstance(label, str) or not 0 < len(label) <= 40 or "@" in label):
-                    raise ConfigError(f"{p}.{a['id']}: label must be 1-40 characters and not an email")
+                if label is not None and (not isinstance(label, str) or not 0 < len(label) <= 64):
+                    raise ConfigError(f"{p}.{a['id']}: label must be 1-64 characters")
                 for bad in ("email", "token", "password", "accessToken", "refreshToken", "apiKey"):
                     if bad in a:
                         raise ConfigError(f"{p}.{a['id']}: '{bad}' does not belong in this file")
