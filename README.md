@@ -204,6 +204,16 @@ cd client && xcodebuild -project MacRemote.xcodeproj -scheme MacRemote \
 rm -rf .dd
 ```
 
+## TestFlight
+
+`client/testflight.sh` archives the app (Release, automatic signing, Apple
+Distribution) and exports an .ipa with `client/ExportOptions-AppStore.plist`;
+`--upload` sends it to App Store Connect for internal TestFlight testing only.
+The team ID and bundle ID live only in the untracked `client/Local.xcconfig`.
+It needs an App Store Connect API key (`ASC_KEY_ID`, `~/.appstoreconnect`) and
+the app record, which only the App Store Connect web UI can create. The app
+icon in `client/Sources/Assets.xcassets` is a placeholder.
+
 ## Windows host
 
 `host-win/` is a Windows host for the same client (protocol v2: pinned TLS 1.3

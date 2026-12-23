@@ -31,6 +31,7 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: MacRemote
+        CFBundleIconName: AppIcon
         UILaunchScreen: {}
         UIStatusBarHidden: true
         UIRequiresFullScreen: true

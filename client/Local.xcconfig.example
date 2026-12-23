@@ -7,6 +7,7 @@
 // UIHingeInteraction, onHingeChange). This flag compiles them out.
 SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) NO_HINGE_API
 
-// For a device build, uncomment and fill in your own values:
+// For a device or TestFlight build (testflight.sh), uncomment and fill in
+// your own values:
 // DEVELOPMENT_TEAM = XXXXXXXXXX
 // PRODUCT_BUNDLE_IDENTIFIER = com.example.macremote.client
