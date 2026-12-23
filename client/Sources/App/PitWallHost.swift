@@ -1,0 +1,86 @@
+import SwiftUI
+import AVFoundation
+
+/// Owns the Pit Wall store and wires it to a source: the live control
+/// channel (Windows host), or the DEBUG mock for previews and screenshots.
+struct PitWallHost: View {
+    @EnvironmentObject var client: RemoteClient
+    @StateObject private var store = PitWallStore()
+    let mock: Bool
+    @State private var source: PitWallSource?
+
+    var body: some View {
+        PitWallRoot(videoLayer: videoLayer, grabber: grabber, contentSize: contentSize)
+            .environmentObject(store)
+            .onAppear(perform: attach)
+            .onDisappear { store.send(.subscribe(false)) }
+            // The host forgets the subscription with the connection: ask
+            // again after every reconnect.
+            .onChange(of: client.status) { _, status in
+                store.connectionChanged(connected: status == .connected)
+                if status == .connected { store.send(.subscribe(true)) }
+            }
+    }
+
+    private func attach() {
+        guard source == nil else { return }
+        PitNotifier.shared.setUp()
+        // Waits notify by default, so ask once now (iOS shows the prompt only
+        // the first time); the Settings switch only asks when turned on.
+        if UserDefaults.standard.object(forKey: "notifyWaits") as? Bool ?? true {
+            PitNotifier.shared.requestPermission()
+        }
+        store.onNewWait = { session in PitNotifier.shared.post(session) }
+        store.gate = LocalAuthGate()
+        PitNotifierHook.clear = { PitNotifier.shared.clear($0) }
+        PitNotifierHook.notSent = { PitNotifier.shared.postNotSent($0) }
+        #if DEBUG
+        if mock {
+            let m = MockPitWallSource()
+            client.rttMs = 18   // made up, so the health pill looks live
+            source = m
+            store.attach(m)
+            return
+        }
+        #endif
+        let live = LiveControlSource(client: client)
+        source = live
+        store.attach(live)
+        // PitWallRoot's onAppear runs before this one, while the store has no
+        // source yet, so its subscribe is dropped: send it here.
+        store.send(.subscribe(true))
+    }
+
+    private var videoLayer: CALayer {
+        #if DEBUG
+        if mock { return MockDesktop.layer }
+        #endif
+        return client.decoder.layer
+    }
+
+    private var grabber: FrameGrabber? {
+        #if DEBUG
+        if mock { return Self.mockGrabber }
+        #endif
+        return Self.liveGrabber(client.decoder.layer)
+    }
+
+    private var contentSize: CGSize {
+        #if DEBUG
+        if mock { return MockDesktop.size }
+        #endif
+        guard let info = client.hostInfo, info.displayWidth > 0 else { return CGSize(width: 1920, height: 1080) }
+        return CGSize(width: info.displayWidth, height: info.displayHeight)
+    }
+
+    #if DEBUG
+    @MainActor private static let mockGrabber = StillFrameGrabber(image: MockDesktop.image)
+    #endif
+    @MainActor private static var live: LiveFrameGrabber?
+    @MainActor private static func liveGrabber(_ layer: AVSampleBufferDisplayLayer) -> LiveFrameGrabber {
+        if let live, live.layer === layer { return live }
+        let g = LiveFrameGrabber(layer: layer)
+        live = g
+        return g
+    }
+}

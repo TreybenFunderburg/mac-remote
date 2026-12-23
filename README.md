@@ -211,8 +211,11 @@ Distribution) and exports an .ipa with `client/ExportOptions-AppStore.plist`;
 `--upload` sends it to App Store Connect for internal TestFlight testing only.
 The team ID and bundle ID live only in the untracked `client/Local.xcconfig`.
 It needs an App Store Connect API key (`ASC_KEY_ID`, `~/.appstoreconnect`) and
-the app record, which only the App Store Connect web UI can create. The app
-icon in `client/Sources/Assets.xcassets` is a placeholder.
+the app record, which only the App Store Connect web UI can create.
+
+App icons: `AppIcon` (monitor and bolt) is the default. `AppIcon-Terminal`
+and `AppIcon-Radar` are alternate icons, picked in Settings (the gear on the
+Wall). `ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES` lists them.
 
 ## Windows host
 
@@ -224,7 +227,10 @@ the `mrw2://` link. Connected hosts are saved under **Favorites** (secrets in
 the Keychain, one item per favorite; the last working 100.x address is tried
 if the name doesn't resolve).
 
-With a Windows host the client also: shows Ctrl/Alt/Shift/Win and the extra
+A Windows host opens the **Pit Wall** app (below). A Mac host keeps the
+original screen view. The rest of this section describes that original view.
+
+With a Windows host the original view also: shows Ctrl/Alt/Shift/Win and the extra
 keys (long-press a modifier to hold it), maps swipes to Win+Ctrl+arrows,
 Win+Tab and Win+D, reconnects by itself after a network change (last frame
 stays up with a banner), sets a quality ceiling from the network (Auto or Data
@@ -239,6 +245,93 @@ default in portrait, and what the foldable's hinge selects), and **Trackpad
 over picture** (the picture is a relative trackpad; pinch zooms this view and
 it pans to follow the cursor). The app's own UI runs at 120 Hz on ProMotion
 (`CADisableMinimumFrameDurationOnPhone`); the stream stays at 60 fps or less.
+
+## Pit Wall (Windows hosts)
+
+Five tabs, with a floating glass tab bar. The bar hides on the Screen and on a session page.
+
+- **Wall** (home): account usage bars, the red "needs you" board with 1 Yes /
+  2 Always / 3 No, busy/waiting/idle counts, vitals, storage with the 25 GiB
+  floor, services, and quick tiles. The radar in the header shows one dot per
+  session. It works with no video.
+- **Sessions**: every Claude and Codex session, waits first. Swipe right to
+  jump in, left to stop (or "Move now" during a switch). A session page shows
+  the last transcript lines and a reply box; Stop asks first. A banner offers
+  a switch when the active account nears its limit, and a progress card
+  follows the switch.
+- **Screen**: the PC. Portrait fills the height inside the safe area; pinch
+  to zoom; the view follows the cursor. Landscape puts glass rails on both
+  sides, with L and R hold buttons, and keeps the taskbar above the home bar.
+  The puck at the bottom grows into the Thumb Island when a session waits.
+- **Actions**: typed actions from the host's catalog, in the host's groups.
+  Actions with fields open a short form. Medium risk needs a slide, high risk
+  a slide and Face ID, shut down also a typed word. Face ID comes before the
+  proof the PC checks; "Move anyway" in a switch needs it too.
+- **Accounts**: Cards and Usage pages. Claude 1-11 and Codex 1-3 (rename on
+  the phone, or name them in the host config; never an email). Usage shows
+  the 5-hour and week bars, when each resets, status, session count and a
+  red dot on the active account. Ask / Auto / Off switching per tool with the
+  threshold, Use now, the switch plan, Claude sign-in (open the page, paste
+  the code) and Codex device-code sign-in.
+
+Touch on the Screen:
+
+| Gesture | Does |
+| --- | --- |
+| Tap | Left click |
+| Double tap | Double click |
+| Hold 350 ms | Magnifier; lift = click |
+| In the magnifier, tap a second finger | Right click |
+| In the magnifier, hold still 0.6 s more | Mouse down (drag), lift = drop |
+| Two-finger tap | Right click |
+| Two-finger double tap | Fit / Fill |
+| Two-finger pan / pinch | Scroll / zoom |
+| Three-finger tap | Hide or show the controls |
+| Three-finger swipe left/right | Alt+Tab (keeps Alt down until you lift) |
+| Three-finger swipe up / down | Task View / Show desktop |
+| Four-finger swipe (iPhone) | Next / previous virtual desktop |
+
+Pointer mode (phone default) moves the cursor like a trackpad. Touch mode
+(iPad default) clicks under the finger; in Touch mode on the phone, a tap on
+the bottom 24 pt of the picture opens the Taskbar Shelf.
+
+Keys: the strip above the keyboard has Esc, Shift+Tab, Ctrl, an arrow nub,
+1 2 3 and Enter; swipe it for Tab/Alt/Win/Shift/Home/End/PgUp/PgDn, F1-F12,
+Delete and Ctrl+Alt+Del. Tap a modifier for the next key, double-tap to lock
+it, hold to hold it. With Ctrl or Alt on, a typed letter is sent as a key, so
+Ctrl then C is Ctrl+C. A hardware keyboard sends every key; Cmd acts as Ctrl.
+App shortcuts use Ctrl+Option+Cmd: K keys, 1/2/3 monitor, S Sessions,
+A Actions, F Fit/Fill, W Wall.
+
+Notifications: a new wait posts a notification with 1 Yes / 2 Always / 3 No.
+Each needs the phone unlocked. An answer given while the app is not
+connected waits in a queue and is sent when it reconnects, if the same
+prompt is still open and the answer is under 30 minutes old; otherwise a
+"not sent" notification says so. A notification is cleared once its wait
+ends.
+
+The phone answers by meaning (yes / always / no) plus the time the prompt
+opened. The host finds the matching numbered option and refuses if the
+prompt has changed. Message IDs and shapes for sessions, status, actions
+(0x40-0x5F) and accounts (0x60-0x6F) are in `shared/Protocol.swift`, the one
+source for the Swift side; `client/Sources/Model/ControlWire.swift` maps them
+to the app's models. A list with one bad entry keeps the others.
+
+Debug builds take `-pitwallMock YES` to run every tab on made-up data with no
+PC (see `MockPitWallSource.swift`). Other `-pit...` launch arguments for
+screenshots are listed in `PitWallRoot.swift`; `-pitNoNotifyPrompt YES` skips
+the notification permission prompt.
+
+### Tests
+
+```bash
+cd client && xcodebuild test -project MacRemote.xcodeproj -scheme MacRemote \
+  -destination 'platform=iOS Simulator,name=<a simulator>' -xcconfig <xcconfig with NO_HINGE_API> \
+  -derivedDataPath ./.dd CODE_SIGNING_ALLOWED=NO
+```
+
+The deployment target is iOS 26. Source files are in synchronized groups, so a
+new file in `client/Sources` or `client/Tests` needs no project edit.
 
 ## Known limits
 

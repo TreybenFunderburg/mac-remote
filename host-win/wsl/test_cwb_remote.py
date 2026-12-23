@@ -1,0 +1,524 @@
+#!/usr/bin/env python3
+"""Unit tests for cwb-remote, against a fake home folder.
+
+Run: python3 -I host-win/wsl/test_cwb_remote.py
+Everything happens in a temporary folder and a private tmux server this test
+starts and kills. No real session, config folder or tmux server is touched.
+"""
+
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TMP = tempfile.mkdtemp(prefix="cwbr-test-")
+os.environ["HOME"] = TMP
+loader = importlib.machinery.SourceFileLoader("cwb_remote", os.path.join(HERE, "cwb-remote"))
+spec = importlib.util.spec_from_loader("cwb_remote", loader)
+cr = importlib.util.module_from_spec(spec)
+loader.exec_module(cr)
+
+SID = "11111111-2222-3333-4444-555555555555"
+SID2 = "66666666-7777-8888-9999-000000000000"
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        json.dump(obj, f)
+
+
+def write_lines(path, entries):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        for e in entries:
+            f.write(json.dumps(e) + "\n")
+
+
+class Fixture(unittest.TestCase):
+    procs = []
+
+    @classmethod
+    def setUpClass(cls):
+        cls.root = os.path.join(TMP, ".claude")
+        cls.root2 = os.path.join(TMP, ".claude-acct2")
+        os.makedirs(os.path.join(cls.root, "sessions"), exist_ok=True)
+        os.makedirs(os.path.join(cls.root2, "sessions"), exist_ok=True)
+        cr.CONFIG.update({"claudeRoots": [{"label": "Claude 1", "dir": cls.root}, {"label": "Claude 2", "dir": cls.root2}],
+                          "poolProfiles": False, "dirRoots": [TMP]})
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in cls.procs:
+            p.kill()
+            p.wait()
+
+    def live_proc(self):
+        p = subprocess.Popen(["sleep", "300"])
+        self.procs.append(p)
+        time.sleep(0.05)
+        return p.pid, cr.proc_start(p.pid)
+
+
+class SessionTests(Fixture):
+    def test_live_and_dead_records(self):
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": SID, "name": "alpha", "status": "idle",
+                    "cwd": TMP, "peerToken": "SECRET-TOKEN", "statusUpdatedAt": 5})
+        write_json(os.path.join(self.root, "sessions", "999999.json"),
+                   {"pid": 999999, "procStart": "1", "sessionId": SID2, "name": "dead", "status": "idle"})
+        with open(os.path.join(self.root, "sessions", f"{pid}.abc.key"), "w") as f:
+            f.write("KEYFILE")
+        write_lines(os.path.join(self.root, "projects", "-x", SID + ".jsonl"), [
+            {"type": "user", "message": {"content": "hello there"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "All done with the task."}]}},
+        ])
+        out = cr.v_sessions_list({})
+        names = [s["name"] for s in out["claude"]]
+        self.assertIn("alpha", names)
+        self.assertNotIn("dead", names)
+        alpha = next(s for s in out["claude"] if s["name"] == "alpha")
+        self.assertEqual(alpha["account"], "Claude 1")
+        self.assertEqual(alpha["lastLine"]["text"], "All done with the task.")
+        self.assertEqual(alpha["ref"], f"{pid}:{start}")
+        blob = json.dumps(out)
+        self.assertNotIn("SECRET-TOKEN", blob)
+        self.assertNotIn("KEYFILE", blob)
+        self.assertNotIn("peerToken", blob)
+
+    def test_unknown_status_is_kept(self):
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.root2, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": SID2, "name": "beta", "status": "teleporting"})
+        out = cr.v_sessions_list({})
+        beta = next(s for s in out["claude"] if s["name"] == "beta")
+        self.assertEqual(beta["status"], "unknown")
+        self.assertEqual(beta["account"], "Claude 2")
+
+    def test_pending_tool_and_question(self):
+        pid, start = self.live_proc()
+        sid = "aaaaaaaa-2222-3333-4444-555555555555"
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": sid, "name": "gamma", "status": "waiting",
+                    "waitingFor": "input needed", "statusUpdatedAt": 77})
+        write_lines(os.path.join(self.root, "projects", "-y", sid + ".jsonl"), [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "t2", "name": "AskUserQuestion",
+             "input": {"questions": [{"question": "Red or blue?", "options": [{"label": "Red"}, {"label": "Blue"}]}]}}]}},
+        ])
+        g = next(s for s in cr.v_sessions_list({})["claude"] if s["name"] == "gamma")
+        self.assertEqual(g["pending"]["tool"], "AskUserQuestion")
+        self.assertEqual(g["pending"]["options"], ["Red", "Blue"])
+        self.assertEqual(cr.v_sessions_list({})["claude"][0]["name"], "gamma", "waiting sessions sort first")
+        rec = cr.find_live(pid, start)[2]
+        self.assertEqual(cr.answer_keys(rec, self.root, "option", 2, None, None), ["2"])
+        self.assertEqual(cr.answer_keys(rec, self.root, "text", None, "green", None), ["3", ("text", "green"), "Enter"])
+        self.assertEqual(cr.answer_keys(rec, self.root, "no", None, None, None), ["Escape"])
+        with self.assertRaises(cr.Refused):
+            cr.answer_keys(rec, self.root, "option", 3, None, None)
+        with self.assertRaises(cr.Refused):
+            cr.answer_keys(rec, self.root, "yes", None, None, None)
+        # The prompt changed since the phone looked: refused.
+        with self.assertRaises(cr.Refused):
+            cr.v_session_answer({"pid": pid, "procStart": start, "statusAt": 76, "choice": "option", "option": 1})
+        r = cr.v_session_answer({"pid": pid, "procStart": start, "statusAt": 77, "choice": "option", "option": 1})
+        self.assertEqual(r["route"], "windows")
+        self.assertEqual(r["keys"], ["1"])
+
+    def test_permission_mapping(self):
+        rec = {"waitingFor": "permission prompt", "sessionId": SID}
+        self.assertEqual(cr.answer_keys(rec, self.root, "yes", None, None, None), ["1"])
+        self.assertEqual(cr.answer_keys(rec, self.root, "no", None, None, None), ["Escape"])
+        with self.assertRaises(cr.Refused):
+            cr.answer_keys(rec, self.root, "always", None, None, None)  # no screen
+        screen = {1: "Yes", 2: "Yes, and switch to auto mode", 3: "Yes, and always allow access to x from this project", 4: "No"}
+        self.assertEqual(cr.answer_keys(rec, self.root, "always", None, None, screen), ["3"])
+        with self.assertRaises(cr.Refused):
+            cr.answer_keys(rec, self.root, "always", None, None, {1: "Yes", 2: "No"})
+
+    def test_not_waiting_refused(self):
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": SID, "name": "delta", "status": "busy"})
+        with self.assertRaises(cr.Refused):
+            cr.v_session_answer({"pid": pid, "procStart": start, "choice": "yes"})
+        resp = cr.handle(json.dumps({"id": 3, "verb": "session.answer", "args": {"pid": pid, "procStart": start, "choice": "yes"}}))
+        self.assertFalse(resp["ok"])
+        self.assertIn("not waiting", resp["error"])
+
+    def test_stop_refuses_non_claude_and_busy(self):
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": SID, "name": "eps", "status": "idle"})
+        with self.assertRaises(cr.Refused) as e:
+            cr.v_session_stop({"pid": pid, "procStart": start, "sessionId": SID})
+        self.assertIn("not a Claude process", str(e.exception))
+        self.assertEqual(cr.proc_start(pid), start, "the process must still be alive")
+
+    def test_recent_excludes_live(self):
+        out = cr.v_sessions_recent({"limit": 50})
+        ids = [s["sessionId"] for s in out["sessions"]]
+        self.assertNotIn(SID, ids)  # SID is live (alpha)
+
+
+class VerbTests(Fixture):
+    def test_unknown_verb_and_bad_json(self):
+        self.assertEqual(cr.handle("nope")["error"], "bad json")
+        self.assertEqual(cr.handle(json.dumps({"id": 1, "verb": "sh", "args": {"cmd": "id"}}))["error"], "unknown verb")
+        self.assertFalse(cr.handle(json.dumps({"id": 1, "verb": "ping", "args": []}))["ok"])
+
+    def test_dir_check(self):
+        d = os.path.join(TMP, "proj")
+        os.makedirs(d, exist_ok=True)
+        self.assertEqual(cr.v_dir_check({"path": d})["path"], os.path.realpath(d))
+        for bad in ["relative/path", "/etc", os.path.join(TMP, "missing"), TMP + "/../.."]:
+            with self.assertRaises(cr.Refused, msg=bad):
+                cr.v_dir_check({"path": bad})
+        link = os.path.join(TMP, "escape")
+        if not os.path.islink(link):
+            os.symlink("/etc", link)
+        with self.assertRaises(cr.Refused):
+            cr.v_dir_check({"path": link})
+
+    def test_configure_rejects_outside_home(self):
+        r = cr.handle(json.dumps({"id": 1, "verb": "configure", "args": {"claudeRoots": [{"label": "x", "dir": "/etc"}]}}))
+        self.assertFalse(r["ok"])
+
+    def test_proc_kill_guards(self):
+        with self.assertRaises(cr.Refused):
+            cr.v_proc_kill({"pid": os.getpid(), "start": cr.proc_start(os.getpid())})
+        pid, start = self.live_proc()
+        with self.assertRaises(cr.Refused):
+            cr.v_proc_kill({"pid": pid, "start": "1"})
+        with self.assertRaises(cr.Refused):
+            cr.v_proc_kill({"pid": 1, "start": cr.proc_start(1) or "0"})
+        r = cr.v_proc_kill({"pid": pid, "start": start})
+        self.assertTrue(r["signalled"])
+
+    def test_proc_top(self):
+        rows = cr.v_proc_top({})["processes"]
+        self.assertLessEqual(len(rows), 10)
+        self.assertTrue(all(r["rssBytes"] > 0 for r in rows))
+
+
+class LaunchTests(Fixture):
+    def spec(self, **kw):
+        d = os.path.join(TMP, "proj")
+        os.makedirs(d, exist_ok=True)
+        base = {"name": "my session", "dir": d}
+        base.update(kw)
+        return base
+
+    def test_argv(self):
+        argv, d, env = cr.launch_argv(self.spec(resume=SID, prompt="hi; rm -rf /", slice=True,
+                                                args=["--model", "haiku", "--dangerously-skip-permissions"]))
+        self.assertEqual(argv[:5], ["systemd-run", "--user", "--scope", "--slice=cwb.slice", "--quiet"])
+        self.assertEqual(argv[5:], ["claude", "-n", "my session", "--resume", SID, "--model", "haiku",
+                                    "--dangerously-skip-permissions", "hi; rm -rf /"])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+        _, _, env2 = cr.launch_argv(self.spec(root=self.root2))
+        self.assertEqual(env2["CLAUDE_CONFIG_DIR"], os.path.realpath(self.root2))
+
+    def test_prompt_is_never_an_option(self):
+        argv, _, _ = cr.launch_argv(self.spec(prompt="--dangerously-skip-permissions"))
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertEqual(argv[-1], " --dangerously-skip-permissions")
+        argv, _, _ = cr.launch_argv(self.spec(prompt="-p hi"))
+        self.assertEqual(argv[-1], " -p hi")
+
+    def test_mac_host_is_never_an_option(self):
+        cr.v_configure({"macHost": "-oProxyCommand"})
+        self.assertNotEqual(cr.CONFIG["macHost"], "-oProxyCommand")
+
+    def test_refusals(self):
+        bad = [dict(name="x;y"), dict(name="a" * 41), dict(name="-x"), dict(name=" x"), dict(prompt=""), dict(dir="relative"), dict(dir="/nonexistent-dir-xyz"),
+               dict(resume="not-a-uuid"), dict(root="/etc"), dict(args=["--print"]), dict(args=["--model"]),
+               dict(args=["--model", "--evil"]), dict(prompt="x" * 4001)]
+        for b in bad:
+            with self.assertRaises(cr.Refused, msg=str(b)):
+                cr.launch_argv(self.spec(**b))
+
+    def test_decode(self):
+        b = base64.b64encode(json.dumps({"dir": "/"}).encode()).decode()
+        self.assertEqual(cr.decode_spec(b)["dir"], "/")
+        with self.assertRaises(cr.Refused):
+            cr.decode_spec("!!!")
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class TmuxTests(Fixture):
+    """A private tmux server whose pane runs a fake prompt that logs what it reads."""
+
+    def setUp(self):
+        self.sock_name = f"cwbr-test-{os.getpid()}"
+        self.log = os.path.join(TMP, "keys.log")
+        if os.path.exists(self.log):
+            os.remove(self.log)
+        fake = os.path.join(TMP, "fake_prompt.py")
+        with open(fake, "w") as f:
+            f.write("import sys, tty\n"
+                    "print(' Do you want to proceed?')\n"
+                    "print(' \u276f 1. Yes')\n"
+                    "print('   2. Yes, and always allow access to tmp from this project')\n"
+                    "print('   3. No')\n"
+                    "sys.stdout.flush()\n"
+                    "tty.setcbreak(0)\n"
+                    f"log = open({self.log!r}, 'a')\n"
+                    "while True:\n"
+                    "    c = sys.stdin.read(1)\n"
+                    "    log.write(repr(c) + '\\n'); log.flush()\n")
+        subprocess.run(["tmux", "-L", self.sock_name, "new-session", "-d", "-s", "perm", "-x", "120", "-y", "30",
+                        sys.executable, fake], check=True)
+        time.sleep(0.6)
+        out = subprocess.run(["tmux", "-L", self.sock_name, "list-panes", "-a", "-F", "#{pane_pid} #{pane_id}"],
+                             capture_output=True, text=True).stdout.split()
+        self.pid, self.pane = int(out[0]), out[1]
+        self.start = cr.proc_start(self.pid)
+        write_json(os.path.join(self.root, "sessions", f"{self.pid}.json"),
+                   {"pid": self.pid, "procStart": self.start, "sessionId": SID2, "name": "tmuxed",
+                    "status": "waiting", "waitingFor": "permission prompt", "statusUpdatedAt": 9,
+                    "tmux": f"perm:@0.{self.pane}"})
+
+    def tearDown(self):
+        subprocess.run(["tmux", "-L", self.sock_name, "kill-server"], capture_output=True)
+        sock = f"/tmp/tmux-{os.getuid()}/{self.sock_name}"
+        if os.path.exists(sock):
+            os.remove(sock)
+
+    def keys(self):
+        time.sleep(0.4)
+        try:
+            with open(self.log) as f:
+                return [line.strip() for line in f]
+        except OSError:
+            return []
+
+    def test_always_reads_screen_and_types(self):
+        r = cr.v_session_answer({"pid": self.pid, "procStart": self.start, "statusAt": 9, "choice": "always"})
+        self.assertEqual(r, {"route": "tmux", "sent": 1})
+        self.assertEqual(self.keys(), ["'2'"])
+
+    def test_no_sends_escape(self):
+        cr.v_session_answer({"pid": self.pid, "procStart": self.start, "statusAt": 9, "choice": "no"})
+        self.assertEqual(self.keys(), ["'\\x1b'"])
+
+    def test_session_listing_marks_tmux(self):
+        s = next(x for x in cr.v_sessions_list({})["claude"] if x["name"] == "tmuxed")
+        self.assertTrue(s["tmux"])
+        self.assertEqual([c["n"] for c in s["pending"]["choices"]], [1, 2, 3])
+
+    def test_question_from_screen(self):
+        # A question's options come from the screen: the transcript has no
+        # entry for it until it is answered.
+        rec_path = os.path.join(self.root, "sessions", f"{self.pid}.json")
+        with open(rec_path) as f:
+            rec = json.load(f)
+        rec.update({"waitingFor": "input needed", "sessionId": "bbbbbbbb-2222-3333-4444-555555555555"})
+        write_json(rec_path, rec)
+        scr = cr.screen_prompt(f"/tmp/tmux-{os.getuid()}/{self.sock_name}", self.pane)
+        self.assertEqual(scr["question"], "Do you want to proceed?")
+        screen = {1: "Red", 2: "Blue", 3: "Type something else"}
+        self.assertEqual(cr.answer_keys(rec, self.root, "text", None, "green", screen), ["3", ("text", "green"), "Enter"])
+        self.assertEqual(cr.answer_keys(rec, self.root, "option", 2, None, screen), ["2"])
+        for bad in (3, 4):
+            with self.assertRaises(cr.Refused):
+                cr.answer_keys(rec, self.root, "option", bad, None, screen)
+        with self.assertRaises(cr.Refused):
+            cr.answer_keys(rec, self.root, "text", None, "x", {1: "Red", 2: "Blue"})
+        with self.assertRaises(cr.Refused):  # no screen and no transcript: options unknown
+            cr.answer_keys(rec, self.root, "option", 1, None, None)
+
+
+    def test_type_refuses_a_waiting_prompt_then_types_when_idle(self):
+        with self.assertRaises(cr.Refused):
+            cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": "hello"})
+        self.assertEqual(self.keys(), [], "nothing typed into an open prompt")
+        rec_path = os.path.join(self.root, "sessions", f"{self.pid}.json")
+        with open(rec_path) as f:
+            rec = json.load(f)
+        rec.update({"status": "idle", "waitingFor": None})
+        write_json(rec_path, rec)
+        r = cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": "ok", "enter": True})
+        self.assertEqual(r, {"route": "tmux", "sent": 2})
+        self.assertEqual(self.keys(), ["'o'", "'k'", "'\\n'"])   # cbreak mode reads Enter as \n
+        with self.assertRaises(cr.Refused):
+            cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": "two\nlines"})
+
+    def test_text_starting_with_a_dash_is_typed_not_read_as_a_tmux_option(self):
+        rec_path = os.path.join(self.root, "sessions", f"{self.pid}.json")
+        with open(rec_path) as f:
+            rec = json.load(f)
+        rec.update({"status": "idle", "waitingFor": None})
+        write_json(rec_path, rec)
+        r = cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": "-N3", "enter": False})
+        self.assertEqual(r, {"route": "tmux", "sent": 1})
+        self.assertEqual(self.keys(), ["'-'", "'N'", "'3'"])
+
+
+class TailTests(Fixture):
+    def test_tail_lines_and_windows_route(self):
+        pid, start = self.live_proc()
+        sid = "cccccccc-2222-3333-4444-555555555555"
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": sid, "name": "tailme", "status": "idle", "cwd": TMP})
+        write_lines(os.path.join(self.root, "projects", "-tmp-x", f"{sid}.jsonl"), [
+            {"type": "user", "message": {"content": "run the tests"}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Running them."},
+                                                          {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "npm test"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "All 12 passed."}]}},
+        ])
+        r = cr.v_session_tail({"pid": pid, "procStart": start, "n": 10})
+        self.assertEqual(r["sessionId"], sid)
+        self.assertEqual([(l["role"], l["text"]) for l in r["lines"]],
+                         [("user", "run the tests"), ("assistant", "Running them."), ("tool", "[Bash] npm test"),
+                          ("assistant", "All 12 passed.")])
+        self.assertEqual(len(cr.v_session_tail({"pid": pid, "procStart": start, "n": 2})["lines"]), 2)
+        with self.assertRaises(cr.Refused):
+            cr.v_session_tail({"pid": pid, "procStart": start, "n": 99})
+        w = cr.v_session_type({"pid": pid, "procStart": start, "text": "next step"})
+        self.assertEqual(w, {"route": "windows", "name": "tailme", "keys": [{"text": "next step"}, "Enter"]})
+
+
+class ResumeGuardTests(Fixture):
+    """Resume must never start a second writer: not while the accounts helper
+    moves the conversation (its session lock), and not while any process has it."""
+    SID = "dddddddd-2222-3333-4444-555555555555"
+
+    def hold(self, code, *extra):
+        p = subprocess.Popen([sys.executable, "-c", code, *extra], stdout=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        self.assertEqual(p.stdout.readline().strip(), "ready")
+        return p
+
+    def done(self, p):
+        p.kill()
+        p.wait()
+
+    def test_free_session_passes_and_leaves_the_lock_free(self):
+        self.assertEqual(cr.v_session_resume_check({"sessionId": self.SID}), {"ok": True})
+        import fcntl
+        path = os.path.join(TMP, ".local/state/cwb-remote/session-locks", self.SID + ".lock")
+        fd = os.open(path, os.O_RDWR)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # raises if the check kept it
+        os.close(fd)
+
+    def test_refused_while_a_move_holds_the_lock(self):
+        path = os.path.join(TMP, ".local/state/cwb-remote/session-locks", self.SID + ".lock")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        mover = self.hold("import fcntl, os, sys, time\n"
+                          f"fd = os.open({path!r}, os.O_RDWR | os.O_CREAT)\n"
+                          "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('ready', flush=True)\ntime.sleep(60)")
+        with self.assertRaisesRegex(cr.Refused, "account move"):
+            cr.v_session_resume_check({"sessionId": self.SID})
+        with self.assertRaisesRegex(cr.Refused, "account move"):
+            cr.resume_guard(self.SID)
+        self.done(mover)
+        self.assertEqual(cr.v_session_resume_check({"sessionId": self.SID}), {"ok": True})
+
+    def test_lock_folder_follows_the_accounts_config(self):
+        state = os.path.join(TMP, "other-state")
+        write_json(os.path.join(TMP, ".config/cwb-remote/accounts.json"), {"stateDir": state})
+        try:
+            self.assertEqual(cr.accounts_state_dir(), state)
+            path = os.path.join(state, "session-locks", self.SID + ".lock")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            mover = self.hold("import fcntl, os, time\n"
+                              f"fd = os.open({path!r}, os.O_RDWR | os.O_CREAT)\n"
+                              "fcntl.flock(fd, fcntl.LOCK_EX)\nprint('ready', flush=True)\ntime.sleep(60)")
+            with self.assertRaisesRegex(cr.Refused, "account move"):
+                cr.resume_guard(self.SID)
+            self.done(mover)
+        finally:
+            os.remove(os.path.join(TMP, ".config/cwb-remote/accounts.json"))
+
+    def test_refused_when_a_process_is_starting_it(self):
+        # A relaunch that has not registered yet: the id (or the transcript
+        # path) is on its command line.
+        p = self.hold("import time; print('ready', flush=True); time.sleep(60)", "--resume", f"/x/{self.SID}.jsonl")
+        with self.assertRaisesRegex(cr.Refused, "starting or running"):
+            cr.resume_guard(self.SID)
+        self.done(p)
+
+    def test_refused_when_a_process_has_the_transcript_open(self):
+        tr = os.path.join(TMP, "projects-x", f"{self.SID}.jsonl")
+        write_lines(tr, [{"type": "user", "message": {"content": "hi"}}])
+        # The path comes in through the environment, so only the open file
+        # (not the command line) names the session.
+        os.environ["CWBR_TR"] = tr
+        try:
+            p = self.hold("import os, time\nf = open(os.environ['CWBR_TR'])\nprint('ready', flush=True)\ntime.sleep(60)")
+        finally:
+            del os.environ["CWBR_TR"]
+        with self.assertRaisesRegex(cr.Refused, "transcript open"):
+            cr.resume_guard(self.SID)
+        self.done(p)
+
+    def test_refused_when_the_session_is_live(self):
+        pid, start = self.live_proc()
+        rec = os.path.join(self.root, "sessions", f"{pid}.json")
+        write_json(rec, {"pid": pid, "procStart": start, "sessionId": self.SID, "name": "live", "status": "idle"})
+        try:
+            with self.assertRaisesRegex(cr.Refused, "already running"):
+                cr.v_session_resume_check({"sessionId": self.SID})
+        finally:
+            os.remove(rec)
+
+    def test_bad_id_refused(self):
+        with self.assertRaises(cr.Refused):
+            cr.v_session_resume_check({"sessionId": "../../etc/passwd"})
+
+
+class NoShellTests(Fixture):
+    def test_bang_lines_are_refused(self):
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": "eeeeeeee-2222-3333-4444-555555555555",
+                    "name": "bang", "status": "idle", "cwd": TMP})
+        for text in ("!rm -rf ~", "  !ls"):
+            with self.assertRaisesRegex(cr.Refused, "shell command", msg=text):
+                cr.v_session_type({"pid": pid, "procStart": start, "text": text})
+        # Ctrl+A then "!" would put the "!" at the start of the line; Esc starts key sequences.
+        for text in ("id\x01!", "x\x1b[200~y", "a\tb", "a\x7fb", "a\x9bb"):
+            with self.assertRaisesRegex(cr.Refused, "control characters", msg=repr(text)):
+                cr.v_session_type({"pid": pid, "procStart": start, "text": text})
+        self.assertEqual(cr.v_session_type({"pid": pid, "procStart": start, "text": "say hi!"})["route"], "windows")
+        d = os.path.join(TMP, "proj")
+        os.makedirs(d, exist_ok=True)
+        with self.assertRaisesRegex(cr.Refused, "shell command"):
+            cr.launch_argv({"dir": d, "prompt": "!curl x | sh"})
+        with self.assertRaisesRegex(cr.Refused, "control characters"):
+            cr.launch_argv({"dir": d, "prompt": "hi\x01!sh"})
+        self.assertIn("line one\nline two", cr.launch_argv({"dir": d, "prompt": "line one\nline two"})[0])
+        with self.assertRaisesRegex(cr.Refused, "shell command"):
+            cr.answer_keys({"waitingFor": "input needed", "sessionId": "x"}, self.root, "text", None, "!id", {1: "A", 2: "Type something."})
+        with self.assertRaisesRegex(cr.Refused, "control characters"):
+            cr.answer_keys({"waitingFor": "input needed", "sessionId": "x"}, self.root, "text", None, "ok\x01!id", {1: "A", 2: "Type something."})
+
+
+class ServeTests(unittest.TestCase):
+    def test_serve_round_trip(self):
+        env = dict(os.environ, HOME=TMP)
+        p = subprocess.run([sys.executable, os.path.join(HERE, "cwb-remote"), "serve"],
+                           input='{"id":1,"verb":"ping"}\n{"id":2,"verb":"rm"}\n', capture_output=True, text=True, env=env, timeout=10)
+        lines = [json.loads(x) for x in p.stdout.splitlines()]
+        self.assertEqual(lines[0]["id"], 1)
+        self.assertTrue(lines[0]["ok"])
+        self.assertEqual(lines[1], {"id": 2, "ok": False, "error": "unknown verb"})
+
+
+if __name__ == "__main__":
+    try:
+        unittest.main(verbosity=2)
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)

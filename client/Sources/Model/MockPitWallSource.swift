@@ -1,0 +1,185 @@
+#if DEBUG
+import Foundation
+
+/// Made-up data for previews, simulator screenshots and tests. Every name,
+/// folder and number here is fake. Debug builds only: start the app with
+/// `-pitwallMock YES` to use it with no PC.
+@MainActor
+final class MockPitWallSource: PitWallSource {
+    var onEvent: ((PitWallEvent) -> Void)? {
+        didSet { if onEvent != nil { publishAll() } }
+    }
+    let isAvailable = true
+    var isConnected = true
+    private(set) var sent: [PitWallRequest] = []
+    private var sessions: [AgentSession]
+    private let now = Date()
+
+    init() {
+        let n = Date()
+        func ago(_ m: Double) -> Date { n.addingTimeInterval(-m * 60) }
+        sessions = [
+            AgentSession(id: "s-api", name: "api-refactor", tool: .claude, accountId: "c2", cwd: "~/dev/demo-app",
+                         status: .waiting, statusSince: ago(4),
+                         waiting: WaitingPrompt(kind: .permission, tool: "Bash", command: "npm test -- billing",
+                                                question: "Do you want to proceed?",
+                                                options: [PromptOption(number: 1, label: "Yes", role: .yes),
+                                                          PromptOption(number: 2, label: "Yes, and don't ask again for npm test", role: .always),
+                                                          PromptOption(number: 3, label: "No, and tell Claude what to do differently", role: .no)],
+                                                since: ago(4)),
+                         lastLine: "I'll start with the test that fails near midnight.", tab: .unique, ref: "4101:1"),
+            AgentSession(id: "s-ios", name: "ios-build", tool: .claude, accountId: "c2", cwd: "~/dev/demo-ios",
+                         status: .waiting, statusSince: ago(12),
+                         waiting: WaitingPrompt(kind: .input, tool: nil, command: nil,
+                                                question: "Bump the build number to 19 before the archive?",
+                                                options: [], since: ago(12)),
+                         lastLine: "The build passed with one warning.", tab: .unique),
+            AgentSession(id: "s-docs", name: "docs-sweep", tool: .claude, accountId: "c1", cwd: "~/dev/docs",
+                         status: .busy, statusSince: ago(2), waiting: nil,
+                         lastLine: "Rewriting the setup guide, 4 of 9 pages", tab: .unique),
+            AgentSession(id: "s-night", name: "night-tests", tool: .claude, accountId: "c1", cwd: "~/dev/demo-app",
+                         status: .busy, statusSince: ago(41), waiting: nil,
+                         lastLine: "1,208 passed · integration next", tab: .unique),
+            AgentSession(id: "s-land", name: "landing-page", tool: .codex, accountId: "x1", cwd: "~/dev/site",
+                         status: .busy, statusSince: ago(6), waiting: nil,
+                         lastLine: "Hero section compiles; checking mobile", tab: .ambiguous),
+            AgentSession(id: "s-sync", name: "sync-worker", tool: .claude, accountId: "c1", cwd: "~/dev/worker",
+                         status: .busy, statusSince: ago(9), waiting: nil,
+                         lastLine: "Running the queue tests", tab: .unique),
+            AgentSession(id: "s-cart", name: "web-checkout", tool: .claude, accountId: "c2", cwd: "~/dev/web",
+                         status: .idle, statusSince: ago(20), waiting: nil,
+                         lastLine: "Done · all 48 tests pass", tab: .unique, ref: "4107:1"),
+        ]
+    }
+
+    func send(_ request: PitWallRequest) {
+        sent.append(request)
+        switch request {
+        case .answer(let id, _, _, _), .answerText(let id, _, _):
+            if let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].status = .busy
+                sessions[i].waiting = nil
+                sessions[i].statusSince = Date()
+                onEvent?(.sessionUpdated(sessions[i]))
+            }
+        case .transcript(let id):
+            onEvent?(.transcript(TranscriptTail(sessionId: id, lines: Self.transcript)))
+        case .runAction(let rid, let aid, _, let confirmed):
+            if Self.catalog.first(where: { $0.id == aid })?.risk == .high, confirmed {
+                // Like the host: a nonce first; the proof comes back as .confirm.
+                onEvent?(.needsConfirm(PendingConfirm(requestId: rid, kind: .action, title: aid, summary: nil,
+                                                      nonce: String(repeating: "ab", count: 32))))
+            } else {
+                onEvent?(.actionResult(ActionResult(actionId: aid, requestId: rid, state: "done", message: "Done",
+                                                    lines: aid == "proc.top" ? Self.top : [])))
+            }
+        case .confirm(let p):
+            onEvent?(.actionResult(ActionResult(actionId: p.title, requestId: p.requestId, state: "done", message: "Done")))
+        default:
+            break
+        }
+    }
+
+    private func publishAll() {
+        onEvent?(.pc(Self.pc))
+        onEvent?(.sessions(sessions))
+        onEvent?(.accounts(Self.accounts(now: now)))
+        onEvent?(.accountsMeta(.claude, AccountsMeta(autoSwitch: .ask, threshold: 100, preArm: 95, next: "c6",
+                                                     usageAt: now.addingTimeInterval(-120))))
+        onEvent?(.accountsMeta(.codex, AccountsMeta(autoSwitch: .ask, threshold: 95, preArm: 90, next: "x3",
+                                                    usageAt: now.addingTimeInterval(-60))))
+        onEvent?(.actions(Self.catalog))
+        onEvent?(.catalogRefs(dirs: [PowerNamed(id: "dev", label: "~/dev"), PowerNamed(id: "app", label: "~/dev/demo-app")],
+                              accounts: [PowerNamed(id: "root1", label: "Claude 1", provider: "claude"),
+                                         PowerNamed(id: "root2", label: "Claude 2", provider: "claude")],
+                              apps: [PowerNamed(id: "notepad", label: "Notepad")]))
+    }
+
+    static let pc = PCStatus(
+        name: "Workstation", desktop: "awake", uptimeSec: 3 * 86400 + 4 * 3600,
+        cpuPct: 23, cpuModel: "i7 · 16 cores", gpuPct: 12, gpuModel: "RTX 4070", gpuTempC: 48,
+        ramUsedGB: 41.2, ramTotalGB: 64,
+        disks: [DiskStatus(id: "linux", label: "Linux /", freeGiB: 112, totalGiB: 1000),
+                DiskStatus(id: "m", label: "M: drive", freeGiB: 38, totalGiB: 1863)],
+        wslMemUsedGB: 18.2, wslMemTotalGB: 32, wslMode: .night,
+        services: [ServiceStatus(id: "tailscale", label: "Tailscale", level: .ok, detail: "Direct to this iPhone · key 62 days"),
+                   ServiceStatus(id: "wu", label: "Windows Update", level: .warn, detail: "Restart pending · paused to Dec 29"),
+                   ServiceStatus(id: "mac", label: "Mac", level: .ok, detail: "Reachable · 41 GiB free"),
+                   ServiceStatus(id: "svc", label: "CWB Service", level: .ok, detail: "Running · sign-in screen ready")],
+        alerts: nil, path: "direct")
+
+    static func accounts(now: Date) -> [AgentAccount] {
+        func days(_ d: Double) -> Date { now.addingTimeInterval(d * 86400) }
+        var list: [AgentAccount] = []
+        let claude: [(Double, Double, Int, Bool, AccountState)] = [
+            (94, 61, 4, false, .ok), (12, 4, 3, true, .ok), (38, 10, 0, false, .ok), (71, 22, 0, false, .ok),
+            (100, 100, 0, false, .limit), (5, 0, 0, false, .ok), (0, 0, 0, false, .reauth), (55, 30, 0, false, .ok),
+            (20, 2, 0, false, .ok), (83, 41, 0, false, .stale), (9, 1, 0, false, .ok),
+        ]
+        for (i, c) in claude.enumerated() {
+            list.append(AgentAccount(
+                id: "c\(i + 1)", tool: .claude, index: i + 1, label: nil, state: c.4, plan: "Max 20x",
+                windows: [UsageWindow(key: "week", label: "Week", pct: c.0, resetsAt: days(Double(i % 5) + 1)),
+                          UsageWindow(key: "5h", label: "5 hours", pct: c.1, resetsAt: now.addingTimeInterval(7200))],
+                sessionCount: c.2, waitingCount: i == 0 ? 0 : (i == 1 ? 2 : 0), active: c.3,
+                inUseByOther: i == 3, checkedAt: now.addingTimeInterval(-180)))
+        }
+        // Account 2 is the active one in this fake data; fix the counts to match.
+        list[0].sessionCount = 3; list[0].waitingCount = 0
+        list[1].sessionCount = 3; list[1].waitingCount = 2
+        list.append(AgentAccount(id: "x1", tool: .codex, index: 1, label: nil, state: .ok, plan: "Pro",
+                                 windows: [UsageWindow(key: "week", label: "Week", pct: 31, resetsAt: days(3))],
+                                 sessionCount: 1, waitingCount: 0, active: true, inUseByOther: false, checkedAt: now))
+        list.append(AgentAccount(id: "x2", tool: .codex, index: 2, label: nil, state: .signedOut, plan: nil,
+                                 windows: [], sessionCount: 0, waitingCount: 0, active: false, inUseByOther: false, checkedAt: nil))
+        list.append(AgentAccount(id: "x3", tool: .codex, index: 3, label: nil, state: .ok, plan: "Plus",
+                                 windows: [UsageWindow(key: "week", label: "Week", pct: 64, resetsAt: days(5))],
+                                 sessionCount: 0, waitingCount: 0, active: false, inUseByOther: false, checkedAt: now))
+        return list
+    }
+
+    static let catalog: [ActionItem] = [
+        ActionItem(id: "claude.new", label: "New Claude", subtitle: "Pick a folder and account", group: "sessions", risk: .low, symbol: "asterisk",
+                   params: [PowerParam(name: "dir", type: "dirRef"), PowerParam(name: "account", type: "accountRef", required: false),
+                            PowerParam(name: "name", type: "text", required: false, maxLen: 40)]),
+        ActionItem(id: "claude.recent", label: "Recent sessions", subtitle: "Resume one", group: "sessions", risk: .low, symbol: "clock.arrow.circlepath"),
+        ActionItem(id: "term.open", label: "New WSL terminal", subtitle: "Windows Terminal · Ubuntu", group: "sessions", risk: .low, symbol: "apple.terminal",
+                   params: [PowerParam(name: "dir", type: "dirRef")]),
+        ActionItem(id: "text.send", label: "Text box", subtitle: "Types into the focused window", group: "pc", risk: .low, symbol: "text.cursor",
+                   params: [PowerParam(name: "text", type: "text", maxLen: 65536), PowerParam(name: "enter", type: "bool", required: false)]),
+        ActionItem(id: "clip.pull", label: "Get PC clipboard", subtitle: nil, group: "pc", risk: .low, symbol: "clipboard"),
+        ActionItem(id: "app.open", label: "Open app", subtitle: nil, group: "pc", risk: .low, symbol: "app.badge",
+                   params: [PowerParam(name: "app", type: "appRef")]),
+        ActionItem(id: "wsl.mode", label: "WSL memory mode", subtitle: "Night or Game", group: "wsl", risk: .low, symbol: "moon",
+                   params: [PowerParam(name: "mode", type: "enum", options: ["game", "night"])]),
+        ActionItem(id: "proc.top", label: "Top processes", subtitle: "By memory", group: "wsl", risk: .low, symbol: "list.number"),
+        ActionItem(id: "wsl.restart", label: "Restart WSL", subtitle: "Every session closes", group: "wsl", risk: .high, symbol: "arrow.clockwise",
+                   consequence: "Every WSL session closes. Sessions you want back must be resumed after."),
+        ActionItem(id: "mac.check", label: "Check Mac", subtitle: "Reachable and free space", group: "status", risk: .low, symbol: "laptopcomputer"),
+        ActionItem(id: "audit.tail", label: "Recent actions", subtitle: "From the host's log", group: "status", risk: .low, symbol: "list.bullet.rectangle"),
+        ActionItem(id: "pc.lock", label: "Lock PC", subtitle: "The stream stays connected", group: "power", risk: .low, symbol: "lock"),
+        ActionItem(id: "pc.restart", label: "Restart PC", subtitle: "You lose this app until sign-in", group: "power", risk: .high, symbol: "arrow.clockwise",
+                   consequence: "The PC restarts and waits at the sign-in screen. This app reconnects after."),
+        ActionItem(id: "pc.shutdown", label: "Shut down PC", subtitle: "No way to turn it on from here", group: "power", risk: .high, symbol: "power",
+                   consequence: "The PC turns off. Nothing on this phone can turn it back on.", typedConfirm: "shutdown",
+                   params: [PowerParam(name: "word", type: "enum", options: ["shutdown"])]),
+    ]
+
+    static let top: [String] = [
+        "pid: 4120 · name: node · rssMB: 1840", "pid: 3311 · name: claude · rssMB: 612", "pid: 2988 · name: python3 · rssMB: 240",
+    ]
+
+    static let transcript: [String] = [
+        "● Bash(xcodebuild -scheme DemoApp build)",
+        "  ⎿ Running for 1m 34s",
+        "CompileSwift normal arm64 AppState.swift",
+        "CompileSwift normal arm64 Session.swift",
+        "CompileSwift normal arm64 BillingView.swift",
+        "Link DemoApp (arm64)",
+        "** BUILD SUCCEEDED ** [94.2 sec]",
+        "",
+        "● The build passed with one warning (var \"total\" was never mutated).",
+        "  Should I bump the build number to 19 before the archive?",
+    ]
+}
+#endif

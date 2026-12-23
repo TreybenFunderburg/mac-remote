@@ -3,7 +3,7 @@ name: MacRemote
 options:
   bundleIdPrefix: com.cjmiller.macremote
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "26.0"
   createIntermediateGroups: true
 
 settings:
@@ -27,6 +27,8 @@ targets:
         PRODUCT_NAME: MacRemote
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        # Picked in Settings with setAlternateIconName.
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: AppIcon-Terminal AppIcon-Radar
     info:
       path: Info.plist
       properties:
@@ -34,10 +36,16 @@ targets:
         CFBundleIconName: AppIcon
         UILaunchScreen: {}
         UIStatusBarHidden: true
-        UIRequiresFullScreen: true
+        # No UIRequiresFullScreen (deprecated in iOS 26): the iPad app
+        # resizes with the window, in every orientation.
         # Landscape matters here — a Mac screen is 16:10, unreadable in portrait.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
         # Required for Bonjour discovery on iOS; without both keys the browser
@@ -58,3 +66,15 @@ targets:
           - CFBundleURLName: Windows pairing link
             CFBundleURLSchemes:
               - mrw2
+
+  MacRemoteTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: Tests
+    dependencies:
+      - target: MacRemote
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.cjmiller.macremote.client.tests
+        GENERATE_INFOPLIST_FILE: YES

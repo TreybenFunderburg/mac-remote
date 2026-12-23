@@ -1,0 +1,428 @@
+import Foundation
+import Combine
+import SwiftUI
+
+/// What a data source reports. ControlWire turns host messages into these;
+/// the DEBUG mock makes them up.
+enum PitWallEvent {
+    case pc(PCStatus)
+    case sessions([AgentSession])
+    case sessionUpdated(AgentSession)
+    case sessionGone(String)
+    case transcript(TranscriptTail)
+    case accounts([AgentAccount])
+    case autoSwitch(AgentTool, AutoSwitchMode)
+    case accountsMeta(AgentTool, AccountsMeta)
+    case switchPlan(SwitchPlan?)
+    case switchPlans([AgentTool: SwitchPlan])
+    case suggestions([AgentTool: SwitchSuggestion])
+    case signIn(SignInFlow?)
+    case actions([ActionItem])
+    case actionResult(ActionResult)
+    /// The host wants the Face ID proof for this request.
+    case needsConfirm(PendingConfirm)
+    /// Folders and accounts the host can start sessions with.
+    case catalogRefs(dirs: [PowerNamed], accounts: [PowerNamed], apps: [PowerNamed])
+    /// A one-line notice for the toast (an accounts alert or a refused request).
+    case notice(String)
+}
+
+/// What the phone asks the host to do. All of these are typed verbs.
+enum PitWallRequest: Equatable {
+    /// Start or stop the pushed updates (only while a panel is on screen).
+    case subscribe(Bool)
+    /// Answer a waiting prompt by meaning (yes / always / no), or with free
+    /// text. `promptSince` lets the host refuse if the prompt has changed or
+    /// the session is no longer waiting (spike: a digit sent with no prompt
+    /// open is typed into the input box).
+    /// `option` is the number shown on the screen, for questions whose
+    /// options have no yes/always/no meaning.
+    case answer(sessionId: String, role: AnswerRole, option: Int?, promptSince: Date?)
+    case answerText(sessionId: String, text: String, promptSince: Date?)
+    /// Type into that session's tab and press Enter.
+    case reply(sessionId: String, text: String)
+    /// Focus that session's tab on the PC (and the stream follows its monitor).
+    case focus(sessionId: String)
+    case transcript(sessionId: String)
+    /// Stop at the prompt (medium risk: the phone confirmed first).
+    case stop(sessionId: String)
+    /// `folder` is a folder id from the host's catalog.
+    case newSession(tool: AgentTool, folder: String?, accountId: String?)
+    /// A catalog action. `confirm` = the user slid to confirm (medium and high).
+    case runAction(requestId: String, actionId: String, params: [String: JSONValue], confirm: Bool)
+    /// The same request again with the host's nonce and the Face ID proof.
+    case confirm(PendingConfirm)
+    case switchAll(tool: AgentTool, toAccountId: String?)
+    case setActive(tool: AgentTool, accountId: String)
+    case cancelSwitch(tool: AgentTool)
+    case answerSuggestion(tool: AgentTool, accept: Bool)
+    /// Move one busy session now (cuts its turn). Needs Face ID.
+    case forceMove(requestId: String, tool: AgentTool, sessionId: String)
+    case setAutoSwitch(tool: AgentTool, mode: AutoSwitchMode)
+    /// The helper refuses a warning line above the threshold, so both go together.
+    case setThreshold(tool: AgentTool, threshold: Int, preArm: Int)
+    case refreshAccounts
+    case signIn(tool: AgentTool, accountId: String)
+    case cancelSignIn(signInId: String)
+    /// The code the provider page showed, pasted back (Claude sign-in).
+    case signInInput(signInId: String, text: String)
+    /// Cheap Upright: the host resizes the focused Windows Terminal window to
+    /// a phone shape (and back when false). No virtual display driver.
+    case upright(Bool)
+}
+
+/// A source of Wall data: the live control channel, or the DEBUG mock.
+@MainActor
+protocol PitWallSource: AnyObject {
+    var onEvent: ((PitWallEvent) -> Void)? { get set }
+    /// True when the host advertises the power-tools messages.
+    var isAvailable: Bool { get }
+    /// True while connected: requests sent now reach the PC.
+    var isConnected: Bool { get }
+    func send(_ request: PitWallRequest)
+}
+
+/// Face ID before a proof is made. Tests swap it.
+@MainActor
+protocol ConfirmGate {
+    /// True if the user passed Face ID (or the passcode) for this request.
+    func authenticate(reason: String, requestId: String) async -> Bool
+}
+
+/// The ViewModel behind Wall, Sessions, Actions and Accounts.
+@MainActor
+final class PitWallStore: ObservableObject {
+    @Published private(set) var pc: PCStatus?
+    @Published private(set) var sessions: [AgentSession] = []
+    @Published private(set) var accounts: [AgentAccount] = []
+    @Published private(set) var autoSwitch: [AgentTool: AutoSwitchMode] = [.claude: .ask, .codex: .ask]
+    @Published private(set) var switchPlan: SwitchPlan?
+    @Published private(set) var switchPlans: [AgentTool: SwitchPlan] = [:]
+    @Published private(set) var suggestions: [AgentTool: SwitchSuggestion] = [:]
+    @Published private(set) var meta: [AgentTool: AccountsMeta] = [:]
+    @Published private(set) var signIn: SignInFlow?
+    @Published private(set) var dirs: [PowerNamed] = []
+    @Published private(set) var startAccounts: [PowerNamed] = []
+    @Published private(set) var apps: [PowerNamed] = []
+    /// A proof the host asked for that the user still has to confirm.
+    @Published var pendingConfirm: PendingConfirm?
+    @Published var notice: String?
+    /// Notification answers given while the PC was not connected.
+    @Published private(set) var queuedAnswers: [QueuedAnswer] = []
+    @Published private(set) var actions: [ActionItem] = []
+    @Published private(set) var transcripts: [String: [String]] = [:]
+    @Published private(set) var lastResult: ActionResult?
+    @Published private(set) var updatedAt: Date?
+    /// Session ids whose island the user dismissed for the current wait.
+    @Published var dismissedWaits: Set<String> = []
+    /// Bumped when the account labels change, so views re-read them.
+    @Published private(set) var labelsVersion = 0
+
+    let labels: AccountLabels
+    private(set) var source: PitWallSource?
+    var gate: ConfirmGate?
+    /// Requests the user already confirmed with Face ID: when the host's
+    /// nonce comes back, the proof goes out without a second prompt.
+    private var preAuthorized: [String: Date] = [:]
+    private let queueStore: UserDefaults
+    /// New waits since the last check, for notifications and the haptic.
+    var onNewWait: ((AgentSession) -> Void)?
+    private var knownWaits: [String: Date] = [:]
+    /// The first session list after connecting only primes `knownWaits`:
+    /// prompts already open then are on the Wall, not re-notified.
+    private var primed = false
+    /// A session list arrived since connecting (queued answers wait for it).
+    private var primedList = false
+
+    init(labels: AccountLabels = AccountLabels(), queueStore: UserDefaults = .standard) {
+        self.labels = labels
+        self.queueStore = queueStore
+        queuedAnswers = QueuedAnswer.load(queueStore)
+    }
+
+    func attach(_ source: PitWallSource?) {
+        self.source?.onEvent = nil
+        self.source = source
+        primed = false
+        knownWaits = [:]
+        source?.onEvent = { [weak self] event in self?.apply(event) }
+    }
+
+    var isAvailable: Bool { source?.isAvailable ?? false }
+
+    // MARK: Derived
+
+    /// Waiting sessions, oldest wait first.
+    var waiting: [AgentSession] {
+        sessions.filter(\.isWaiting).sorted { ($0.waitStart ?? .distantFuture) < ($1.waitStart ?? .distantFuture) }
+    }
+    var busy: [AgentSession] { sessions.filter(\.isBusy) }
+    var idle: [AgentSession] { sessions.filter { !$0.isWaiting && !$0.isBusy } }
+
+    /// The wait the Thumb Island shows: the oldest one not dismissed.
+    var islandSession: AgentSession? {
+        waiting.first { !dismissedWaits.contains($0.id) }
+    }
+
+    func activeAccount(_ tool: AgentTool) -> AgentAccount? {
+        accounts.first { $0.tool == tool && $0.active }
+    }
+
+    func accounts(_ tool: AgentTool) -> [AgentAccount] {
+        accounts.filter { $0.tool == tool }.sorted { $0.index < $1.index }
+    }
+
+    func account(_ id: String?) -> AgentAccount? {
+        guard let id else { return nil }
+        return accounts.first { $0.id == id }
+    }
+
+    func label(_ account: AgentAccount) -> String { labels.label(for: account) }
+
+    func accountLabel(for session: AgentSession) -> String? {
+        account(session.accountId).map(label) ?? session.accountLabel
+    }
+
+    /// The session's place in a running switch, if any.
+    func switchItem(for session: AgentSession) -> SwitchPlan.Item? {
+        guard let plan = switchPlans[session.tool], plan.running else { return nil }
+        return plan.items.first { $0.sessionId == session.id }
+    }
+
+    func renameAccount(_ id: String, to name: String) {
+        labels.rename(id, to: name)
+        labelsVersion += 1
+    }
+
+    /// The best other account to move to: most headroom, then soonest weekly
+    /// reset among those within 15 points of the top (PLAN-power-tools 4.2).
+    /// The host decides for real; this is for the banner text.
+    func bestAccount(_ tool: AgentTool) -> AgentAccount? {
+        if let next = meta[tool]?.next, let a = account(next) { return a }
+        let eligible = accounts(tool).filter { !$0.active && $0.isSignedIn && !$0.isMaxed && $0.inUseByOther != true }
+            .filter { 100 - $0.peakPct >= 10 }
+        guard let top = eligible.map({ 100 - $0.peakPct }).max() else { return nil }
+        return eligible.filter { 100 - $0.peakPct >= top - 15 }
+            .min { ($0.week?.resetsAt ?? .distantFuture) < ($1.week?.resetsAt ?? .distantFuture) }
+    }
+
+    /// The pre-arm line: the active account is at 95% or more.
+    func needsSwitch(_ tool: AgentTool) -> Bool {
+        (activeAccount(tool)?.peakPct ?? 0) >= (meta[tool]?.preArm ?? 95)
+    }
+
+    // MARK: Requests
+
+    func send(_ request: PitWallRequest) { source?.send(request) }
+
+    func answer(_ session: AgentSession, _ role: AnswerRole) {
+        send(.answer(sessionId: session.id, role: role, option: nil, promptSince: session.waitStart))
+        PitNotifierHook.clear?(session.id)
+    }
+
+    func answer(_ session: AgentSession, option: PromptOption) {
+        let role = option.role == .other ? AnswerRole.other : option.role
+        send(.answer(sessionId: session.id, role: role, option: role == .other ? option.number : nil,
+                     promptSince: session.waitStart))
+        PitNotifierHook.clear?(session.id)
+    }
+
+    // MARK: Notification answers
+
+    /// An answer picked on a notification. Sent now if connected, else kept
+    /// (on disk) and sent on the next connect, only if that session still
+    /// waits on the same prompt; otherwise the user is told.
+    func notificationAnswer(sessionId: String, role: AnswerRole, since: Double?) {
+        let q = QueuedAnswer(sessionId: sessionId, role: role, since: since, at: Date())
+        if source?.isConnected == true, deliver(q) { return }
+        queuedAnswers.removeAll { $0.sessionId == sessionId }
+        queuedAnswers.append(q)
+        QueuedAnswer.save(queuedAnswers, queueStore)
+    }
+
+    /// Called after each session list while connected.
+    func flushQueuedAnswers() {
+        guard source?.isConnected == true, primedList, !queuedAnswers.isEmpty else { return }
+        let pending = queuedAnswers
+        queuedAnswers = []
+        QueuedAnswer.save([], queueStore)
+        var missed: [String] = []
+        for q in pending where !deliver(q) {
+            missed.append(sessions.first { $0.id == q.sessionId }?.name ?? "a session")
+        }
+        if !missed.isEmpty {
+            notice = "Not sent: \(missed.joined(separator: ", ")) moved on before the PC was back"
+            PitNotifierHook.notSent?(missed)
+        }
+    }
+
+    /// True if sent. Old answers (over 30 min) and changed prompts are not.
+    private func deliver(_ q: QueuedAnswer) -> Bool {
+        guard Date().timeIntervalSince(q.at) < 30 * 60,
+              let s = sessions.first(where: { $0.id == q.sessionId }), s.isWaiting,
+              let notified = q.since, let current = s.waitStart?.timeIntervalSince1970,
+              abs(notified - current) < 0.001 else { return false }
+        answer(s, q.role)
+        return true
+    }
+
+    // MARK: Face ID proofs
+
+    /// Face ID now; the request it unlocks goes out after (high-risk actions,
+    /// Move anyway). Returns false if the user didn't confirm.
+    func authorize(_ requestId: String, reason: String) async -> Bool {
+        guard let gate, await gate.authenticate(reason: reason, requestId: requestId) else { return false }
+        preAuthorized[requestId] = Date()
+        return true
+    }
+
+    /// Runs Face ID for a proof the host asked for and sends it.
+    func confirmPending(_ p: PendingConfirm) async {
+        pendingConfirm = nil
+        if let at = preAuthorized.removeValue(forKey: p.requestId), Date().timeIntervalSince(at) < 90 {
+            send(.confirm(p))
+            return
+        }
+        guard await authorize(p.requestId, reason: "Confirm \(p.title) on the PC") else {
+            notice = "Face ID didn't confirm. Nothing was sent."
+            return
+        }
+        preAuthorized[p.requestId] = nil
+        send(.confirm(p))
+    }
+
+    func forceMove(_ tool: AgentTool, sessionId: String, name: String) async {
+        let id = UUID().uuidString
+        guard await authorize(id, reason: "Move \(name) now, even though it is busy") else {
+            notice = "Face ID didn't confirm. Nothing was sent."
+            return
+        }
+        send(.forceMove(requestId: id, tool: tool, sessionId: sessionId))
+    }
+
+    func reply(_ session: AgentSession, text: String) {
+        if session.isWaiting, session.waiting?.kind == .input {
+            send(.answerText(sessionId: session.id, text: text, promptSince: session.waiting?.since))
+        } else {
+            send(.reply(sessionId: session.id, text: text))
+        }
+    }
+
+    func jumpIn(_ session: AgentSession) { send(.focus(sessionId: session.id)) }
+
+    func dismissIsland(_ session: AgentSession) { dismissedWaits.insert(session.id) }
+
+    @discardableResult
+    func run(_ action: ActionItem, params: [String: JSONValue] = [:], confirmed: Bool = false, requestId: String? = nil) -> String {
+        let id = requestId ?? UUID().uuidString
+        send(.runAction(requestId: id, actionId: action.id, params: params, confirm: confirmed || action.risk != .low))
+        return id
+    }
+
+    // MARK: Events
+
+    func apply(_ event: PitWallEvent) {
+        updatedAt = Date()
+        switch event {
+        case .pc(let s): pc = s
+        case .sessions(let list):
+            sessions = list
+            noteWaits()
+            primedList = true
+            flushQueuedAnswers()
+        case .sessionUpdated(let s):
+            if let i = sessions.firstIndex(where: { $0.id == s.id }) { sessions[i] = s } else { sessions.append(s) }
+            noteWaits()
+        case .sessionGone(let id):
+            sessions.removeAll { $0.id == id }
+            noteWaits()
+        case .transcript(let t): transcripts[t.sessionId] = t.lines
+        case .accounts(let list): accounts = list
+        case .autoSwitch(let tool, let mode): autoSwitch[tool] = mode
+        case .accountsMeta(let tool, let m):
+            meta[tool] = m
+            autoSwitch[tool] = m.autoSwitch
+        case .switchPlan(let plan): switchPlan = plan
+        case .switchPlans(let plans):
+            switchPlans = plans
+            switchPlan = plans.values.first { $0.running } ?? plans[.claude] ?? plans[.codex]
+        case .suggestions(let s): suggestions = s
+        case .signIn(let flow): signIn = flow
+        case .actions(let list): actions = list
+        case .actionResult(let r):
+            lastResult = r
+            if r.state == "failed" || r.state == "done", r.message != nil { preAuthorized[r.requestId] = nil }
+        case .needsConfirm(let p):
+            if preAuthorized[p.requestId] != nil {
+                Task { await confirmPending(p) }
+            } else {
+                pendingConfirm = p
+            }
+        case .catalogRefs(let d, let a, let ap):
+            dirs = d
+            startAccounts = a
+            apps = ap
+        case .notice(let text): notice = text
+        }
+    }
+
+    /// Clears the source's state on disconnect so the next list primes again.
+    func connectionChanged(connected: Bool) {
+        if !connected { primedList = false }
+    }
+
+    /// Finds sessions that started waiting since the last update. A session
+    /// that stops waiting is forgotten, so its next wait shows again.
+    private func noteWaits() {
+        var now: [String: Date] = [:]
+        for s in sessions where s.isWaiting {
+            let since = s.waitStart ?? .distantPast
+            now[s.id] = since
+            if knownWaits[s.id] != since {
+                dismissedWaits.remove(s.id)
+                if primed { onNewWait?(s) }
+            }
+        }
+        // Waits that ended (answered here, on the PC or elsewhere): their
+        // notifications go away.
+        for id in knownWaits.keys where now[id] == nil { PitNotifierHook.clear?(id) }
+        knownWaits = now
+        primed = true
+    }
+}
+
+extension Date {
+    /// "4m", "12m", "2h", "3d".
+    func shortAge(now: Date = Date()) -> String {
+        let s = max(0, Int(now.timeIntervalSince(self)))
+        if s < 60 { return "\(s)s" }
+        if s < 3600 { return "\(s / 60)m" }
+        if s < 86400 { return "\(s / 3600)h" }
+        return "\(s / 86400)d"
+    }
+}
+
+/// A notification answer waiting for the PC.
+struct QueuedAnswer: Codable, Equatable {
+    var sessionId: String
+    var role: AnswerRole
+    /// The notified prompt's start (seconds since 1970).
+    var since: Double?
+    var at: Date
+
+    private static let key = "pitQueuedAnswers"
+    static func load(_ d: UserDefaults) -> [QueuedAnswer] {
+        guard let data = d.data(forKey: key) else { return [] }
+        return (try? JSONDecoder().decode([QueuedAnswer].self, from: data)) ?? []
+    }
+    static func save(_ list: [QueuedAnswer], _ d: UserDefaults) {
+        if list.isEmpty { d.removeObject(forKey: key) } else { d.set(try? JSONEncoder().encode(list), forKey: key) }
+    }
+}
+
+/// Hooks into the notifier, set by the app (none in tests).
+@MainActor
+enum PitNotifierHook {
+    static var clear: ((String) -> Void)?
+    static var notSent: (([String]) -> Void)?
+}

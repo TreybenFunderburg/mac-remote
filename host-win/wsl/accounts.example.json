@@ -1,0 +1,47 @@
+{
+  "claude": {
+    "accounts": [
+      {"id": "claude-1", "configDir": "~/.claude", "poolId": "POOL-ID-OF-THE-ACCOUNT-SIGNED-IN-THERE"},
+      {"id": "claude-2", "configDir": "~/.claude-accounts/claude-2", "poolId": "POOL-ID-2"},
+      {"id": "claude-3", "configDir": "~/.claude-accounts/claude-3", "poolId": "POOL-ID-3", "label": "Spare"},
+      {"id": "claude-4", "poolId": "POOL-ID-4"}
+    ],
+    "autoSwitch": "ask",
+    "threshold": 100,
+    "preArm": 95,
+    "blockingWindows": ["5h", "week"],
+    "exclude": [],
+    "remoteControl": true,
+    "sharedFrom": "~/.claude",
+    "settingsTemplate": null
+  },
+  "codex": {
+    "accounts": [
+      {"id": "codex-1", "home": "~/.codex"},
+      {"id": "codex-2", "home": "~/.codex-accounts/codex-2"},
+      {"id": "codex-3", "home": "~/.codex-accounts/codex-3"}
+    ],
+    "sharedHome": "~/.codex",
+    "autoSwitch": "ask",
+    "threshold": 100,
+    "preArm": 95
+  },
+  "switch": {
+    "idleWaitMinutes": 20,
+    "spacingSeconds": 6,
+    "exitWaitSeconds": 15,
+    "verifySeconds": 30,
+    "cooldownMinutes": 5,
+    "limitSignalMinutes": 15
+  },
+  "launcher": {
+    "mode": "auto",
+    "wtWindow": "cwb",
+    "distro": "Ubuntu",
+    "wrap": ["systemd-run", "--user", "--scope", "--quiet", "--slice=cwb.slice"],
+    "path": null
+  },
+  "excludeSessions": [],
+  "pollSeconds": 60,
+  "authCheckSeconds": 600
+}

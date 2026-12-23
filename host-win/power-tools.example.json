@@ -1,0 +1,47 @@
+// Copy to %LOCALAPPDATA%\WinRemoteHost\power-tools.json and fill in your own
+// values. That file stays on the PC (never commit it). Only you, SYSTEM and
+// Administrators may be able to change it, or the host refuses to load it.
+// Comments and trailing commas are allowed.
+{
+  // WSL distro for the helper and new tabs.
+  "distro": "Ubuntu",
+  // Absolute WSL path of host-win/wsl/cwb-remote. Empty = no session tools.
+  "helperPath": "/home/YOU/.local/bin/cwb-remote",
+  // Windows Terminal window (wt -w <name>) that new tabs open in.
+  "wtWindow": "cwb",
+  // Favorite folders (WSL paths) on the phone. Any other folder must be under dirRoots.
+  "dirs": [
+    { "id": "home", "label": "Home", "path": "/home/YOU" },
+  ],
+  "dirRoots": ["~"],
+  // Native Claude config folders, shown as accounts. Labels are yours to rename.
+  "claudeRoots": [
+    { "id": "claude1", "label": "Claude 1", "dir": "~/.claude" },
+    { "id": "claude2", "label": "Claude 2", "dir": "~/.claude-acct2" },
+  ],
+  // Labels for ccpool profiles, by profile folder name (default "Pool 1", "Pool 2" ...).
+  "poolLabels": { "PROFILE-FOLDER-NAME": "Claude 3" },
+  "codexHomes": [{ "id": "codex1", "label": "Codex 1", "dir": "~/.codex" }],
+  // New sessions run inside tmux (socket "cwb"): answers then need no focus and work while locked.
+  "tmux": true,
+  // New sessions run in cwb.slice (systemd-run --user --scope), like cwb-claude.
+  "useSlice": true,
+  "shellAfterExit": true,
+  // Extra claude arguments for every new session (allowed: --model, --permission-mode,
+  // --setting-sources, --remote-control, --dangerously-skip-permissions, --add-dir).
+  "claudeArgs": [],
+  // app.open: exact argv, never a shell string.
+  "apps": [
+    { "id": "explorer", "label": "Explorer", "argv": ["C:\\Windows\\explorer.exe"] },
+  ],
+  "wslRestartTask": "CWB WSL restart",
+  "wslRestartLog": "C:\\Users\\YOU\\cwb-wsl-mode\\restart.log",
+  // ssh alias of the Mac for the status check; empty = no Mac check.
+  "macHost": "",
+  // Dashboard drives; the first one and Linux / are checked against diskFloorGiB.
+  "drives": ["M:", "C:"],
+  "diskFloorGiB": 25,
+  // Width / height of the Upright window.
+  "uprightAspect": 0.5,
+  "quickGrid": ["claude.new", "text.send", "clip.pull", "upright.on", "pc.lock", "term.open"],
+}

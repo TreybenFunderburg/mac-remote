@@ -5,7 +5,7 @@ namespace WinRemote;
 
 /// The monitors attached to the desktop, primary first, then left to right.
 /// Indexes in DisplayList / SelectDisplay refer to this order.
-static class Displays
+static partial class Displays
 {
     public sealed record Info(string DeviceName, RECT Rect, bool Primary);
 
@@ -54,6 +54,52 @@ static class Displays
             b[6 + 5 * i] = (byte)(list[i].Primary ? 1 : 0);
         }
         return b;
+    }
+}
+
+static partial class Displays
+{
+    [System.Runtime.InteropServices.LibraryImport("user32.dll")]
+    private static partial IntPtr MonitorFromRect(ref RECT rect, uint flags);
+
+    [System.Runtime.InteropServices.LibraryImport("shcore.dll")]
+    private static partial int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+
+    /// The taskbar on this monitor: the edge where the work area is smaller
+    /// than the monitor, in physical pixels and as a fraction of the monitor's
+    /// height (or width, for a side taskbar). Null when there is none or it
+    /// auto-hides. Works at any DPI scale: both rectangles are in the same
+    /// physical pixels.
+    public static (string edge, int px, double frac)? Taskbar(RECT monitor, RECT work)
+    {
+        int bottom = monitor.Bottom - work.Bottom, top = work.Top - monitor.Top;
+        int left = work.Left - monitor.Left, right = monitor.Right - work.Right;
+        int h = Math.Max(1, monitor.Height), w = Math.Max(1, monitor.Width);
+        if (bottom > 0 && bottom >= Math.Max(top, Math.Max(left, right))) return ("bottom", bottom, (double)bottom / h);
+        if (top > 0 && top >= Math.Max(left, right)) return ("top", top, (double)top / h);
+        if (left > 0 && left >= right) return ("left", left, (double)left / w);
+        if (right > 0) return ("right", right, (double)right / w);
+        return null;
+    }
+
+    /// DisplayInfo (0x54) for the streamed monitor.
+    public static byte[] InfoPayload(int index, RECT rect)
+    {
+        var r = rect;
+        var mon = MonitorFromRect(ref r, 2 /* MONITOR_DEFAULTTONEAREST */);
+        var mi = new MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<MONITORINFO>() };
+        object? taskbar = null;
+        double scale = 1;
+        if (mon != IntPtr.Zero && GetMonitorInfo(mon, ref mi))
+        {
+            if (Taskbar(mi.rcMonitor, mi.rcWork) is var (edge, px, frac))
+                taskbar = new { edge, px, frac = Math.Round(frac, 5) };
+            if (GetDpiForMonitor(mon, 0 /* MDT_EFFECTIVE_DPI */, out var dx, out _) == 0 && dx > 0) scale = dx / 96.0;
+        }
+        return System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            display = index, width = rect.Width, height = rect.Height, scale = Math.Round(scale, 3), taskbar,
+        });
     }
 }
 

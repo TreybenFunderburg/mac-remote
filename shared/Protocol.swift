@@ -34,6 +34,26 @@ public enum MessageType: UInt8 {
     case clipboardText = 0x24
     /// Echo of `ping`: [u64 host microseconds].
     case pong        = 0x25
+    /// Empty. Ctrl+Alt+Del: the host asks its secure-desktop service for
+    /// SendSAS (Windows ignores Ctrl+Alt+Del sent with SendInput).
+    case secureAttention = 0x26
+    // Power tools (PLAN-power-tools.md), client -> host. JSON (UTF-8) payloads.
+    // 0x40-0x5F belong to the host-tools work; accounts use 0x60-0x6F.
+    /// {"id","action","params", ("confirm":true | "nonce","proof")}: run a
+    /// catalog action. Medium risk needs "confirm":true (slide to confirm);
+    /// high risk needs the Face ID proof (see ConfirmProof).
+    case actionRequest = 0x40
+    /// {"id","text"}: input for an interactive action.
+    case actionInput = 0x41
+    /// {"on": Bool, "sections": ["status","sessions"]}: push while on screen.
+    case statusSubscribe = 0x42
+    // Accounts (0x60-0x6F), client -> host. JSON payloads (see Accounts below).
+    /// [u8 on]: 1 = send `accountsSnapshot` now and on every change; 0 = stop.
+    case accountsSubscribe = 0x60
+    /// `AccountsRequest` JSON; answered by `accountsReply`.
+    case accountsRequest = 0x61
+    /// {signInId, text}: a code pasted for a running sign-in. Secret.
+    case accountsSignInInput = 0x62
 
     // host -> client
     case helloOK     = 0x02
@@ -61,6 +81,40 @@ public enum MessageType: UInt8 {
     /// The PC's monitors, after helloOK and after every switch: [u8 count]
     /// [u8 current] then per monitor [u16 width][u16 height][u8 flags: bit0 primary].
     case displayList = 0x0B
+    // Power tools, host -> client. JSON (UTF-8) payloads.
+    /// {"version","actions":[{id,label,risk,group,params:[...]}],"quickGrid",
+    /// "dirs","accounts","apps"}; sent after helloOK when the host has actions.
+    case actionCatalog = 0x50
+    /// {"at","pc","disks","wsl","tailscale","windowsUpdate","mac","alerts"}:
+    /// full snapshot, pushed when it changes while subscribed.
+    case statusSnapshot = 0x51
+    /// {"id","action","state":"accepted|needsConfirm|progress|done|failed",
+    /// "nonce"?,"summary"?,"lines"?,"result"?,"error"?}
+    case actionUpdate = 0x52
+    /// {"at","wsl":"up|down|restarting","claude":[...],"codex":[...]}: live
+    /// sessions, pushed when they change while subscribed.
+    case sessionList = 0x53
+    /// `DisplayInfoWire`: the streamed monitor's taskbar (edge, pixels,
+    /// fraction) and DPI scale, after every `displayList`.
+    case displayInfo = 0x54
+    // Accounts, host -> client. JSON payloads.
+    /// `AccountsSnapshot`: the Usage page.
+    case accountsSnapshot = 0x68
+    /// `AccountsReply`: the answer to one `accountsRequest`.
+    case accountsReply = 0x69
+    /// `AccountsSwitch`: a switch-all job's progress.
+    case accountsSwitch = 0x6A
+    /// `AccountsSignIn`: a sign-in flow (link, device code, state).
+    case accountsSignIn = 0x6B
+    /// `AccountsAlert`: worth a notification (pre-arm, maxed, suggestion, done).
+    case accountsAlert = 0x6C
+}
+
+/// Bits of hello's u32 clientCaps.
+public enum ClientCaps {
+    /// Control channel: the host authenticates it but starts no video and
+    /// displaces nobody (up to two next to one video connection).
+    public static let control: UInt32 = 1
 }
 
 public enum MouseButton: UInt8 {
@@ -74,15 +128,70 @@ public struct HostInfo: Codable {
     /// v2 additions, absent from the Mac host: "windows", and 2.
     public var os: String?
     public var protocolVersion: Int?
+    /// Power tools the host offers, e.g. ["actions","status","sessions"].
+    /// Absent on the Mac host: hide the Control tab.
+    public var features: [String]?
+    /// "control" when this connection is the control channel.
+    public var channel: String?
     public init(displayWidth: Int, displayHeight: Int, hostName: String,
-                os: String? = nil, protocolVersion: Int? = nil) {
+                os: String? = nil, protocolVersion: Int? = nil,
+                features: [String]? = nil, channel: String? = nil) {
         self.displayWidth = displayWidth
         self.displayHeight = displayHeight
         self.hostName = hostName
         self.os = os
         self.protocolVersion = protocolVersion
+        self.features = features
+        self.channel = channel
     }
 }
+
+#if canImport(CryptoKit)
+import CryptoKit
+
+/// Face ID proof for high-risk actions. Mirror of host-win/Shared/PowerProtocol.cs.
+/// confirmKey = HKDF-SHA256(pairing key, no salt, info "cwb-confirm", 32 bytes).
+/// The app keeps it in its own Keychain item with SecAccessControl
+/// (.biometryCurrentSet or .devicePasscode) and reads it only with the
+/// LAContext the user just passed Face ID on (client ConfirmKeyStore).
+/// proof = HMAC-SHA256(confirmKey, message) where
+/// message = "cwb-confirm-v1" 0x00 || nonce || lp(id) || lp(action) ||
+/// lp(key) || lp(value) per param, keys sorted by byte value, and
+/// lp = u32 big-endian length + UTF-8. Values: strings as is, integers in
+/// decimal, booleans "true"/"false"; nil values are left out.
+public enum ConfirmProof {
+    public static func deriveKey(pairingKey: Data) -> Data {
+        let k = HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: pairingKey),
+                                       info: Data("cwb-confirm".utf8), outputByteCount: 32)
+        return k.withUnsafeBytes { Data($0) }
+    }
+
+    public static func message(nonce: Data, id: String, action: String, params: [String: String]) -> Data {
+        var m = Data("cwb-confirm-v1".utf8)
+        m.append(0)
+        m.append(nonce)
+        func lp(_ s: String) {
+            let b = Data(s.utf8)
+            m.append(Data.from(u32: UInt32(b.count)))
+            m.append(b)
+        }
+        lp(id)
+        lp(action)
+        for key in params.keys.sorted(by: { Array($0.utf8).lexicographicallyPrecedes(Array($1.utf8)) }) {
+            lp(key)
+            lp(params[key]!)
+        }
+        return m
+    }
+
+    public static func proof(confirmKey: Data, nonce: Data, id: String, action: String,
+                             params: [String: String]) -> Data {
+        let mac = HMAC<SHA256>.authenticationCode(for: message(nonce: nonce, id: id, action: action, params: params),
+                                                  using: SymmetricKey(data: confirmKey))
+        return Data(mac)
+    }
+}
+#endif
 
 public let serviceType = "_macremote._tcp"
 public let defaultPort: UInt16 = 7788
@@ -169,5 +278,790 @@ public extension Data {
 
     static func from(f32 value: Float) -> Data {
         from(u32: value.bitPattern)
+    }
+}
+
+// MARK: - Lenient JSON
+//
+// The control messages come from a host that can be newer than this app.
+// Unknown keys are ignored; a missing or odd field takes a default; one bad
+// item in a list is dropped, never the whole list.
+
+/// Any JSON value (action results, reply results).
+public enum JSONValue: Codable, Hashable {
+    case string(String), number(Double), bool(Bool), object([String: JSONValue]), array([JSONValue]), null
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else if let s = try? c.decode(String.self) { self = .string(s) }
+        else if let a = try? c.decode([JSONValue].self) { self = .array(a) }
+        else if let o = try? c.decode([String: JSONValue].self) { self = .object(o) }
+        else { self = .null }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try c.encode(s)
+        case .number(let n):
+            if n == n.rounded(), abs(n) < 9e15 { try c.encode(Int64(n)) } else { try c.encode(n) }
+        case .bool(let b): try c.encode(b)
+        case .object(let o): try c.encode(o)
+        case .array(let a): try c.encode(a)
+        case .null: try c.encodeNil()
+        }
+    }
+
+    public subscript(key: String) -> JSONValue? { if case .object(let o) = self { return o[key] }; return nil }
+    public var string: String? { if case .string(let s) = self { return s }; return nil }
+    public var double: Double? { if case .number(let n) = self { return n }; return nil }
+    public var int: Int? { double.map { Int($0) } }
+    public var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
+    public var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
+}
+
+/// Decodes each element on its own and drops the ones that fail.
+public struct Lossy<T: Decodable>: Decodable {
+    public var items: [T]
+    public init(_ items: [T] = []) { self.items = items }
+    public init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        var out: [T] = []
+        while !c.isAtEnd {
+            if let v = try? c.decode(T.self) { out.append(v) }
+            else { _ = try? c.decode(JSONValue.self) }
+        }
+        items = out
+    }
+}
+
+public extension KeyedDecodingContainer {
+    /// The value, or `fallback` when it is missing, null or another type.
+    func soft<T: Decodable>(_ key: Key, _ fallback: T) -> T { ((try? decodeIfPresent(T.self, forKey: key)) ?? nil) ?? fallback }
+    func soft<T: Decodable>(_ key: Key) -> T? { (try? decodeIfPresent(T.self, forKey: key)) ?? nil }
+    /// A number sent as a number or a numeric string.
+    func softDouble(_ key: Key) -> Double? {
+        if let d: Double = soft(key) { return d }
+        if let s: String = soft(key) { return Double(s) }
+        return nil
+    }
+    func lossy<T: Decodable>(_ key: Key) -> [T] { (soft(key) as Lossy<T>?)?.items ?? [] }
+}
+
+/// A key for any JSON object.
+public struct AnyKey: CodingKey {
+    public var stringValue: String
+    public var intValue: Int? { nil }
+    public init(_ s: String) { stringValue = s }
+    public init?(stringValue: String) { self.stringValue = stringValue }
+    public init?(intValue: Int) { return nil }
+}
+
+// MARK: - Power tools (0x40-0x5F)
+//
+// JSON shapes of the Windows host's power-tools messages
+// (host-win/WinRemoteHost/Power, host-win/wsl/cwb-remote). Field names here
+// are the wire names.
+
+public struct PowerParam: Decodable, Hashable {
+    public var name: String
+    /// text, int, bool, enum, dirRef, sessionRef, accountRef, appRef
+    public var type: String
+    public var required: Bool
+    public var maxLen: Int?
+    public var min: Int64?
+    public var max: Int64?
+    public var options: [String]?
+    public init(name: String, type: String, required: Bool = true, maxLen: Int? = nil, min: Int64? = nil,
+                max: Int64? = nil, options: [String]? = nil) {
+        self.name = name; self.type = type; self.required = required; self.maxLen = maxLen
+        self.min = min; self.max = max; self.options = options
+    }
+    enum CodingKeys: String, CodingKey { case name, type, required, maxLen, min, max, options }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        type = c.soft(.type, "text")
+        required = c.soft(.required, false)
+        maxLen = c.soft(.maxLen); min = c.soft(.min); max = c.soft(.max); options = c.soft(.options)
+    }
+}
+
+public struct PowerAction: Decodable, Hashable {
+    public var id: String
+    public var label: String
+    /// sessions, screen, wsl, pc, power, status (unknown groups are shown under "More")
+    public var group: String
+    /// low, medium, high (anything else is treated as high)
+    public var risk: String
+    public var params: [PowerParam]
+    public init(id: String, label: String, group: String, risk: String, params: [PowerParam] = []) {
+        self.id = id; self.label = label; self.group = group; self.risk = risk; self.params = params
+    }
+    enum CodingKeys: String, CodingKey { case id, label, group, risk, params }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.soft(.label, id)
+        group = c.soft(.group, "more")
+        risk = c.soft(.risk, "high")
+        params = c.lossy(.params)
+    }
+}
+
+public struct PowerNamed: Decodable, Hashable {
+    public var id: String
+    public var label: String
+    public var path: String?
+    public var provider: String?
+    public init(id: String, label: String, path: String? = nil, provider: String? = nil) {
+        self.id = id; self.label = label; self.path = path; self.provider = provider
+    }
+    enum CodingKeys: String, CodingKey { case id, label, path, provider }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.soft(.label, id); path = c.soft(.path); provider = c.soft(.provider)
+    }
+}
+
+/// 0x50 actionCatalog.
+public struct PowerCatalog: Decodable {
+    public var version: Int
+    public var actions: [PowerAction]
+    public var quickGrid: [String]
+    public var dirs: [PowerNamed]
+    /// The Claude config roots the host can start sessions on.
+    public var accounts: [PowerNamed]
+    public var apps: [PowerNamed]
+    enum CodingKeys: String, CodingKey { case version, actions, quickGrid, dirs, accounts, apps }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = c.soft(.version, 1)
+        actions = c.lossy(.actions); quickGrid = c.soft(.quickGrid, [])
+        dirs = c.lossy(.dirs); accounts = c.lossy(.accounts); apps = c.lossy(.apps)
+    }
+}
+
+public struct WireLastLine: Decodable, Hashable { public var role: String?; public var text: String? }
+
+public struct WireChoice: Decodable, Hashable {
+    public var n: Int
+    public var label: String
+    enum CodingKeys: String, CodingKey { case n, label }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        n = try c.decode(Int.self, forKey: .n); label = c.soft(.label, "")
+    }
+}
+
+/// What a waiting session asks: the pending tool call (transcript) and, for
+/// tmux sessions, the numbered options read from the screen.
+public struct WirePending: Decodable, Hashable {
+    public var tool: String?
+    public var preview: String?
+    public var question: String?
+    public var questionCount: Int?
+    public var options: [String]
+    public var choices: [WireChoice]
+    enum CodingKeys: String, CodingKey { case tool, preview, question, questionCount, options, choices }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tool = c.soft(.tool); preview = c.soft(.preview); question = c.soft(.question)
+        questionCount = c.soft(.questionCount); options = c.lossy(.options); choices = c.lossy(.choices)
+    }
+}
+
+/// One live Claude session (registry record + transcript facts).
+public struct WireClaudeSession: Decodable, Hashable {
+    /// "pid:procStart": what actions take as `session`.
+    public var ref: String
+    public var pid: Int?
+    public var procStart: String?
+    public var sessionId: String
+    public var cwd: String?
+    public var name: String
+    /// busy, idle, shell, waiting, unknown, or a value a newer CLI added.
+    public var status: String
+    /// Epoch milliseconds; `claude.answer` sends it back as `statusAt`.
+    public var statusUpdatedAt: Int64?
+    /// "permission prompt", "input needed", ...
+    public var waitingFor: String?
+    public var startedAt: Int64?
+    /// The account label from the host's config.
+    public var account: String?
+    public var remoteControl: Bool
+    public var tmux: Bool
+    public var lastLine: WireLastLine?
+    public var pending: WirePending?
+    enum CodingKeys: String, CodingKey {
+        case ref, pid, procStart, sessionId, cwd, name, status, statusUpdatedAt, waitingFor, startedAt, account,
+             remoteControl, tmux, lastLine, pending
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ref = try c.decode(String.self, forKey: .ref)
+        pid = c.soft(.pid)
+        if let s: String = c.soft(.procStart) { procStart = s } else if let n: Int64 = c.soft(.procStart) { procStart = String(n) }
+        sessionId = c.soft(.sessionId, ref)
+        cwd = c.soft(.cwd); name = c.soft(.name, ""); status = c.soft(.status, "unknown")
+        statusUpdatedAt = c.soft(.statusUpdatedAt); waitingFor = c.soft(.waitingFor); startedAt = c.soft(.startedAt)
+        account = c.soft(.account); remoteControl = c.soft(.remoteControl, false); tmux = c.soft(.tmux, false)
+        lastLine = c.soft(.lastLine); pending = c.soft(.pending)
+    }
+}
+
+public struct WireCodexSession: Decodable, Hashable {
+    public var ref: String
+    public var pid: Int?
+    public var sessionId: String?
+    public var cwd: String?
+    public var account: String?
+    public var status: String
+    enum CodingKeys: String, CodingKey { case ref, pid, sessionId, cwd, account, status }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ref = try c.decode(String.self, forKey: .ref)
+        pid = c.soft(.pid); sessionId = c.soft(.sessionId); cwd = c.soft(.cwd); account = c.soft(.account)
+        status = c.soft(.status, "unknown")
+    }
+}
+
+/// 0x53 sessionList.
+public struct SessionListWire: Decodable {
+    /// up, down, restarting, off
+    public var wsl: String
+    public var claude: [WireClaudeSession]
+    public var codex: [WireCodexSession]
+    enum CodingKeys: String, CodingKey { case wsl, claude, codex }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        wsl = c.soft(.wsl, "unknown"); claude = c.lossy(.claude); codex = c.lossy(.codex)
+    }
+}
+
+/// 0x51 statusSnapshot. Every part is optional: a partial snapshot still renders.
+public struct StatusSnapshotWire: Decodable {
+    public struct PC: Decodable {
+        public var name: String?; public var locked: Bool?
+        public var uptimeSeconds: Double?; public var idleSeconds: Double?; public var cpuPercent: Double?
+        public var ramUsedBytes: Double?; public var ramTotalBytes: Double?
+    }
+    public struct GPU: Decodable {
+        public var utilPercent: Double?; public var vramUsedMB: Double?; public var vramTotalMB: Double?; public var tempC: Double?
+    }
+    public struct Disk: Decodable { public var drive: String?; public var freeBytes: Double?; public var totalBytes: Double? }
+    public struct WSLStats: Decodable {
+        public var rootFreeBytes: Double?; public var rootTotalBytes: Double?
+        public var memTotalBytes: Double?; public var memAvailableBytes: Double?
+        public var sliceMemoryCurrent: Double?; public var mode: String?
+    }
+    public struct WSL: Decodable { public var state: String?; public var stats: WSLStats? }
+    public struct Tailscale: Decodable { public var backendState: String?; public var online: Bool?; public var keyExpiry: String? }
+    public struct WindowsUpdate: Decodable { public var rebootRequired: Bool?; public var pausedUntil: String? }
+
+    public var pc: PC?
+    public var gpu: GPU?
+    public var disks: [Disk]
+    public var wsl: WSL?
+    public var storageOk: Bool?
+    public var tailscale: Tailscale?
+    public var windowsUpdate: WindowsUpdate?
+    public var mac: JSONValue?
+    public var alerts: [String]
+    enum CodingKeys: String, CodingKey { case pc, gpu, disks, wsl, storageOk, tailscale, windowsUpdate, mac, alerts }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        pc = c.soft(.pc); gpu = c.soft(.gpu); disks = c.lossy(.disks); wsl = c.soft(.wsl); storageOk = c.soft(.storageOk)
+        tailscale = c.soft(.tailscale); windowsUpdate = c.soft(.windowsUpdate); mac = c.soft(.mac); alerts = c.lossy(.alerts)
+    }
+}
+
+/// 0x52 actionUpdate.
+public struct ActionUpdateWire: Decodable {
+    public var id: String?
+    public var action: String?
+    /// accepted, needsConfirm, progress, done, failed
+    public var state: String
+    /// needsConfirm: 64 hex digits for the Face ID proof.
+    public var nonce: String?
+    public var summary: String?
+    public var lines: [String]
+    public var result: JSONValue?
+    public var error: String?
+    enum CodingKeys: String, CodingKey { case id, action, state, nonce, summary, lines, result, error }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.soft(.id); action = c.soft(.action); state = c.soft(.state, "failed"); nonce = c.soft(.nonce)
+        summary = c.soft(.summary); lines = c.lossy(.lines); result = c.soft(.result); error = c.soft(.error)
+    }
+}
+
+/// 0x40 actionRequest. Medium risk sends `confirm: true` (slide to
+/// confirm); high risk first gets needsConfirm and then sends the same id,
+/// action and params with `nonce` and `proof` (ConfirmProof).
+public struct ActionRequestWire: Encodable, Equatable {
+    public var id: String
+    public var action: String
+    public var params: [String: JSONValue]
+    public var confirm: Bool?
+    public var nonce: String?
+    public var proof: String?
+    public init(id: String = UUID().uuidString, action: String, params: [String: JSONValue] = [:],
+                confirm: Bool? = nil, nonce: String? = nil, proof: String? = nil) {
+        self.id = id; self.action = action; self.params = params; self.confirm = confirm; self.nonce = nonce; self.proof = proof
+    }
+
+    /// The params as the proof covers them: strings as is, whole numbers in
+    /// decimal, booleans "true"/"false", nulls left out.
+    public var canonicalParams: [String: String] {
+        var out: [String: String] = [:]
+        for (k, v) in params {
+            switch v {
+            case .string(let s): out[k] = s
+            case .bool(let b): out[k] = b ? "true" : "false"
+            case .number(let n):
+                // Whole numbers only (the host refuses to confirm fractions);
+                // never trap on NaN, infinity or a value past Int64.
+                if n.isFinite, n == n.rounded(), abs(n) < 9.2e18 { out[k] = String(Int64(n)) } else { out[k] = String(n) }
+            default: break
+            }
+        }
+        return out
+    }
+}
+
+/// 0x42 statusSubscribe.
+public struct StatusSubscribeWire: Encodable {
+    public var on: Bool
+    public var sections: [String]
+    public init(on: Bool, sections: [String] = ["status", "sessions"]) { self.on = on; self.sections = sections }
+}
+
+/// 0x54 displayInfo.
+public struct DisplayInfoWire: Decodable, Equatable {
+    public struct Taskbar: Decodable, Equatable {
+        /// bottom, top, left, right
+        public var edge: String
+        public var px: Int
+        /// Of the monitor's height (bottom/top) or width (left/right).
+        public var frac: Double
+    }
+    public var display: Int
+    public var width: Int
+    public var height: Int
+    public var scale: Double
+    /// nil when the taskbar auto-hides.
+    public var taskbar: Taskbar?
+    enum CodingKeys: String, CodingKey { case display, width, height, scale, taskbar }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        display = c.soft(.display, 0); width = c.soft(.width, 0); height = c.soft(.height, 0)
+        scale = c.soft(.scale, 1); taskbar = c.soft(.taskbar)
+    }
+}
+
+public enum PowerWire {
+    static let encoder: JSONEncoder = { let e = JSONEncoder(); e.outputFormatting = [.sortedKeys]; return e }()
+    public static func request(_ r: ActionRequestWire) -> Data {
+        Framing.encode(.actionRequest, (try? encoder.encode(r)) ?? Data())
+    }
+    public static func subscribe(_ on: Bool) -> Data {
+        Framing.encode(.statusSubscribe, (try? encoder.encode(StatusSubscribeWire(on: on))) ?? Data())
+    }
+    public static func decode<T: Decodable>(_ type: T.Type, _ payload: Data) -> T? {
+        try? JSONDecoder().decode(T.self, from: payload)
+    }
+    /// The message types this group uses (power tools, accounts, displayInfo).
+    public static func isControl(_ raw: UInt8) -> Bool { (0x40...0x6F).contains(raw) }
+}
+
+// MARK: - Accounts (0x60-0x6F)
+//
+// JSON shapes for the accounts messages. The Windows host forwards them from
+// its WSL helper (host-win/wsl/README-accounts.md). Labels are "Claude 1",
+// "Codex 2" and so on from the host's config; no email ever arrives here.
+// Unknown keys are ignored, missing fields take defaults, a bad card is
+// dropped alone (a new chip or status from a newer helper is just a string).
+
+public struct AccountWindow: Codable, Hashable {
+    public var key: String?
+    public var label: String?
+    public var pct: Double
+    public var resetsAt: String?
+    public init(key: String?, label: String?, pct: Double, resetsAt: String?) {
+        self.key = key; self.label = label; self.pct = pct; self.resetsAt = resetsAt
+    }
+    enum CodingKeys: String, CodingKey { case key, label, pct, resetsAt }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        key = c.soft(.key); label = c.soft(.label); pct = c.softDouble(.pct) ?? 0; resetsAt = c.soft(.resetsAt)
+    }
+}
+
+public struct AccountCard: Codable, Hashable, Identifiable {
+    public var id: String
+    public var label: String
+    /// native (own config dir, Remote Control), pool (ccpool token, no Remote Control), codex
+    public var kind: String
+    public var signedIn: Bool?
+    /// ok, reauth, stale, pending, unknown
+    public var status: String
+    public var plan: String?
+    public var windows: [AccountWindow]
+    public var checkedAt: String?
+    public var sessions: Int
+    public var headroom: Double?
+    public var maxed: Bool
+    public var eligible: Bool
+    public var reason: String?
+    /// active, free, maxed, inUse, needsSignIn, stale, low, excluded
+    public var chip: String
+    public var active: Bool
+    public var best: Bool
+    public var backAt: String?
+    public var loginExpiresAt: String?
+    public var remoteControl: Bool
+
+    public init(id: String, label: String, kind: String = "native", signedIn: Bool? = true, status: String = "ok",
+                plan: String? = nil, windows: [AccountWindow] = [], checkedAt: String? = nil, sessions: Int = 0,
+                headroom: Double? = nil, maxed: Bool = false, eligible: Bool = true, reason: String? = nil,
+                chip: String = "free", active: Bool = false, best: Bool = false, backAt: String? = nil,
+                loginExpiresAt: String? = nil, remoteControl: Bool = false) {
+        self.id = id; self.label = label; self.kind = kind; self.signedIn = signedIn; self.status = status
+        self.plan = plan; self.windows = windows; self.checkedAt = checkedAt; self.sessions = sessions
+        self.headroom = headroom; self.maxed = maxed; self.eligible = eligible; self.reason = reason; self.chip = chip
+        self.active = active; self.best = best; self.backAt = backAt; self.loginExpiresAt = loginExpiresAt
+        self.remoteControl = remoteControl
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, kind, signedIn, status, plan, windows, checkedAt, sessions, headroom, maxed, eligible, reason,
+             chip, active, best, backAt, loginExpiresAt, remoteControl
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.soft(.label, id); kind = c.soft(.kind, "native"); signedIn = c.soft(.signedIn)
+        status = c.soft(.status, "unknown"); plan = c.soft(.plan); windows = c.lossy(.windows)
+        checkedAt = c.soft(.checkedAt); sessions = c.soft(.sessions, 0); headroom = c.softDouble(.headroom)
+        maxed = c.soft(.maxed, false); eligible = c.soft(.eligible, false); reason = c.soft(.reason)
+        chip = c.soft(.chip, "unknown"); active = c.soft(.active, false); best = c.soft(.best, false)
+        backAt = c.soft(.backAt); loginExpiresAt = c.soft(.loginExpiresAt); remoteControl = c.soft(.remoteControl, false)
+    }
+}
+
+public struct AccountsNextBack: Codable, Hashable {
+    public var account: String
+    public var label: String
+    public var at: String?
+}
+
+public struct AccountsUsageSource: Codable, Hashable {
+    public var name: String
+    public var error: String?
+    public var fetchedAt: String?
+}
+
+public struct ProviderAccounts: Codable {
+    public var active: String?
+    public var activeLabel: String?
+    /// ask, auto, off
+    public var autoSwitch: String
+    public var threshold: Double
+    public var preArm: Double
+    public var best: String?
+    /// The account a switch would move to now (best, not counting the active one).
+    public var next: String?
+    public var nextBack: AccountsNextBack?
+    public var accounts: [AccountCard]
+    public var attention: Int
+    public var sessions: Int
+    public var usageSource: AccountsUsageSource?
+
+    public init(active: String? = nil, activeLabel: String? = nil, autoSwitch: String = "ask", threshold: Double = 100,
+                preArm: Double = 95, best: String? = nil, next: String? = nil, nextBack: AccountsNextBack? = nil,
+                accounts: [AccountCard] = [], attention: Int = 0, sessions: Int = 0, usageSource: AccountsUsageSource? = nil) {
+        self.active = active; self.activeLabel = activeLabel; self.autoSwitch = autoSwitch; self.threshold = threshold
+        self.preArm = preArm; self.best = best; self.next = next; self.nextBack = nextBack; self.accounts = accounts
+        self.attention = attention; self.sessions = sessions; self.usageSource = usageSource
+    }
+    enum CodingKeys: String, CodingKey {
+        case active, activeLabel, autoSwitch, threshold, preArm, best, next, nextBack, accounts, attention, sessions, usageSource
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = c.soft(.active); activeLabel = c.soft(.activeLabel); autoSwitch = c.soft(.autoSwitch, "ask")
+        threshold = c.softDouble(.threshold) ?? 100; preArm = c.softDouble(.preArm) ?? 95
+        best = c.soft(.best); next = c.soft(.next); nextBack = c.soft(.nextBack); accounts = c.lossy(.accounts)
+        attention = c.soft(.attention, 0); sessions = c.soft(.sessions, 0); usageSource = c.soft(.usageSource)
+    }
+}
+
+public struct SwitchSessionState: Codable, Identifiable, Hashable {
+    public var sessionId: String
+    public var name: String
+    public var from: String
+    public var fromLabel: String
+    /// queued, waiting-turn, waiting-background, moving, moved, gone,
+    /// still-busy, failed, skipped, cancelled (or a newer value)
+    public var state: String
+    public var status: String?
+    public var note: String?
+    public var seconds: Double?
+    public var id: String { sessionId }
+    public init(sessionId: String, name: String, from: String, fromLabel: String, state: String,
+                status: String? = nil, note: String? = nil, seconds: Double? = nil) {
+        self.sessionId = sessionId; self.name = name; self.from = from; self.fromLabel = fromLabel
+        self.state = state; self.status = status; self.note = note; self.seconds = seconds
+    }
+    enum CodingKeys: String, CodingKey { case sessionId, name, from, fromLabel, state, status, note, seconds }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decode(String.self, forKey: .sessionId)
+        name = c.soft(.name, ""); from = c.soft(.from, ""); fromLabel = c.soft(.fromLabel, "")
+        state = c.soft(.state, "unknown"); status = c.soft(.status); note = c.soft(.note); seconds = c.softDouble(.seconds)
+    }
+}
+
+public struct AccountsSwitch: Codable {
+    public var provider: String
+    /// planning, running, done, partial, cancelled, failed
+    public var state: String
+    public var reason: String
+    public var initiator: String
+    public var to: String
+    public var toLabel: String
+    public var from: [String]
+    public var startedAt: String?
+    public var finishedAt: String?
+    public var counts: [String: Int]
+    public var sessions: [SwitchSessionState]
+    public init(provider: String, state: String, reason: String = "manual", initiator: String = "phone", to: String,
+                toLabel: String, from: [String] = [], startedAt: String? = nil, finishedAt: String? = nil,
+                counts: [String: Int] = [:], sessions: [SwitchSessionState] = []) {
+        self.provider = provider; self.state = state; self.reason = reason; self.initiator = initiator; self.to = to
+        self.toLabel = toLabel; self.from = from; self.startedAt = startedAt; self.finishedAt = finishedAt
+        self.counts = counts; self.sessions = sessions
+    }
+    enum CodingKeys: String, CodingKey {
+        case provider, state, reason, initiator, to, toLabel, from, startedAt, finishedAt, counts, sessions
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        state = c.soft(.state, "unknown"); reason = c.soft(.reason, ""); initiator = c.soft(.initiator, "")
+        to = c.soft(.to, ""); toLabel = c.soft(.toLabel, ""); from = c.soft(.from, [])
+        startedAt = c.soft(.startedAt); finishedAt = c.soft(.finishedAt); counts = c.soft(.counts, [:])
+        sessions = c.lossy(.sessions)
+    }
+    /// Still moving sessions (not finished).
+    public var isRunning: Bool { state == "planning" || state == "running" }
+}
+
+public struct AccountsSuggestion: Codable {
+    public var provider: String
+    public var from: String
+    public var fromLabel: String
+    public var to: String
+    public var toLabel: String
+    public var reason: String
+    public var pct: Double?
+    public var sessions: Int
+    public var at: String?
+    enum CodingKeys: String, CodingKey { case provider, from, fromLabel, to, toLabel, reason, pct, sessions, at }
+    public init(provider: String, from: String, fromLabel: String, to: String, toLabel: String, reason: String,
+                pct: Double? = nil, sessions: Int = 0, at: String? = nil) {
+        self.provider = provider; self.from = from; self.fromLabel = fromLabel; self.to = to; self.toLabel = toLabel
+        self.reason = reason; self.pct = pct; self.sessions = sessions; self.at = at
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        from = c.soft(.from, ""); fromLabel = c.soft(.fromLabel, ""); to = try c.decode(String.self, forKey: .to)
+        toLabel = c.soft(.toLabel, ""); reason = c.soft(.reason, ""); pct = c.softDouble(.pct)
+        sessions = c.soft(.sessions, 0); at = c.soft(.at)
+    }
+}
+
+public struct AccountsSignIn: Codable {
+    public var signInId: String
+    public var provider: String
+    public var account: String
+    public var label: String
+    /// starting, code, done, failed, cancelled
+    public var state: String
+    public var url: String?
+    /// Codex device code, shown large on the phone.
+    public var code: String?
+    /// Claude: the provider page may show a code to paste back.
+    public var needsInput: Bool
+    public var expiresAt: String?
+    public var error: String?
+    public init(signInId: String, provider: String, account: String, label: String, state: String,
+                url: String? = nil, code: String? = nil, needsInput: Bool = false, expiresAt: String? = nil, error: String? = nil) {
+        self.signInId = signInId; self.provider = provider; self.account = account; self.label = label; self.state = state
+        self.url = url; self.code = code; self.needsInput = needsInput; self.expiresAt = expiresAt; self.error = error
+    }
+    enum CodingKeys: String, CodingKey { case signInId, provider, account, label, state, url, code, needsInput, expiresAt, error }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        signInId = try c.decode(String.self, forKey: .signInId)
+        provider = c.soft(.provider, "claude"); account = c.soft(.account, ""); label = c.soft(.label, account)
+        state = c.soft(.state, "starting"); url = c.soft(.url); code = c.soft(.code)
+        needsInput = c.soft(.needsInput, false); expiresAt = c.soft(.expiresAt); error = c.soft(.error)
+    }
+}
+
+public struct AccountsSnapshot: Codable {
+    public var v: Int?
+    /// false when the host has no accounts helper (then `error` says why).
+    public var available: Bool?
+    public var error: String?
+    public var updatedAt: String?
+    public var claude: ProviderAccounts?
+    public var codex: ProviderAccounts?
+    public var switches: [String: AccountsSwitch]
+    public var suggestions: [String: AccountsSuggestion]
+    public var signIns: [AccountsSignIn]
+
+    public init(claude: ProviderAccounts? = nil, codex: ProviderAccounts? = nil, switches: [String: AccountsSwitch] = [:],
+                suggestions: [String: AccountsSuggestion] = [:], signIns: [AccountsSignIn] = []) {
+        self.v = 1; self.claude = claude; self.codex = codex; self.switches = switches
+        self.suggestions = suggestions; self.signIns = signIns
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v, available, error, updatedAt, claude, codex, suggestions, signIns
+        case switches = "switch"
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = c.soft(.v); available = c.soft(.available); error = c.soft(.error); updatedAt = c.soft(.updatedAt)
+        claude = c.soft(.claude); codex = c.soft(.codex); signIns = c.lossy(.signIns)
+        // {"claude": {...} | null, "codex": ...}: nulls and bad entries are skipped.
+        func map<T: Decodable>(_ key: CodingKeys) -> [String: T] {
+            guard let raw: [String: JSONValue] = c.soft(key) else { return [:] }
+            var out: [String: T] = [:]
+            for (k, v) in raw where v != .null {
+                if let data = try? JSONEncoder().encode(v), let t = try? JSONDecoder().decode(T.self, from: data) { out[k] = t }
+            }
+            return out
+        }
+        switches = map(.switches)
+        suggestions = map(.suggestions)
+    }
+}
+
+public struct AccountsReply: Codable {
+    public var id: String?
+    public var op: String?
+    public var ok: Bool
+    public var result: JSONValue?
+    public var error: String?
+    /// forceMove: the host wants the Face ID proof for `nonce`.
+    public var needsConfirm: Bool?
+    public var nonce: String?
+    public var summary: String?
+    enum CodingKeys: String, CodingKey { case id, op, ok, result, error, needsConfirm, nonce, summary }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.soft(.id); op = c.soft(.op); ok = c.soft(.ok, false); result = c.soft(.result); error = c.soft(.error)
+        needsConfirm = c.soft(.needsConfirm); nonce = c.soft(.nonce); summary = c.soft(.summary)
+    }
+}
+
+public struct AccountsAlert: Codable {
+    public var provider: String
+    /// preArm, maxed, noTarget, switchSuggested, switchStarted, switchDone
+    public var kind: String
+    public var message: String
+    public var account: String?
+    public var label: String?
+    public var target: String?
+    public var targetLabel: String?
+    public var state: String?
+    enum CodingKeys: String, CodingKey { case provider, kind, message, account, label, target, targetLabel, state }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = c.soft(.provider, "claude"); kind = c.soft(.kind, "info"); message = c.soft(.message, "")
+        account = c.soft(.account); label = c.soft(.label); target = c.soft(.target); targetLabel = c.soft(.targetLabel)
+        state = c.soft(.state)
+    }
+}
+
+/// One `accountsRequest`. Use the static builders; `id` matches the reply.
+public struct AccountsRequest: Encodable, Equatable {
+    public var id: String = UUID().uuidString
+    public var op: String
+    public var provider: String?
+    public var account: String?
+    public var target: String?
+    public var mode: String?
+    public var threshold: Int?
+    public var preArm: Int?
+    public var accept: Bool?
+    public var sessionId: String?
+    public var label: String?
+    public var signInId: String?
+    public var n: Int?
+    /// forceMove only: the host's nonce and the Face ID proof (hex).
+    public var nonce: String?
+    public var proof: String?
+
+    /// The action name and params the forceMove proof covers.
+    public static let forceMoveAction = "accounts.forceMove"
+    public var proofParams: [String: String] { ["provider": provider ?? "", "sessionId": sessionId ?? ""] }
+
+    public static func refresh() -> Self { .init(op: "refresh") }
+    public static func setActive(_ provider: String, _ account: String) -> Self {
+        .init(op: "setActive", provider: provider, account: account)
+    }
+    /// Move every session; `target` nil = the best free account.
+    public static func switchAll(_ provider: String, target: String? = nil) -> Self {
+        .init(op: "switchAll", provider: provider, target: target)
+    }
+    public static func answerSuggestion(_ provider: String, accept: Bool) -> Self {
+        .init(op: "answerSuggestion", provider: provider, accept: accept)
+    }
+    public static func cancelSwitch(_ provider: String) -> Self { .init(op: "cancelSwitch", provider: provider) }
+    /// Move one session now even though it is busy (cuts its turn, ends its
+    /// background tasks). The host answers needsConfirm first; send it again
+    /// with `nonce` and `proof`.
+    public static func forceMove(_ provider: String, sessionId: String) -> Self {
+        .init(op: "forceMove", provider: provider, sessionId: sessionId)
+    }
+    public static func setAutoSwitch(_ provider: String, mode: String? = nil, threshold: Int? = nil,
+                                     preArm: Int? = nil) -> Self {
+        .init(op: "setAutoSwitch", provider: provider, mode: mode, threshold: threshold, preArm: preArm)
+    }
+    public static func rename(_ provider: String, _ account: String, label: String) -> Self {
+        .init(op: "rename", provider: provider, account: account, label: label)
+    }
+    public static func signIn(_ provider: String, _ account: String) -> Self {
+        .init(op: "signIn", provider: provider, account: account)
+    }
+    public static func signInCancel(_ signInId: String) -> Self { .init(op: "signInCancel", signInId: signInId) }
+    public static func moves(_ n: Int = 50) -> Self { .init(op: "moves", n: n) }
+}
+
+public enum AccountsWire {
+    public static func subscribe(_ on: Bool) -> Data { Framing.encode(.accountsSubscribe, Data([on ? 1 : 0])) }
+
+    public static func request(_ r: AccountsRequest) -> Data {
+        Framing.encode(.accountsRequest, (try? JSONEncoder().encode(r)) ?? Data())
+    }
+
+    /// The pasted code for a running sign-in. Not kept anywhere on the phone.
+    public static func signInInput(_ signInId: String, _ text: String) -> Data {
+        let body = (try? JSONSerialization.data(withJSONObject: ["signInId": signInId, "text": text])) ?? Data()
+        return Framing.encode(.accountsSignInInput, body)
+    }
+
+    public static func decode<T: Decodable>(_ type: T.Type, _ payload: Data) -> T? {
+        try? JSONDecoder().decode(T.self, from: payload)
     }
 }

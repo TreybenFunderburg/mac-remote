@@ -95,7 +95,7 @@ struct WindowsKeyBar: View {
                     ForEach(Array(WinKey.functionKeys.enumerated()), id: \.offset) { i, code in
                         Button("F\(i + 1)") { press(code) }
                     }
-                } label: { Text("F1–12").frame(minWidth: 44) }
+                } label: { Text("F1–12").frame(minWidth: 44, minHeight: 44) }
                 Menu {
                     Button { client.sendPaste() } label: {
                         Label("Type this device's clipboard", systemImage: "keyboard")
@@ -107,7 +107,7 @@ struct WindowsKeyBar: View {
                         Label("Put this clipboard on the PC", systemImage: "arrow.up.doc")
                     }
                 } label: {
-                    Image(systemName: "doc.on.clipboard").frame(minWidth: 30)
+                    Image(systemName: "doc.on.clipboard").frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("Clipboard")
             }
@@ -115,7 +115,7 @@ struct WindowsKeyBar: View {
         }
         .font(.callout)
         .foregroundStyle(.white)
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(.horizontal, 8)
         .onDisappear { releaseLatched() }
@@ -125,7 +125,7 @@ struct WindowsKeyBar: View {
         let isLatched = latched.contains(keyCode)
         let isOneShot = modifiers & bit != 0
         return Text(label)
-            .frame(minWidth: 40, minHeight: 30)
+            .frame(minWidth: 44, minHeight: 44)   // 44 pt touch target
             .background(isLatched ? Color.orange.opacity(0.85) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 6))
             .foregroundStyle(isLatched ? Color.black : (isOneShot ? Color.orange : Color.white))
@@ -151,7 +151,7 @@ struct WindowsKeyBar: View {
 
     private func key(_ label: String, _ code: UInt16, mods: UInt16? = nil) -> some View {
         Button { press(code, mods: mods) } label: {
-            Text(label).frame(minWidth: 26)
+            Text(label).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
         }
     }
 

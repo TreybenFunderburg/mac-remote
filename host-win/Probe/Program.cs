@@ -14,6 +14,9 @@
 // than N kbit/s for a while (a slow network, to watch the host adapt).
 // --clipboard-get asks for the PC's clipboard and prints its size, not its text.
 // The probe answers the host's pings and prints its RTT and bitrate.
+// --control connects as a control channel (no video); --actions <file> then
+// runs power-tools steps (see ControlScript.cs) and exits 0 if all matched,
+// 6 if any expectation failed. --show-names prints session names and results.
 // Exit codes: 0 OK, 1 connect/TLS failure, 3 helloFail, 4 connection ended, 5 timeout.
 
 using System.Diagnostics;
@@ -25,7 +28,8 @@ using System.Text;
 using System.Text.Json;
 using WinRemote;
 
-string? host = null, pairFile = null, dump = null, frameOut = null, scriptFile = null, snapDir = null;
+string? host = null, pairFile = null, dump = null, frameOut = null, scriptFile = null, snapDir = null, actionsFile = null;
+bool control = false, showNames = false;
 int port = 0, frames = 60;
 double seconds = 0;   // with --seconds, stop after this long instead of after N frames
 bool wrongKey = false, clipboardGet = false;
@@ -49,6 +53,9 @@ for (int i = 0; i < args.Length; i++)
         case "--throttle-for": throttleFor = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--clipboard-get": clipboardGet = true; break;
         case "--select-display": selectDisplay = int.Parse(args[++i]); break;
+        case "--control": control = true; break;
+        case "--actions": actionsFile = args[++i]; break;
+        case "--show-names": showNames = true; break;
         default: host = args[i]; break;
     }
 }
@@ -61,7 +68,7 @@ var link = PairingLink.Parse(File.ReadAllText(pairFile));
 if (port == 0) port = link.Port;
 var key = wrongKey ? RandomNumberGenerator.GetBytes(32) : link.Key;
 
-using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20 + seconds + (scriptFile is null ? 0 : 120)));
+using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20 + seconds + (scriptFile is null ? 0 : 120) + (actionsFile is null ? 0 : 900)));
 var ct = timeout.Token;
 var sw = Stopwatch.StartNew();
 using var tcp = new TcpClient { NoDelay = true };
@@ -119,6 +126,8 @@ void Snap(string name)
     }
 }
 
+ControlScript? controlScript = null;
+Task? controlTask = null;
 var runClock = Stopwatch.StartNew();
 long throttledBytes = 0;
 double throttleStart = -1;
@@ -194,13 +203,35 @@ while (true)
             var hello = new byte[1 + 32 + 4];
             hello[0] = 2;
             Auth.Response(key, nonce, link.Pin).CopyTo(hello, 1);
+            if (control) hello[36] = (byte)ClientCaps.Control;   // u32 big-endian clientCaps
             await SendAsync(MessageType.Hello, hello);
             Console.WriteLine($"authChallenge answered{(wrongKey ? " (with a WRONG key on purpose)" : "")}");
             break;
         case MessageType.HelloOK:
             var info = JsonSerializer.Deserialize<HostInfo>(p)!;
             width = info.DisplayWidth; height = info.DisplayHeight;
-            Console.WriteLine($"helloOK: {info.HostName} {info.DisplayWidth}x{info.DisplayHeight} os={info.Os} v={info.ProtocolVersion} at {sw.ElapsedMilliseconds} ms");
+            Console.WriteLine($"helloOK: {info.HostName} {info.DisplayWidth}x{info.DisplayHeight} os={info.Os} v={info.ProtocolVersion} " +
+                              $"features=[{string.Join(",", info.Features ?? [])}] channel={info.Channel ?? "video"} at {sw.ElapsedMilliseconds} ms");
+            if (actionsFile is not null && controlScript is null)
+            {
+                controlScript = new ControlScript(link.Key, SendAsync, showNames);
+                var steps = File.ReadAllLines(actionsFile);
+                var cs = controlScript;
+                controlTask = Task.Run(async () =>
+                {
+                    try { await cs.RunAsync(steps); }
+                    catch (Exception e) { Console.WriteLine($"actions failed: {e.Message}"); Environment.Exit(6); }
+                    Console.WriteLine(cs.Failures == 0 ? "actions done: all expectations met" : $"actions done: {cs.Failures} FAILED");
+                    Environment.Exit(cs.Failures == 0 ? 0 : 6);
+                });
+            }
+            break;
+        case MessageType.ActionCatalog or MessageType.StatusSnapshot or MessageType.ActionUpdate or MessageType.SessionList
+            or MessageType.DisplayInfo or MessageType.AccountsSnapshot or MessageType.AccountsReply or MessageType.AccountsSwitch
+            or MessageType.AccountsSignIn or MessageType.AccountsAlert:
+            if (controlScript is not null) controlScript.OnMessage(type, p);
+            else if (type == MessageType.DisplayInfo) Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} displayInfo: {Encoding.UTF8.GetString(p)}");
+            else Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {type}: {p.Length} bytes");
             break;
         case MessageType.HelloFail:
             Console.WriteLine($"helloFail: {Encoding.UTF8.GetString(p)} (video bytes received: {videoBytes})");

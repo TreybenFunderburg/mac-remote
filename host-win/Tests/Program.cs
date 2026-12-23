@@ -150,5 +150,206 @@ Console.WriteLine("Typing on the secure desktop");
     Check("normal desktop: Unicode as before (4 events)", log.Any(l => l.Contains("(4 INPUTs)")), string.Join(" | ", log));
 }
 
+PowerToolsTests.Run(Check);
+
+Console.WriteLine("Accounts requests (host is the gatekeeper)");
+{
+    static (bool ok, string line, string? err) V(string json)
+    {
+        bool ok = AccountsBridge.TryValidateRequest(System.Text.Encoding.UTF8.GetBytes(json), out var line, out _, out _, out var err);
+        return (ok, line, err);
+    }
+    var sw = V("""{"id":"a1","op":"switchAll","provider":"claude","target":"claude-5"}""");
+    Check("switchAll accepted", sw.ok, sw.err);
+    Check("switchAll re-written with initiator phone", sw.line.Contains("\"initiator\":\"phone\"") && sw.line.Contains("\"target\":\"claude-5\""), sw.line);
+    Check("switchAll without target accepted", V("""{"op":"switchAll","provider":"codex"}""").ok);
+    Check("unknown op refused", !V("""{"op":"shell","cmd":"rm -rf /"}""").ok);
+    Check("unknown field refused", !V("""{"op":"refresh","cmd":"x"}""").ok);
+    Check("bad provider refused", !V("""{"op":"setActive","provider":"gpt","account":"x"}""").ok);
+    Check("account id with a path refused", !V("""{"op":"setActive","provider":"claude","account":"../etc"}""").ok);
+    Check("missing required field refused", !V("""{"op":"setActive","provider":"claude"}""").ok);
+    Check("email as label refused", !V("""{"op":"rename","provider":"claude","account":"claude-1","label":"me@example.invalid"}""").ok);
+    Check("label with newline refused", !V("{\"op\":\"rename\",\"provider\":\"claude\",\"account\":\"claude-1\",\"label\":\"a\\nb\"}").ok);
+    Check("label accepted", V("""{"op":"rename","provider":"claude","account":"claude-1","label":"Main"}""").ok);
+    Check("threshold 49 refused", !V("""{"op":"setAutoSwitch","provider":"claude","threshold":49}""").ok);
+    Check("threshold 95.5 refused", !V("""{"op":"setAutoSwitch","provider":"claude","threshold":95.5}""").ok);
+    Check("threshold 90 and mode auto accepted", V("""{"op":"setAutoSwitch","provider":"claude","threshold":90,"mode":"auto"}""").ok);
+    Check("mode yolo refused", !V("""{"op":"setAutoSwitch","provider":"claude","mode":"yolo"}""").ok);
+    Check("accept must be a bool", !V("""{"op":"answerSuggestion","provider":"claude","accept":"yes"}""").ok);
+    Check("forceMove with uuid accepted", V("""{"op":"forceMove","provider":"claude","sessionId":"0b1c2d3e-4f50-4617-8899-aabbccddeeff"}""").ok);
+    Check("bad request id refused", !V("""{"id":"a b","op":"refresh"}""").ok);
+    Check("not JSON refused", !V("hello").ok);
+    Check("array refused", !V("[1,2]").ok);
+    Check("too large refused", !V("{\"op\":\"refresh\",\"x\":\"" + new string('a', AccountsBridge.MaxRequestBytes) + "\"}").ok);
+
+    static bool I(string json, out string line) => AccountsBridge.TryValidateSignInInput(System.Text.Encoding.UTF8.GetBytes(json), out line, out _);
+    Check("sign-in input accepted", I("""{"signInId":"abc123","text":" CODE-123 "}""", out var il) && il.Contains("\"text\":\"CODE-123\"") && il.Contains("signInInput"), il);
+    Check("sign-in input with control char refused", !I("{\"signInId\":\"abc123\",\"text\":\"a\\u0003\"}", out _));
+    Check("sign-in input extra field refused", !I("""{"signInId":"abc123","text":"x","op":"refresh"}""", out _));
+    Check("sign-in input bad id refused", !I("""{"signInId":"ABC;","text":"x"}""", out _));
+
+    Check("helper snapshot line -> 0x68", AccountsBridge.MapHelperLine("""{"type":"snapshot","v":1}""")?.type == MessageType.AccountsSnapshot);
+    Check("helper reply line -> 0x69", AccountsBridge.MapHelperLine("""{"type":"reply","id":"x","ok":true}""")?.type == MessageType.AccountsReply);
+    Check("helper switch/signIn/alert -> 0x6A/0x6B/0x6C",
+        AccountsBridge.MapHelperLine("""{"type":"switch"}""")?.type == MessageType.AccountsSwitch &&
+        AccountsBridge.MapHelperLine("""{"type":"signIn"}""")?.type == MessageType.AccountsSignIn &&
+        AccountsBridge.MapHelperLine("""{"type":"alert"}""")?.type == MessageType.AccountsAlert);
+    Check("helper hello and junk dropped", AccountsBridge.MapHelperLine("""{"type":"hello"}""") is null && AccountsBridge.MapHelperLine("junk") is null);
+    Check("message ids", (byte)MessageType.AccountsSubscribe == 0x60 && (byte)MessageType.AccountsSignInInput == 0x62 &&
+        (byte)MessageType.AccountsSnapshot == 0x68 && (byte)MessageType.AccountsAlert == 0x6C);
+}
+
+Console.WriteLine("Accounts: Move anyway needs the Face ID proof");
+{
+    var pairKey = Enumerable.Range(7, 32).Select(i => (byte)i).ToArray();
+    var ck = ConfirmProof.DeriveKey(pairKey);
+    var logs = new List<string>();
+    using var bridge = new AccountsBridge(new AccountsBridge.Options("none", "/none", null), logs.Add,
+        () => throw new InvalidOperationException("not started in this test"), confirmKey: ck);
+    var got = new List<string>();
+    void Req(string json) => bridge.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes(json), (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)));
+    string Last() => got.Count > 0 ? got[^1] : "";
+    const string sid = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
+    Req($$"""{"id":"fm1","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
+    using (var d = System.Text.Json.JsonDocument.Parse(Last()))
+    {
+        var r = d.RootElement;
+        Check("forceMove without proof gets needsConfirm", r.GetProperty("needsConfirm").GetBoolean() && !r.GetProperty("ok").GetBoolean(), Last());
+        var nonceHex = r.GetProperty("nonce").GetString()!;
+        var nonce = Convert.FromHexString(nonceHex);
+        var canon = new SortedDictionary<string, string>(StringComparer.Ordinal) { ["provider"] = "claude", ["sessionId"] = sid };
+        var wrong = Convert.ToHexStringLower(ConfirmProof.Compute(ck, nonce, "fm1", "accounts.forceMove",
+            new SortedDictionary<string, string>(StringComparer.Ordinal) { ["provider"] = "claude", ["sessionId"] = "0b1c2d3e-4f50-4617-8899-aabbccddee00" }));
+        Req($$"""{"id":"fm1","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{nonceHex}}","proof":"{{wrong}}"}""");
+        Check("proof for another session refused", Last().Contains("confirmation refused"), Last());
+        Req($$"""{"id":"fm1","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{nonceHex}}","proof":"{{wrong}}"}""");
+        Check("a refused nonce can't be retried", Last().Contains("no confirmation pending"), Last());
+        Req($$"""{"id":"fm2","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
+        using var d2 = System.Text.Json.JsonDocument.Parse(Last());
+        var n2hex = d2.RootElement.GetProperty("nonce").GetString()!;
+        var good = Convert.ToHexStringLower(ConfirmProof.Compute(ck, Convert.FromHexString(n2hex), "fm2", "accounts.forceMove", canon));
+        Req($$"""{"id":"fm2","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{n2hex}}","proof":"{{good}}"}""");
+        // The proof passed: the request went on to the helper (not running in this test).
+        Check("valid proof passes the gate", Last().Contains("not running"), Last());
+        Check("no confirmation left pending", bridge.PendingConfirms == 0);
+        Req($$"""{"id":"fm3","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{n2hex}}","proof":"{{good}}"}""");
+        Check("a proof for another id refused", Last().Contains("no confirmation pending"), Last());
+        Req($$"""{"id":"fm4","op":"forceMove","provider":"claude","sessionId":"{{sid}}","proof":"xyz"}""");
+        Check("malformed proof refused by validation", Last().Contains("64 lowercase hex"), Last());
+        Req($$"""{"op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
+        Check("forceMove without an id refused", Last().Contains("needs a request id"), Last());
+        Req("""{"id":"x9","op":"setActive","provider":"claude","account":"claude-2","proof":"00"}""");
+        Check("proof field refused on other ops", Last().Contains("unexpected field proof"), Last());
+        var oldLife = AccountsBridge.NonceLifetime;
+        AccountsBridge.NonceLifetime = TimeSpan.FromMilliseconds(1);
+        Req($$"""{"id":"fm5","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
+        using var d5 = System.Text.Json.JsonDocument.Parse(Last());
+        var n5 = d5.RootElement.GetProperty("nonce").GetString()!;
+        Thread.Sleep(20);
+        var p5 = Convert.ToHexStringLower(ConfirmProof.Compute(ck, Convert.FromHexString(n5), "fm5", "accounts.forceMove", canon));
+        Req($$"""{"id":"fm5","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{n5}}","proof":"{{p5}}"}""");
+        Check("expired proof refused", Last().Contains("confirmation refused"), Last());
+        AccountsBridge.NonceLifetime = oldLife;
+    }
+    using var noKey = new AccountsBridge(new AccountsBridge.Options("none", "/none", null), logs.Add, () => throw new InvalidOperationException());
+    noKey.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes($$"""{"id":"k1","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}"""),
+        (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)));
+    Check("no confirm key: forceMove refused", Last().Contains("no confirm key"), Last());
+}
+
+Console.WriteLine("Accounts requests go in the host's audit log");
+{
+    var dir = Path.Combine(Path.GetTempPath(), "cwbr-audit-" + Guid.NewGuid().ToString("N"));
+    var audit = new WinRemote.Power.AuditLog(dir);
+    var pairKey = Enumerable.Range(3, 32).Select(i => (byte)i).ToArray();
+    var ck = ConfirmProof.DeriveKey(pairKey);
+    var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    // A stand-in helper that reads requests and says nothing (cmd's "more").
+    var psi = new System.Diagnostics.ProcessStartInfo("cmd.exe", "/c more") { UseShellExecute = false, CreateNoWindow = true,
+        RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
+    using (var bridge = new AccountsBridge(new AccountsBridge.Options("none", "/none", null), logs.Enqueue, () => psi, confirmKey: ck) { Audit = audit })
+    {
+        bridge.Start();
+        var end = Environment.TickCount64 + 10000;
+        while (!bridge.Running && Environment.TickCount64 < end) Thread.Sleep(50);
+        var got = new List<string>();
+        void Req(string json) => bridge.Handle(MessageType.AccountsRequest, System.Text.Encoding.UTF8.GetBytes(json), (t, p) => got.Add(System.Text.Encoding.UTF8.GetString(p)), "test phone");
+        const string sid = "0b1c2d3e-4f50-4617-8899-aabbccddeeff";
+        Req("""{"id":"a1","op":"switchAll","provider":"claude","target":"claude-2"}""");
+        Req("""{"id":"a2","op":"refresh"}""");
+        Req("""{"id":"a3","op":"setActive","provider":"claude","account":"Bad Id"}""");
+        Req($$"""{"id":"a4","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
+        using (var d = System.Text.Json.JsonDocument.Parse(got[^1]))
+        {
+            var nonce = d.RootElement.GetProperty("nonce").GetString()!;
+            Req($$"""{"id":"a4","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{nonce}}","proof":"{{new string('0', 64)}}"}""");
+        }
+        Req($$"""{"id":"a5","op":"forceMove","provider":"claude","sessionId":"{{sid}}"}""");
+        using (var d = System.Text.Json.JsonDocument.Parse(got[^1]))
+        {
+            var nonce = d.RootElement.GetProperty("nonce").GetString()!;
+            var canon = new SortedDictionary<string, string>(StringComparer.Ordinal) { ["provider"] = "claude", ["sessionId"] = sid };
+            var proof = Convert.ToHexStringLower(ConfirmProof.Compute(ck, Convert.FromHexString(nonce), "a5", "accounts.forceMove", canon));
+            Req($$"""{"id":"a5","op":"forceMove","provider":"claude","sessionId":"{{sid}}","nonce":"{{nonce}}","proof":"{{proof}}"}""");
+        }
+        bridge.Handle(MessageType.AccountsSignInInput, """{"signInId":"ab12","text":"SECRET-CODE-123"}"""u8.ToArray(), (t, p) => { }, "test phone");
+        // The helper's answers.
+        bridge.OnHelperLine("""{"type":"reply","id":"a1","op":"switchAll","ok":true}""");
+        bridge.OnHelperLine("""{"type":"reply","id":"a5","op":"forceMove","ok":false,"error":"that session is not part of a running switch"}""");
+        bridge.OnHelperLine("""{"type":"reply","id":"a2","op":"refresh","ok":true}""");
+        var lines = audit.Tail(50).Select(e => e.ToString()).ToList();
+        string? Line(string id, string state) => lines.FirstOrDefault(l => l.Contains($"\"id\":\"{id}\"") && l.Contains($"\"state\":\"{state}\""));
+        Check("switchAll: who, fields and result", Line("a1", "done") is { } l1 && l1.Contains("accounts.switchAll") && l1.Contains("claude-2") && l1.Contains("test phone"), string.Join("\n", lines));
+        Check("reads (refresh) are not audited", !lines.Any(l => l.Contains("\"a2\"")));
+        Check("a refused request is audited", Line("a3", "refused") is not null);
+        Check("a bad Face ID proof is audited", Line("a4", "refused") is { } l4 && l4.Contains("accounts.forceMove") && !l4.Contains("\"proof\""));
+        Check("forceMove with the helper's answer", Line("a5", "failed") is { } l5 && l5.Contains("not part of a running switch") && l5.Contains(sid));
+        Check("sign-in code: length only", lines.Any(l => l.Contains("accounts.signInInput") && l.Contains("15 chars")) && !lines.Any(l => l.Contains("SECRET-CODE")));
+        Check("no needsConfirm or nonce lines", !lines.Any(l => l.Contains("nonce")));
+    }
+    try { Directory.Delete(dir, true); } catch { }
+}
+
+Console.WriteLine("Taskbar size for the phone's shelf (any DPI scale)");
+{
+    static Win32.RECT R(int l, int t, int r, int b) => new() { Left = l, Top = t, Right = r, Bottom = b };
+    var tb = Displays.Taskbar(R(0, 0, 3840, 2160), R(0, 0, 3840, 2064));
+    Check("150% bottom taskbar: 96 px, 4.4%", tb is ("bottom", 96, var f) && Math.Abs(f - 96.0 / 2160) < 1e-9, tb?.ToString());
+    tb = Displays.Taskbar(R(-1920, 0, 0, 1080), R(-1920, 0, 0, 1032));
+    Check("100% second monitor on the left: 48 px", tb is ("bottom", 48, _), tb?.ToString());
+    tb = Displays.Taskbar(R(0, 0, 2560, 1440), R(0, 72, 2560, 1440));
+    Check("top taskbar", tb is ("top", 72, _), tb?.ToString());
+    tb = Displays.Taskbar(R(0, 0, 1920, 1080), R(62, 0, 1920, 1080));
+    Check("left taskbar uses the width", tb is ("left", 62, var lf) && Math.Abs(lf - 62.0 / 1920) < 1e-9, tb?.ToString());
+    Check("auto-hide (work = monitor): none", Displays.Taskbar(R(0, 0, 1920, 1080), R(0, 0, 1920, 1080)) is null);
+    using var info = System.Text.Json.JsonDocument.Parse(Displays.InfoPayload(0, R(0, 0, 1920, 1080)));
+    Check("displayInfo payload has display, size and scale", info.RootElement.GetProperty("display").GetInt32() == 0 && info.RootElement.TryGetProperty("scale", out _));
+}
+
+// End to end through wsl.exe with the real helper and a throwaway config.
+// Set CWB_ACCOUNTS_E2E="<distro>|<linux path of cwb-accounts>|<linux path of a test config>".
+if (Environment.GetEnvironmentVariable("CWB_ACCOUNTS_E2E") is { Length: > 0 } e2e)
+{
+    Console.WriteLine("Accounts bridge end to end (wsl.exe)");
+    var parts = e2e.Split('|');
+    var got = new System.Collections.Concurrent.ConcurrentQueue<(MessageType t, string json)>();
+    var logs = new System.Collections.Concurrent.ConcurrentQueue<string>();
+    using var bridge = new AccountsBridge(new AccountsBridge.Options(parts[0], parts[1], parts[2]), logs.Enqueue);
+    bridge.Outgoing += (t, p) => got.Enqueue((t, System.Text.Encoding.UTF8.GetString(p)));
+    bridge.Start();
+    bool Wait(Func<bool> f, int ms) { var end = Environment.TickCount64 + ms; while (Environment.TickCount64 < end) { if (f()) return true; Thread.Sleep(100); } return f(); }
+    Check("helper starts", Wait(() => bridge.Running, 20000), string.Join(" | ", logs));
+    var replies = new List<(MessageType, byte[])>();
+    bridge.Handle(MessageType.AccountsSubscribe, [1], (t, p) => replies.Add((t, p)));
+    Check("snapshot arrives", Wait(() => got.Any(g => g.t == MessageType.AccountsSnapshot), 20000), string.Join(" | ", logs));
+    var snap = got.First(g => g.t == MessageType.AccountsSnapshot).json;
+    Check("snapshot has Claude 1 and no email", snap.Contains("\"Claude 1\"") && !snap.Contains("example.invalid"), snap.Length > 300 ? snap[..300] : snap);
+    bridge.Handle(MessageType.AccountsRequest, """{"id":"e1","op":"setActive","provider":"claude","account":"claude-2"}"""u8.ToArray(), (t, p) => replies.Add((t, p)));
+    Check("setActive reply ok", Wait(() => got.Any(g => g.t == MessageType.AccountsReply && g.json.Contains("\"e1\"") && g.json.Contains("\"ok\":true")), 20000));
+    bridge.Handle(MessageType.AccountsRequest, """{"id":"e2","op":"shell"}"""u8.ToArray(), (t, p) => replies.Add((t, p)));
+    Check("bad op answered by the host itself", replies.Any(r => r.Item1 == MessageType.AccountsReply && System.Text.Encoding.UTF8.GetString(r.Item2).Contains("unknown op")));
+    Check("log has op names only", logs.Any(l => l.Contains("request setActive")) && !logs.Any(l => l.Contains("example.invalid")));
+}
+
 Console.WriteLine($"{passed} passed, {failed} failed");
 return failed == 0 ? 0 : 1;

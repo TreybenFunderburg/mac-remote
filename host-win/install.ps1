@@ -33,6 +33,16 @@ Installs WinRemoteHost for the signed-in user.
       without it the helper never listens on the network.
 6. Starts the task and the service (unless -NoStart).
 
+Power tools and the Accounts page (optional; the logon task passes these to
+the host):
+  -PowerToolsConfig <file>  Windows path of power-tools.json (default: the
+                            host looks in %LOCALAPPDATA%\WinRemoteHost)
+  -AccountsHelper <path>    Linux path of cwb-accounts in WSL, for example
+                            /home/<user>/.local/lib/cwb-remote/cwb-accounts
+  -AccountsConfig <path>    Linux path of its accounts.json (default: the
+                            helper's own default)
+  -WslDistro <name>         the WSL distro for the helper (default Ubuntu)
+
 Steps 3-6 need administrator rights. Run from a normal PowerShell: Windows asks
 once (UAC) and only those steps run elevated. Running it again is safe: every
 step replaces what an earlier run made. -WhatIf shows every step and changes nothing.
@@ -46,6 +56,8 @@ Build first, from host-win:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf
 .EXAMPLE
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Source C:\path\to\publish
+.EXAMPLE
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -AccountsHelper /home/me/.local/lib/cwb-remote/cwb-accounts -AccountsConfig /home/me/.config/cwb-remote/accounts.json
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -60,6 +72,12 @@ param(
     [switch]$NoSecureDesktop,
     # Let the helper serve the sign-in screen after a reboot (see 5g).
     [switch]$SignInScreen,
+    # Power tools settings file (Windows path); see "Power tools" above.
+    [string]$PowerToolsConfig,
+    # Accounts page: the WSL helper and its config (Linux paths).
+    [string]$AccountsHelper,
+    [string]$AccountsConfig,
+    [string]$WslDistro,
     # Internal: set by the script itself for the elevated half.
     [switch]$ElevatedPart,
     [string]$AppDir,
@@ -82,6 +100,32 @@ Set-StrictMode -Version 3
 $ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if (-not $Source) { $Source = Join-Path $ScriptDir 'publish' }
 if (-not $AppDir) { $AppDir = Join-Path $env:LOCALAPPDATA 'WinRemoteHost\app' }
+
+# The host options the logon task passes on. Values are checked so they can
+# be written into the task's argument string with plain double quotes.
+function Get-HostArgs {
+    $list = @()
+    if ($Port -ne $DefaultPort) { $list += '--port', "$Port" }
+    if ($PowerToolsConfig) {
+        if ($PowerToolsConfig -match '["%]' -or -not [IO.Path]::IsPathRooted($PowerToolsConfig)) { throw "-PowerToolsConfig must be a full Windows path without quotes or %." }
+        $list += '--power-tools', $PowerToolsConfig
+    }
+    foreach ($pair in @(@('--accounts-helper', $AccountsHelper), @('--accounts-config', $AccountsConfig))) {
+        if (-not $pair[1]) { continue }
+        if ($pair[1] -notmatch '^/[A-Za-z0-9._/+-]+$') { throw "$($pair[0]) must be a Linux path (letters, digits, . _ / + -)." }
+        $list += $pair[0], $pair[1]
+    }
+    if ($AccountsConfig -and -not $AccountsHelper) { throw '-AccountsConfig needs -AccountsHelper.' }
+    if ($WslDistro) {
+        if ($WslDistro -notmatch '^[A-Za-z0-9._-]{1,64}$') { throw '-WslDistro must be a distro name (letters, digits, . _ -).' }
+        $list += '--wsl-distro', $WslDistro
+    }
+    return ,$list
+}
+
+function Join-TaskArgs([string[]]$List) {
+    ($List | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } }) -join ' '
+}
 
 $TaskName = 'WinRemoteHost'
 $RuleName = 'WinRemoteHost-Tailscale-In'
@@ -131,7 +175,7 @@ function Stop-Installed([string]$Dir) {
 function Invoke-ElevatedPart {
     $trayExe = Join-Path $AppDir 'WinRemoteTray.exe'
     $hostExe = Join-Path $AppDir 'WinRemoteHost.exe'
-    $taskArgs = if ($Port -ne $DefaultPort) { "--port $Port" } else { '' }
+    $taskArgs = Join-TaskArgs (Get-HostArgs)
 
     $shown = if ($taskArgs) { "`"$trayExe`" $taskArgs" } else { "`"$trayExe`"" }
     Step "scheduled task \$TaskName" ("Register or replace: at logon of $User run $shown " +
@@ -284,7 +328,9 @@ foreach ($f in $needed) {
 Write-Host "Installing WinRemoteHost for $User"
 Write-Host "  from   $Source"
 Write-Host "  to     $AppDir"
+$hostArgs = Get-HostArgs   # fails here, before anything changes, on a bad value
 Write-Host "  port   $Port (Tailscale and loopback only)"
+if ($hostArgs.Count) { Write-Host "  host options  $(Join-TaskArgs $hostArgs)" }
 if (-not $NoSecureDesktop) {
     $extra = if ($SignInScreen) { ', with the sign-in screen listener' } else { ', no network listener' }
     Write-Host "  secure desktop: service $ServiceName in $SecureDir$extra"
@@ -326,6 +372,10 @@ if ($WhatIfPreference) {
     if ($NoStart) { $argList += '-NoStart' }
     if ($NoSecureDesktop) { $argList += '-NoSecureDesktop' }
     if ($SignInScreen) { $argList += '-SignInScreen' }
+    if ($PowerToolsConfig) { $argList += '-PowerToolsConfig', "`"$PowerToolsConfig`"" }
+    if ($AccountsHelper) { $argList += '-AccountsHelper', $AccountsHelper }
+    if ($AccountsConfig) { $argList += '-AccountsConfig', $AccountsConfig }
+    if ($WslDistro) { $argList += '-WslDistro', $WslDistro }
     Write-Host 'Asking for administrator rights (UAC) for the logon task, the firewall rule and the secure-desktop service...'
     try {
         $p = Start-Process -FilePath powershell.exe -ArgumentList $argList -Verb RunAs -WindowStyle Hidden -Wait -PassThru

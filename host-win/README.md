@@ -4,7 +4,8 @@ C#/.NET 10 host for the MacRemote iOS client. See `../PLAN-windows-ipad-iphone.m
 
 Status: **M5 installed** on Trey's PC (tray, logon task, firewall rule);
 **secure desktop written** (service + helper, unit- and loopback-tested, not
-installed yet). Desktop Duplication of the
+installed yet); **power tools** (sessions, actions, status; see below)
+written and loopback-tested, not installed. Desktop Duplication of the
 chosen monitor (primary by default) →
 D3D11 video processor (BGRA → NV12 on the GPU) → Media Foundation hardware
 H.264 (NVIDIA's NVENC MFT) → AVCC `videoFrame`s, SPS/PPS as `videoConfig`,
@@ -41,6 +42,8 @@ The pairing link (`mrw2://host:7788?k=<key>&pin=<cert pin>`) contains the key.
 Keep it private, never commit it, and delete the file once the device is paired.
 `--repair` generates a new certificate and key, which revokes every paired
 device. The identity is stored with DPAPI in `%LOCALAPPDATA%\WinRemoteHost`.
+For tests, `--identity-dir <dir>` (with `--no-secure`) uses a throwaway
+identity in `<dir>`, so `--write-pairing` never exports the real key.
 
 Options: `--fps 30`, `--mbps 6`, `--max-width 1920`, `--port 7788`,
 `--loopback-only`, `--pair-host <name>` (host name written into the link),
@@ -66,7 +69,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -WhatIf   # sh
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1           # one UAC prompt
 ```
 
-`install.ps1` (safe to run again; `-Source`, `-Port`, `-NoStart`):
+`install.ps1` (safe to run again; `-Source`, `-Port`, `-NoStart`; for power
+tools and the Accounts page `-PowerToolsConfig <file>`, `-AccountsHelper
+<linux path>`, `-AccountsConfig <linux path>`, `-WslDistro <name>`, which the
+logon task passes on to the host):
 
 1. stops a running copy (only processes started from the install folder; the
    tray first, so the host stops cleanly);
@@ -208,6 +214,150 @@ Watch `secure-service.log`, `secure-helper.log` and `host.log` while testing.
    host within a few seconds.
 6. **Re-pair warning.** After "Re-pair" (`--repair`) the helper refuses the
    phone (`helper refused this phone`) until `install.ps1` runs again.
+
+## Power tools (sessions, actions, status)
+
+Plan: `../PLAN-power-tools.md` phases P1-P3. The phone sees the PC's Claude
+and Codex sessions, answers a waiting prompt, starts or resumes a session,
+and runs fixed, named actions. There is no shell and no free command box.
+
+**Control channel.** A phone that sets bit 0 of hello's `clientCaps`
+authenticates as usual, but the host starts no video and displaces nobody.
+Two control connections can sit next to one video connection. The control
+tab works on cellular with no video data. `helloOK` says `channel:"control"`;
+every helloOK lists `features` (`actions`, `status`, `sessions`).
+
+**Messages** (JSON, host-tools range 0x40-0x5F; accounts use 0x60-0x6F):
+
+| Id | Dir | Payload |
+|---|---|---|
+| 0x40 actionRequest | c→h | `{id, action, params, confirm?, nonce?, proof?}` |
+| 0x41 actionInput | c→h | `{id, text}` (reserved for sign-in flows) |
+| 0x42 statusSubscribe | c→h | `{on, sections:["status","sessions"]}` |
+| 0x50 actionCatalog | h→c | after the first helloOK: actions with params and risk, `quickGrid`, `dirs`, `accounts`, `apps` |
+| 0x51 statusSnapshot | h→c | every 2 s while subscribed and changed: `pc`, `gpu`, `disks`, `wsl`, `storageOk`, `tailscale`, `windowsUpdate`, `mac`, `alerts` |
+| 0x52 actionUpdate | h→c | `{id, action, state, nonce?, summary?, lines?, result?, error?}`; states `accepted`, `needsConfirm`, `progress`, `done`, `failed` |
+| 0x53 sessionList | h→c | when it changes while subscribed: `{wsl, claude:[...], codex:[...]}` |
+| 0x54 displayInfo | h→c | after every displayList: `{display, width, height, scale, taskbar:{edge, px, frac} or null}`; the phone sizes its taskbar shelf from it |
+
+A Claude session in the list: `ref` (pass it back as `session`), `account`
+(the config label), `name`, `cwd`, `status` (`busy`, `idle`, `shell`,
+`waiting`, or `unknown`, never hidden), `waitingFor` (`permission prompt` or
+`input needed`), `statusUpdatedAt`, `tmux`, `remoteControl`, `lastLine`
+(160 characters), and for a waiting session `pending`: the tool and a short
+preview from the transcript, and for tmux sessions `choices` (the numbered
+options on its screen) and the `question`. Codex sessions show busy or idle
+from the rollout file; Codex approval prompts can't be seen from files.
+
+**Actions.** Sessions: `claude.new` (folder, name, account, first prompt),
+`claude.resume` (refused if that session is already running anywhere, is
+starting, or is being moved to another account: the helper checks the
+accounts helper's session lock before the tab opens and again in the tab,
+right before `claude` starts),
+`claude.recent`, `claude.focus` (Show on PC; the video follows to that
+monitor), `claude.answer`, `claude.send` (one line of text, 4000 characters
+at most, with or without Enter; refused while the session waits on a
+prompt), `claude.tail` (the last 1-40 transcript lines), `claude.stop` (idle
+sessions only), `term.open`.
+Screen: `upright.on` (the focused Windows Terminal window, or a session's
+window, becomes a tall phone-shaped window), `upright.off` (puts it back).
+WSL: `wsl.mode` (game/night), `wsl.restart` (runs the restart task and streams
+its log), `proc.top`, `proc.kill`. PC: `text.send`, `clip.pull`, `clip.push`,
+`app.open`, `pc.lock`, `pc.signout`, `pc.restart`, `pc.shutdown`. Also
+`mac.check`, `audit.tail`.
+
+**Answering a prompt.** The phone's 1 Yes / 2 Always / 3 No become
+`choice: yes | always | no`; a question takes `option: n` or `text`. The
+phone also sends the `statusUpdatedAt` it saw: if the prompt changed since,
+nothing is typed. The prompt's own numbers vary (No was 4 in the spike), so
+the host never sends the phone's digit as is: Yes = `1`, No = `Esc`, Always
+only when the screen (tmux) shows an "always" option, typed text through
+"Type something else". Sessions the phone starts run inside tmux (socket
+`cwb`), so their answers go in with `tmux send-keys`: no focus needed, works
+while the PC is locked. Other sessions get the Windows Terminal route: the
+host finds the one tab with that name (refused if none or two), selects it,
+brings the window forward, moves the keyboard into the terminal, checks the
+prompt once more, checks the window and tab again, then types. Not while the
+PC is locked.
+
+**Risk levels.** Low: one tap. Medium (`claude.stop`): the request needs
+`confirm:true` (slide to confirm). High (`wsl.restart`, `proc.kill`,
+`pc.signout`, `pc.restart`, `pc.shutdown`): the host answers `needsConfirm`
+with a nonce, and the phone sends the same request again with
+`proof = HMAC(confirmKey, nonce, id, action, params)`, where `confirmKey =
+HKDF(pairing key, "cwb-confirm")` (`ConfirmProof` in `shared/Protocol.swift`
+and `Shared/PowerProtocol.cs`). The phone keeps `confirmKey` in its own
+Keychain item that opens only with Face ID or the passcode, and reads it with
+the Face ID check the user just passed, so there is one prompt and no proof
+without it. Text the phone types into a session (`claude.send`, a typed
+answer, a first prompt) may not start with `!`: in Claude that runs a shell
+command.
+A nonce works once, for 90 s, for that id, action and those params. One high
+action runs at a time. The host keeps the last 200 request ids: a retry after
+a reconnect gets the latest update again and never runs twice.
+
+**Audit log.** `%LOCALAPPDATA%\WinRemoteHost\audit\YYYY-MM.jsonl`, one line
+per action (time, connection, action, params, result, duration). Typed text,
+prompts and clipboard text are written as their length only. Accounts
+requests that change something (`accounts.switchAll`, `accounts.forceMove`,
+`accounts.setActive` ...) get a line too, with the helper's answer; a pasted
+sign-in code is written as its length only. Each session's move result is in
+the helper's `moves.jsonl`.
+
+**Settings.** `%LOCALAPPDATA%\WinRemoteHost\power-tools.json`; start from
+`power-tools.example.json`. Account labels ("Claude 1", "Codex 1", ...) are
+set there. Without the file the host offers only the PC actions. The host
+refuses a file that someone other than you, SYSTEM or Administrators can
+change. Host options: `--power-tools <file>`, `--no-power-tools`,
+`--dry-actions` (log PC, power, WSL mode/restart, app and kill actions
+instead of running them), `--audit-dir <dir>`.
+
+**WSL helper** (`wsl/cwb-remote`, Python 3, standard library only). The host
+starts `wsl.exe -d <distro> -e /usr/bin/python3 <helperPath> serve` once and
+talks JSON lines over stdin/stdout; if it dies it restarts with backoff,
+except while the WSL restart task is running. Fixed verbs only:
+`sessions.list`, `sessions.recent`, `session.answer`, `session.check`,
+`session.type`, `session.tail`, `session.stop`, `dir.check`, `wsl.mode`, `stats`, `proc.top`, `proc.kill`,
+`mac.check`. New tabs run `cwb-remote launch <base64 spec>`, so names,
+folders and prompts never pass through wt.exe's own parser. The helper drops
+the session records' `peerToken`, never opens `.key` files, and never reads
+credentials. Install: copy `wsl/cwb-remote` into WSL (for example
+`~/.local/bin/cwb-remote`, mode 755) and put that path in `helperPath`.
+
+Tests:
+
+```powershell
+.\Tests\bin\Release\net10.0-windows\Tests.exe           # includes the power-tools tests
+.\WinRemoteHost\...\WinRemoteHost.exe --loopback-only --port 7795 --identity-dir test-identity --write-pairing pair.txt --power-tools test.json --audit-dir audit --dry-actions --dry-input --no-focus --no-secure
+.\Probe\...\Probe.exe 127.0.0.1 --port 7795 --pair pair.txt --control --actions steps.txt
+```
+
+```bash
+python3 -I host-win/wsl/test_cwb_remote.py    # in WSL; fake home, private tmux server
+```
+
+`Probe --control --actions <file>` runs steps (see `Probe/ControlScript.cs`):
+subscribe, wait for a session state, send an action and check the result,
+answer `needsConfirm` with the right proof or a wrong one. Accounts steps:
+`{"accountsSubscribe":true}`, `{"waitAccounts":{"provider":"claude","count":2}}`,
+and `{"accounts":{"id","op",...},"prove":true|"bad"|false,"expect":"ok"|"error"|"needsConfirm","error":"text"}`
+(for `forceMove` the proof covers `provider` and `sessionId`). Use a test
+`wtWindow` and test session names, and close that window afterwards. For
+the accounts steps, point `--accounts-config` at a throwaway config whose
+`bins` are the fakes in `wsl/tests/fakes`.
+
+## Accounts page (usage and switch-all)
+
+`--accounts-helper <Linux path of wsl/cwb-accounts>` (with optional
+`--accounts-config <path>` and `--wsl-distro <name>`, default Ubuntu) starts
+the WSL accounts helper once through `wsl.exe` and restarts it if it exits.
+The phone's Accounts page then shows each Claude and Codex account's 5-hour
+and weekly use. It can sign in an account and move every session to another
+account; each session continues its conversation and gets Remote Control
+back. Requests are checked by the host (fixed operations, typed fields)
+before the helper sees them. Without the option the page says the PC has no
+accounts helper. Details, setup and the message table:
+[wsl/README-accounts.md](wsl/README-accounts.md).
 
 ## Network behavior (M3)
 

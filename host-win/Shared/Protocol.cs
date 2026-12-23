@@ -34,10 +34,48 @@ public enum MessageType : byte
     ClipboardText = 0x24,
     Pong = 0x25,
     /// Empty. Ctrl+Alt+Del: the host asks its secure-desktop service for
-    /// SendSAS (Windows ignores Ctrl+Alt+Del from SendInput). Host-side only so
-    /// far; shared/Protocol.swift needs the same case for a client button.
-    /// Until then the key bar's Ctrl+Alt (held) + Del does the same.
+    /// SendSAS (Windows ignores Ctrl+Alt+Del from SendInput). The client's
+    /// key strip sends it (shared/Protocol.swift `secureAttention`); Ctrl+Alt
+    /// held + Del does the same.
     SecureAttention = 0x26,
+    // Power tools (PLAN-power-tools.md). 0x40-0x5F belong to the host-tools
+    // work: client -> host 0x40-0x4F, host -> client 0x50-0x5F. JSON payloads
+    // (UTF-8), shapes in PowerProtocol.cs. Accounts work uses 0x60-0x6F.
+    /// {"id","action","params",("confirm":true | "nonce","proof")}: run a catalog action.
+    ActionRequest = 0x40,
+    /// {"id","text"}: input for an interactive action (sign-in codes later).
+    ActionInput = 0x41,
+    /// {"on":bool,"sections":["status","sessions"]}: push status while on screen.
+    StatusSubscribe = 0x42,
+
+    // Accounts (0x60-0x6F). Every payload is UTF-8 JSON except AccountsSubscribe.
+    // The JSON shapes are documented in host-win/wsl/README-accounts.md.
+    // client -> host (0x60-0x67)
+    /// [u8 on]: 1 = send AccountsSnapshot now and whenever it changes; 0 = stop.
+    AccountsSubscribe = 0x60,
+    /// {id, op, ...}: refresh, setActive, switchAll, answerSuggestion, cancelSwitch,
+    /// forceMove, setAutoSwitch, rename, signIn, signInCancel, moves. Answered by AccountsReply.
+    AccountsRequest = 0x61,
+    /// {signInId, text}: a code pasted on the phone for a running sign-in.
+    /// Goes only to the CLI's input; never logged.
+    AccountsSignInInput = 0x62,
+    // host -> client (0x68-0x6F)
+    /// The Usage page: accounts per tool, active, best, auto-switch settings,
+    /// running switch and sign-ins. {"available": false, "error"} when the
+    /// host has no accounts helper.
+    AccountsSnapshot = 0x68,
+    /// {id, op, ok, result? | error?}. forceMove (it cuts a turn) first gets
+    /// {ok:false, needsConfirm:true, nonce, summary}; the phone sends the same
+    /// request again with "nonce" and "proof" (ConfirmProof, action
+    /// "accounts.forceMove", params provider and sessionId).
+    AccountsReply = 0x69,
+    /// A switch-all job's progress: {provider, state, to, toLabel, counts, sessions[]}.
+    AccountsSwitch = 0x6A,
+    /// A sign-in flow: {signInId, provider, account, state, url?, code?, needsInput, expiresAt, error?}.
+    AccountsSignIn = 0x6B,
+    /// Worth a notification: {provider, kind: preArm|maxed|noTarget|switchSuggested|
+    /// switchStarted|switchDone, message, account?, target?, targetLabel?}.
+    AccountsAlert = 0x6C,
 
     // host -> client
     /// The PC's monitors, sent after helloOK and after every switch:
@@ -62,6 +100,19 @@ public enum MessageType : byte
     /// [f32 nx][f32 ny][u8 visible]: where the PC's pointer is, normalized to the
     /// streamed display. Sent when it moves, at most once per video frame.
     CursorPos = 0x0A,
+    // Power tools, host -> client (see the client -> host block above).
+    /// {"version","actions":[...],"quickGrid":[...],"dirs":[...],"accounts":[...],"apps":[...]}
+    ActionCatalog = 0x50,
+    /// {"at","pc":{...},"disks":[...],"wsl":{...},"alerts":[...]}: full snapshot, sent when it changes.
+    StatusSnapshot = 0x51,
+    /// {"id","action","state","nonce"?,"summary"?,"lines"?,"result"?,"error"?}
+    ActionUpdate = 0x52,
+    /// {"at","wsl","claude":[...],"codex":[...]}: live sessions, sent when they change.
+    SessionList = 0x53,
+    /// {"display","width","height","scale","taskbar":{"edge","px","frac"}|null}:
+    /// the streamed monitor's taskbar, sent after every DisplayList, so the
+    /// phone's taskbar shelf fits it at any DPI scale.
+    DisplayInfo = 0x54,
 }
 
 public sealed class HostInfo
@@ -72,6 +123,11 @@ public sealed class HostInfo
     // v2 additions; optional on the Swift side, so v1 clients ignore them.
     [JsonPropertyName("os")] public string? Os { get; set; }
     [JsonPropertyName("protocolVersion")] public int? ProtocolVersion { get; set; }
+    /// Power tools the host offers, e.g. ["actions","status","sessions"]. Absent
+    /// on the Mac host, so the client hides the Control tab there.
+    [JsonPropertyName("features")] public List<string>? Features { get; set; }
+    /// "control" when this connection is the control channel (no video).
+    [JsonPropertyName("channel")] public string? Channel { get; set; }
 }
 
 public static class ProtocolConstants

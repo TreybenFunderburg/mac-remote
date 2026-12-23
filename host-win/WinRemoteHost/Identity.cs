@@ -44,13 +44,16 @@ sealed class Identity : IDisposable
         Pin = Auth.SpkiPin(Certificate);
     }
 
-    public static Identity LoadOrCreate(bool regenerate, Action<string> log)
+    /// `dir` (tests: --identity-dir) keeps a throwaway identity apart from the
+    /// real one, so a test's --write-pairing never exports the real key.
+    public static Identity LoadOrCreate(bool regenerate, Action<string> log, string? dir = null)
     {
-        if (!regenerate && File.Exists(FilePath))
+        string folder = dir ?? Dir, file = Path.Combine(folder, "identity.dat");
+        if (!regenerate && File.Exists(file))
         {
             try
             {
-                var blob = ProtectedData.Unprotect(File.ReadAllBytes(FilePath), Entropy, DataProtectionScope.CurrentUser);
+                var blob = ProtectedData.Unprotect(File.ReadAllBytes(file), Entropy, DataProtectionScope.CurrentUser);
                 int pfxLen = (int)BinaryPrimitives.ReadUInt32BigEndian(blob);
                 var pfx = blob.AsSpan(4, pfxLen).ToArray();
                 var key = blob.AsSpan(4 + pfxLen, 32).ToArray();
@@ -72,8 +75,8 @@ sealed class Identity : IDisposable
         BinaryPrimitives.WriteUInt32BigEndian(plain, (uint)pfxBytes.Length);
         pfxBytes.CopyTo(plain, 4);
         keyBytes.CopyTo(plain, 4 + pfxBytes.Length);
-        Directory.CreateDirectory(Dir);
-        File.WriteAllBytes(FilePath, ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser));
+        Directory.CreateDirectory(folder);
+        File.WriteAllBytes(file, ProtectedData.Protect(plain, Entropy, DataProtectionScope.CurrentUser));
         CryptographicOperations.ZeroMemory(plain);
         log("generated a new host identity (all previously paired devices must re-pair)");
         return new Identity(pfxBytes, keyBytes);

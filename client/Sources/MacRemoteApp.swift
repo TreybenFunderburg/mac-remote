@@ -21,13 +21,33 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if client.status.showsRemote {
-                RemoteView()
+            #if DEBUG
+            if Self.mockPitWall {
+                // `-pitwallMock YES`: the Pit Wall tabs on made-up data, no PC.
+                PitWallHost(mock: true)
             } else {
-                ConnectView()
+                live
             }
+            #else
+            live
+            #endif
         }
     }
+
+    /// A Windows host gets the Pit Wall; a Mac host keeps the original view.
+    @ViewBuilder private var live: some View {
+        if client.status.showsRemote {
+            if client.isWindowsHost { PitWallHost(mock: false) } else { RemoteView() }
+        } else {
+            ConnectView()
+        }
+    }
+
+    #if DEBUG
+    static var mockPitWall: Bool {
+        UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["pitwallMock"] != nil
+    }
+    #endif
 }
 
 // MARK: - Connect

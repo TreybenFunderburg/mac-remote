@@ -38,6 +38,15 @@ sealed class Server
     public bool AnnounceTextInput { get; init; }
     /// The helper's sign-in screen listener: type ASCII as real keys.
     public bool TypeAsciiAsKeys { get; init; }
+    /// Power tools (actions, status, sessions); null = none (the secure helper's listener).
+    public Power.PowerTools? Power { get; init; }
+
+    // Control channels (clientCaps bit 0): no video, no displacement, at most two.
+    const int MaxControlSessions = 2;
+    readonly List<Session> _controls = new();
+
+    /// The Accounts page's WSL helper (--accounts-helper), or null.
+    public AccountsBridge? Accounts { get; init; }
 
     // While the input desktop is a secure one, video and input go through the
     // helper instead of our own capture and SendInput (Windows lets neither a
@@ -238,9 +247,53 @@ sealed class Server
         return list;
     }
 
+    void WireAccounts()
+    {
+        var acc = Accounts;
+        if (acc is null) return;
+        acc.Outgoing += (type, payload) =>
+        {
+            // Every authenticated connection: the video session and the
+            // control channels (the phone's panels can run on either).
+            List<Session> targets;
+            lock (_gate)
+            {
+                targets = _controls.Where(c => c.Ready).ToList();
+                if (_active is { Ready: true } a) targets.Add(a);
+            }
+            foreach (var t in targets)
+                // Replies and alerts always; the page's data only while it is subscribed.
+                if (type is MessageType.AccountsReply or MessageType.AccountsAlert || t.AccountsSubscribed)
+                    t.Enqueue(type, payload);
+        };
+        acc.Start();
+    }
+
+    /// Accounts messages from an authenticated session (0x60-0x62): the video
+    /// session or a control channel.
+    internal void OnAccounts(Session s, MessageType type, byte[] payload)
+    {
+        bool known;
+        lock (_gate) known = ReferenceEquals(_active, s) || _controls.Contains(s);
+        if (!known || !s.Ready) return;
+        if (type == MessageType.AccountsSubscribe) s.AccountsSubscribed = payload.Length >= 1 && payload[0] == 1;
+        var acc = Accounts;
+        if (acc is null)
+        {
+            if (type != MessageType.AccountsSubscribe)
+                s.Enqueue(MessageType.AccountsReply, AccountsBridge.ErrorReply(null, null, "this PC has no accounts helper"));
+            else if (s.AccountsSubscribed)
+                s.Enqueue(MessageType.AccountsSnapshot, AccountsBridge.Unavailable("this PC has no accounts helper (host option --accounts-helper)"));
+            return;
+        }
+        acc.Handle(type, payload, s.Enqueue, s.Who);
+    }
+
     public async Task RunAsync(CancellationToken ct)
     {
         WireSecure();
+        if (Power is not null) Power.WindowFocused = FollowWindow;
+        WireAccounts();
         var addrs = new List<IPAddress> { IPAddress.Loopback };
         if (!_opt.LoopbackOnly)
         {
@@ -298,6 +351,7 @@ sealed class Server
         var ssl = new SslStream(tcp.GetStream(), leaveInnerStreamOpen: false);
         Session? session = null;
         byte[]? secureToken = null;
+        uint clientCaps = 0;
         try
         {
             // Pre-auth: TLS handshake plus hello within 5 s, frames of 1 KB or less.
@@ -324,6 +378,8 @@ sealed class Server
                 var hello = await Framing.ReadAsync(ssl, ProtocolConstants.MaxPreAuthFrame, pre.Token);
                 bool ok = hello is { type: MessageType.Hello } h && h.payload.Length >= 33 && h.payload[0] == 2 &&
                           CryptographicOperations.FixedTimeEquals(h.payload.AsSpan(1, 32), Auth.Response(_id.Key, nonce, _id.Pin));
+                if (ok && hello!.Value.payload.Length >= 37)
+                    clientCaps = BinaryPrimitives.ReadUInt32BigEndian(hello.Value.payload.AsSpan(33));
                 if (!ok)
                 {
                     RecordFailure(remote);
@@ -332,7 +388,7 @@ sealed class Server
                     return;
                 }
                 lock (_backoff) _backoff.Remove(remote);
-                if (helperNonce is not null)
+                if (helperNonce is not null && (clientCaps & ClientCaps.Control) == 0)
                 {
                     secureToken = await Secure!.VerifyAsync(nonce, hello!.Value.payload.AsMemory(1, 32));
                     _log(secureToken is null ? $"{who}: secure desktop unavailable for this session"
@@ -341,6 +397,15 @@ sealed class Server
             }
 
             var injector = new InputInjector(_opt.DryInput, _opt.ScrollFactor, _opt.PointerScale, _log) { Verbose = _opt.InputLog, TypeAsciiAsKeys = TypeAsciiAsKeys };
+            if ((clientCaps & ClientCaps.Control) != 0)
+            {
+                // Control channel: authenticated like any phone, but no video,
+                // no helper token, and the video session stays where it is.
+                session = new Session(ssl, tcp.Client, who + " (control)", injector, _log, _opt) { IsControl = true };
+                ActivateControl(session);
+                await session.RunAsync(this, ct);
+                return;
+            }
             session = new Session(ssl, tcp.Client, who, injector, _log, _opt) { SecureToken = secureToken };
             var sess = session;
             if (Secure is not null || SecureAttention is not null) injector.SecureAttention = () => SendSecureAttention(sess);
@@ -462,9 +527,47 @@ sealed class Server
         {
             DisplayWidth = w, DisplayHeight = h,
             HostName = Environment.MachineName, Os = "windows", ProtocolVersion = 2,
+            Features = Power?.Features, Channel = s.IsControl ? "control" : null,
         };
         s.Enqueue(MessageType.HelloOK, JsonSerializer.SerializeToUtf8Bytes(info));
-        _sentW = w; _sentH = h;
+        if (!s.IsControl) { _sentW = w; _sentH = h; }
+        // The action catalog follows the first helloOK, so the client knows the host by then.
+        if (Power is not null && !s.CatalogSent)
+        {
+            s.CatalogSent = true;
+            Power.Attach(s);
+        }
+    }
+
+    /// A control channel joins; a third one replaces the oldest.
+    void ActivateControl(Session s)
+    {
+        Session? oldest = null;
+        lock (_gate)
+        {
+            _controls.Add(s);
+            if (_controls.Count > MaxControlSessions) { oldest = _controls[0]; _controls.RemoveAt(0); }
+            s.Ready = true;
+            SendHelloOK(s, 0, 0);
+        }
+        oldest?.Close();
+        _log($"control channel connected ({s.Who}); {_controls.Count} open, video session {(_active is null ? "none" : "unchanged")}");
+    }
+
+    /// claude.focus brought a window forward: stream its monitor if a phone is watching another one.
+    void FollowWindow(IntPtr hwnd)
+    {
+        lock (_gate)
+        {
+            if (_active is not { } s || _streamer is null || _handedOff) return;
+            var mon = WinRemote.Power.PowerWin32.MonitorFromWindow(hwnd, WinRemote.Power.PowerWin32.MONITOR_DEFAULTTONEAREST);
+            var mi = new Win32.MONITORINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<Win32.MONITORINFO>() };
+            if (!Win32.GetMonitorInfo(mon, ref mi)) return;
+            var list = Displays.Enumerate();
+            int index = list.FindIndex(d => d.Rect.Left == mi.rcMonitor.Left && d.Rect.Top == mi.rcMonitor.Top);
+            if (index < 0 || list[index].DeviceName == _streamer.OutputName) return;
+            _ = Task.Run(() => SelectDisplay(s, index));
+        }
     }
 
     /// helloOK first, then the parameter sets, then a fresh keyframe. Video
@@ -528,7 +631,13 @@ sealed class Server
     void SendDisplayList(Session s)
     {
         if (_streamer is null) return;
-        try { s.Enqueue(MessageType.DisplayList, Displays.Payload(Displays.Enumerate(), _streamer.OutputName)); }
+        try
+        {
+            var list = Displays.Enumerate();
+            s.Enqueue(MessageType.DisplayList, Displays.Payload(list, _streamer.OutputName));
+            int index = list.FindIndex(d => d.DeviceName == _streamer.OutputName);
+            if (index >= 0) s.Enqueue(MessageType.DisplayInfo, Displays.InfoPayload(index, list[index].Rect));
+        }
         catch (Exception e) { _log($"listing monitors failed: {e.Message}"); }
     }
 
@@ -645,7 +754,13 @@ sealed class Server
             await Task.Delay(1000, ct);
             Session? s;
             int bps;
-            lock (_gate) { s = _active; bps = _handedOff ? _handoffBps : _streamer?.Bitrate ?? 0; }
+            List<Session> controls;
+            lock (_gate) { s = _active; bps = _handedOff ? _handoffBps : _streamer?.Bitrate ?? 0; controls = _controls.ToList(); }
+            foreach (var c in controls)
+            {
+                if (c.SilentMs > 10_000) { _log($"{c.Who}: no reply for {c.SilentMs / 1000} s; closing it"); c.Close(); }
+                else c.SendPing(0);
+            }
             if (s is null || !s.Ready) continue;
             if (s.SilentMs > 10_000)
             {
@@ -659,8 +774,14 @@ sealed class Server
 
     void Deactivate(Session s)
     {
+        Power?.Detach(s);
         lock (_gate)
         {
+            if (s.IsControl)
+            {
+                if (_controls.Remove(s)) _log($"control channel left ({s.Who})");
+                return;
+            }
             if (!ReferenceEquals(_active, s)) return;
             _active = null;
             if (_handedOff) { Secure?.StopStream(); _handedOff = false; }
@@ -722,9 +843,15 @@ sealed class Server
 
 /// One authenticated client: a bounded send queue drained by a writer task,
 /// and a reader that handles input and control messages.
-sealed class Session
+sealed class Session : Power.IPowerClient
 {
     public string Who { get; }
+    /// A control channel (clientCaps bit 0): actions, status, text and keys; no video.
+    public bool IsControl { get; init; }
+    /// The action catalog went out after this session's first helloOK.
+    public bool CatalogSent { get; set; }
+    public InputInjector Input => _input;
+    public void Send(MessageType type, byte[] payload) => Enqueue(type, payload);
     readonly SslStream _ssl;
     readonly Action<string> _log;
     readonly Server.Options _opt;
@@ -763,6 +890,8 @@ sealed class Session
 
     /// Set once helloOK is queued; video is withheld until then.
     public volatile bool Ready;
+    /// The phone's Accounts page is open (accountsSubscribe 1).
+    public volatile bool AccountsSubscribed;
 
     /// From the secure-desktop helper, if it confirmed this phone itself.
     public byte[]? SecureToken { get; init; }
@@ -903,15 +1032,23 @@ sealed class Session
                 switch (type)
                 {
                     case MessageType.MouseMove or MessageType.MouseDown or MessageType.MouseUp
+                        or MessageType.MouseMoveRel or MessageType.Scroll or MessageType.ScrollPhased when IsControl:
+                        break;   // a control channel has no picture to point at
+                    case MessageType.MouseMove or MessageType.MouseDown or MessageType.MouseUp
                         or MessageType.MouseMoveRel or MessageType.Scroll or MessageType.ScrollPhased
                         or MessageType.Key or MessageType.Text:
                         if (_server is null || !_server.RouteSecureInput(this, type, payload)) _input.Handle(type, payload);
+                        break;
+                    case MessageType.ActionRequest or MessageType.ActionInput or MessageType.StatusSubscribe:
+                        _server?.Power?.Handle(this, type, payload);
                         break;
                     case MessageType.SecureAttention:
                         _server?.SendSecureAttention(this);
                         break;
                     case MessageType.Pong:
                         OnPong(payload);
+                        break;
+                    case MessageType.SetQuality or MessageType.SetQuality2 or MessageType.SelectDisplay when IsControl:
                         break;
                     case MessageType.SetQuality when payload.Length >= 4:
                         _server?.ApplyQuality(this, payload[0] * 1_000_000, payload[1],
@@ -944,6 +1081,9 @@ sealed class Session
                         }
                     case MessageType.SelectDisplay when payload.Length >= 1:
                         _server?.SelectDisplay(this, payload[0]);
+                        break;
+                    case MessageType.AccountsSubscribe or MessageType.AccountsRequest or MessageType.AccountsSignInInput:
+                        _server?.OnAccounts(this, type, payload);
                         break;
                     // Unknown types are ignored.
                 }

@@ -7,39 +7,47 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		0FFAF37E5B2F8873CAF7A6E9 /* MacRemoteApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62439041E1963F43813EB974 /* MacRemoteApp.swift */; };
-		1020893B492CAB7F3AD046E2 /* H264Decoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 479FE49B5707AC77D59D475B /* H264Decoder.swift */; };
 		1511267ADA70A5429325C75D /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD4E124629BD5F8059DBDCD4 /* Protocol.swift */; };
-		271EA78F70D0BAC8DF38F71F /* TrackpadSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6A3C7AE7045F6B0D39C67F0 /* TrackpadSurface.swift */; };
-		2D12FDAB0E894980A770A78C /* RemoteClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49DBFB62982F7288B8C49EDC /* RemoteClient.swift */; };
-		35A31B2CD18DDDA10536D3F7 /* ScreenSurface.swift in Sources */ = {isa = PBXBuildFile; fileRef = E82FFEBDDAE0ABCB5DBE96D8 /* ScreenSurface.swift */; };
-		45393E1A699B13A24496DA4D /* RemoteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA162E449C6D143F7BE01C5A /* RemoteView.swift */; };
-		BD0DA5EE9BBE0B2129DA9A10 /* TrackpadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E538378538EEFC18B6A3A6BA /* TrackpadView.swift */; };
-		C5559771A544A10C6E09D576 /* LaptopMode.swift in Sources */ = {isa = PBXBuildFile; fileRef = 57D1B7CA5A62FCC0FD5E4F36 /* LaptopMode.swift */; };
-		7C1E5A2B9D4F6E8A0B3C5D71 /* WindowsHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1E5A2B9D4F6E8A0B3C5D72 /* WindowsHost.swift */; };
-		7C1E5A2B9D4F6E8A0B3C5D73 /* WindowsKeys.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1E5A2B9D4F6E8A0B3C5D74 /* WindowsKeys.swift */; };
-		7C1E5A2B9D4F6E8A0B3C5D77 /* Layouts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1E5A2B9D4F6E8A0B3C5D78 /* Layouts.swift */; };
-		7C1E5A2B9D4F6E8A0B3C5D75 /* Favorites.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C1E5A2B9D4F6E8A0B3C5D76 /* Favorites.swift */; };
-		7C1E5A2B9D4F6E8A0B3C5D79 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 7C1E5A2B9D4F6E8A0B3C5D7A /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MacRemoteTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		127B55D1FDE02A777802AC55 /* MacRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MacRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		479FE49B5707AC77D59D475B /* H264Decoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264Decoder.swift; sourceTree = "<group>"; };
-		49DBFB62982F7288B8C49EDC /* RemoteClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteClient.swift; sourceTree = "<group>"; };
-		57D1B7CA5A62FCC0FD5E4F36 /* LaptopMode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LaptopMode.swift; sourceTree = "<group>"; };
-		62439041E1963F43813EB974 /* MacRemoteApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacRemoteApp.swift; sourceTree = "<group>"; };
-		B6A3C7AE7045F6B0D39C67F0 /* TrackpadSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackpadSurface.swift; sourceTree = "<group>"; };
 		DD4E124629BD5F8059DBDCD4 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
-		E538378538EEFC18B6A3A6BA /* TrackpadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackpadView.swift; sourceTree = "<group>"; };
-		E82FFEBDDAE0ABCB5DBE96D8 /* ScreenSurface.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenSurface.swift; sourceTree = "<group>"; };
-		EA162E449C6D143F7BE01C5A /* RemoteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteView.swift; sourceTree = "<group>"; };
-		7C1E5A2B9D4F6E8A0B3C5D72 /* WindowsHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowsHost.swift; sourceTree = "<group>"; };
-		7C1E5A2B9D4F6E8A0B3C5D74 /* WindowsKeys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowsKeys.swift; sourceTree = "<group>"; };
-		7C1E5A2B9D4F6E8A0B3C5D78 /* Layouts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Layouts.swift; sourceTree = "<group>"; };
-		7C1E5A2B9D4F6E8A0B3C5D76 /* Favorites.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Favorites.swift; sourceTree = "<group>"; };
-		7C1E5A2B9D4F6E8A0B3C5D7A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXContainerItemProxy section */
+		9A1C0E5F2B7D4A6E8F0C1D02 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 45DBA50D26D3CCD5C2210937 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2EABD9CD80E34DA4289431DB;
+			remoteInfo = MacRemote;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXFileSystemSynchronizedRootGroup section */
+		E8A5904E4087A10E8B4AE706 /* Sources */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		9A1C0E5F2B7D4A6E8F0C1D03 /* Tests */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Tests;
+			sourceTree = "<group>";
+		};
+/* End PBXFileSystemSynchronizedRootGroup section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		9A1C0E5F2B7D4A6E8F0C1D04 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
 		858B64B0131DF4C4BFB6B7E7 /* mac-remote */ = {
@@ -63,6 +71,7 @@
 			isa = PBXGroup;
 			children = (
 				127B55D1FDE02A777802AC55 /* MacRemote.app */,
+				9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -72,28 +81,9 @@
 			children = (
 				858B64B0131DF4C4BFB6B7E7 /* mac-remote */,
 				E8A5904E4087A10E8B4AE706 /* Sources */,
+				9A1C0E5F2B7D4A6E8F0C1D03 /* Tests */,
 				A1539BBB6DF34C27D7C12054 /* Products */,
 			);
-			sourceTree = "<group>";
-		};
-		E8A5904E4087A10E8B4AE706 /* Sources */ = {
-			isa = PBXGroup;
-			children = (
-				479FE49B5707AC77D59D475B /* H264Decoder.swift */,
-				57D1B7CA5A62FCC0FD5E4F36 /* LaptopMode.swift */,
-				62439041E1963F43813EB974 /* MacRemoteApp.swift */,
-				49DBFB62982F7288B8C49EDC /* RemoteClient.swift */,
-				EA162E449C6D143F7BE01C5A /* RemoteView.swift */,
-				E82FFEBDDAE0ABCB5DBE96D8 /* ScreenSurface.swift */,
-				B6A3C7AE7045F6B0D39C67F0 /* TrackpadSurface.swift */,
-				E538378538EEFC18B6A3A6BA /* TrackpadView.swift */,
-				7C1E5A2B9D4F6E8A0B3C5D72 /* WindowsHost.swift */,
-				7C1E5A2B9D4F6E8A0B3C5D74 /* WindowsKeys.swift */,
-				7C1E5A2B9D4F6E8A0B3C5D78 /* Layouts.swift */,
-				7C1E5A2B9D4F6E8A0B3C5D76 /* Favorites.swift */,
-				7C1E5A2B9D4F6E8A0B3C5D7A /* Assets.xcassets */,
-			);
-			path = Sources;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -110,12 +100,38 @@
 			);
 			dependencies = (
 			);
+			fileSystemSynchronizedGroups = (
+				E8A5904E4087A10E8B4AE706 /* Sources */,
+			);
 			name = MacRemote;
 			packageProductDependencies = (
 			);
 			productName = MacRemote;
 			productReference = 127B55D1FDE02A777802AC55 /* MacRemote.app */;
 			productType = "com.apple.product-type.application";
+		};
+		9A1C0E5F2B7D4A6E8F0C1D05 /* MacRemoteTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 9A1C0E5F2B7D4A6E8F0C1D06 /* Build configuration list for PBXNativeTarget "MacRemoteTests" */;
+			buildPhases = (
+				9A1C0E5F2B7D4A6E8F0C1D07 /* Sources */,
+				9A1C0E5F2B7D4A6E8F0C1D04 /* Frameworks */,
+				9A1C0E5F2B7D4A6E8F0C1D08 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				9A1C0E5F2B7D4A6E8F0C1D09 /* PBXTargetDependency */,
+			);
+			fileSystemSynchronizedGroups = (
+				9A1C0E5F2B7D4A6E8F0C1D03 /* Tests */,
+			);
+			name = MacRemoteTests;
+			packageProductDependencies = (
+			);
+			productName = MacRemoteTests;
+			productReference = 9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
 		};
 /* End PBXNativeTarget section */
 
@@ -129,6 +145,9 @@
 					2EABD9CD80E34DA4289431DB = {
 						DevelopmentTeam = FYNU3A59XZ;
 						ProvisioningStyle = Automatic;
+					};
+					9A1C0E5F2B7D4A6E8F0C1D05 = {
+						TestTargetID = 2EABD9CD80E34DA4289431DB;
 					};
 				};
 			};
@@ -147,6 +166,7 @@
 			projectRoot = "";
 			targets = (
 				2EABD9CD80E34DA4289431DB /* MacRemote */,
+				9A1C0E5F2B7D4A6E8F0C1D05 /* MacRemoteTests */,
 			);
 		};
 /* End PBXProject section */
@@ -156,7 +176,13 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				7C1E5A2B9D4F6E8A0B3C5D79 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A1C0E5F2B7D4A6E8F0C1D08 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -167,29 +193,34 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				1020893B492CAB7F3AD046E2 /* H264Decoder.swift in Sources */,
-				C5559771A544A10C6E09D576 /* LaptopMode.swift in Sources */,
-				0FFAF37E5B2F8873CAF7A6E9 /* MacRemoteApp.swift in Sources */,
 				1511267ADA70A5429325C75D /* Protocol.swift in Sources */,
-				2D12FDAB0E894980A770A78C /* RemoteClient.swift in Sources */,
-				45393E1A699B13A24496DA4D /* RemoteView.swift in Sources */,
-				35A31B2CD18DDDA10536D3F7 /* ScreenSurface.swift in Sources */,
-				271EA78F70D0BAC8DF38F71F /* TrackpadSurface.swift in Sources */,
-				BD0DA5EE9BBE0B2129DA9A10 /* TrackpadView.swift in Sources */,
-				7C1E5A2B9D4F6E8A0B3C5D71 /* WindowsHost.swift in Sources */,
-				7C1E5A2B9D4F6E8A0B3C5D73 /* WindowsKeys.swift in Sources */,
-				7C1E5A2B9D4F6E8A0B3C5D77 /* Layouts.swift in Sources */,
-				7C1E5A2B9D4F6E8A0B3C5D75 /* Favorites.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		9A1C0E5F2B7D4A6E8F0C1D07 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
 
+/* Begin PBXTargetDependency section */
+		9A1C0E5F2B7D4A6E8F0C1D09 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2EABD9CD80E34DA4289431DB /* MacRemote */;
+			targetProxy = 9A1C0E5F2B7D4A6E8F0C1D02 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
 /* Begin XCBuildConfiguration section */
 		126A02E19167E7AFE9EDECEB /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIcon-Terminal AppIcon-Radar";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -258,7 +289,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -319,7 +350,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				IPHONEOS_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 1.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
@@ -334,7 +365,9 @@
 		E7C01623C73D3213165EA1D5 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES = "AppIcon-Terminal AppIcon-Radar";
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS = NO;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -348,6 +381,36 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
+		};
+		9A1C0E5F2B7D4A6E8F0C1D0A /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.cjmiller.macremote.client.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MacRemote.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MacRemote";
+			};
+			name = Debug;
+		};
+		9A1C0E5F2B7D4A6E8F0C1D0B /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				PRODUCT_BUNDLE_IDENTIFIER = com.cjmiller.macremote.client.tests;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MacRemote.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MacRemote";
+			};
+			name = Release;
 		};
 /* End XCBuildConfiguration section */
 
@@ -366,6 +429,15 @@
 			buildConfigurations = (
 				E7C01623C73D3213165EA1D5 /* Debug */,
 				126A02E19167E7AFE9EDECEB /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		9A1C0E5F2B7D4A6E8F0C1D06 /* Build configuration list for PBXNativeTarget "MacRemoteTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				9A1C0E5F2B7D4A6E8F0C1D0A /* Debug */,
+				9A1C0E5F2B7D4A6E8F0C1D0B /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

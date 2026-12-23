@@ -5,7 +5,7 @@
 // Usage:
 //   WinRemoteHost [--fps 30] [--mbps 6] [--max-width 1920] [--port 7788]
 //                 [--loopback-only] [--write-pairing <file> [--pair-host <name>]]
-//                 [--repair] [--constant-rate] [--dry-input] [--input-log] [--no-focus]
+//                 [--repair] [--identity-dir <dir>] [--constant-rate] [--dry-input] [--input-log] [--no-focus]
 //                 [--scroll-factor 2.0] [--pointer-scale 1.0] [--focus-selftest <pid>]
 //                 [--write-pairing-qr <file.png>] [--quit-on-stdin-eof]
 //                 [--test-all-keyframes] [--test-stall <after s>,<for s>]
@@ -19,6 +19,10 @@
 // --write-pairing writes the mrw2:// pairing link (it contains the key: keep
 // the file private and delete it once the device is paired).
 // --repair generates a new certificate and key, revoking every paired device.
+// --identity-dir <dir> uses (or makes) the certificate and key in <dir>
+// instead of %LOCALAPPDATA%\WinRemoteHost: for tests, so --write-pairing
+// never exports the real pairing key. A phone paired with it can't reach the
+// real host.
 // --quit-on-stdin-eof stops cleanly (held keys released) when standard input
 // closes: how WinRemoteTray stops it, and it also stops if the tray dies.
 //
@@ -27,6 +31,12 @@
 //   --provision-secure     install.ps1's elevated step: copy this user's identity
 //                          for the helper (SYSTEM and Administrators only)
 //   --no-secure            don't look for the helper
+// Power tools (PLAN-power-tools.md: actions, status, sessions over the
+// control channel or the video connection):
+//   --power-tools <file>   settings (default %LOCALAPPDATA%\WinRemoteHost\power-tools.json)
+//   --no-power-tools       offer no actions
+//   --dry-actions          log PC, power, WSL-mode/restart, app and kill actions instead of running them
+//   --audit-dir <dir>      audit log folder (default %LOCALAPPDATA%\WinRemoteHost\audit)
 // Tests only: --test-user (helper as this user, its own identity),
 //   --test-desktop <name> and --test-desktop-flip <s> (pretend the input desktop
 //   is <name>, then Default after <s> seconds), --secure-pipe <name>,
@@ -40,12 +50,15 @@ static void Log(string msg) => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {
 int fps = 30, mbps = 6, maxWidth = 1920, port = ProtocolConstants.DefaultPort;
 bool loopbackOnly = false, repair = false, constantRate = false, dryInput = false, inputLog = false, focus = true;
 double scrollFactor = 2.0, pointerScale = 1.0;
-string? pairingFile = null, pairHost = null, qrFile = null;
+string? pairingFile = null, pairHost = null, qrFile = null, identityDir = null;
 bool testAllKeyframes = false, quitOnStdinEof = false;
 double stallAfter = 0, stallFor = 0;
 bool secureHelper = false, provisionSecure = false, noSecure = false, testUser = false, secureTestPipe = false;
 string? testDesktop = null, securePipe = null;
+string? accountsHelper = null, accountsConfig = null, wslDistro = "Ubuntu";
 double testDesktopFlip = 0;
+string? powerToolsFile = null, auditDir = null;
+bool noPowerTools = false, dryActions = false;
 for (int i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -59,6 +72,7 @@ for (int i = 0; i < args.Length; i++)
         case "--write-pairing": pairingFile = Next(); break;
         case "--pair-host": pairHost = Next(); break;
         case "--repair": repair = true; break;
+        case "--identity-dir": identityDir = Next(); break;
         case "--constant-rate": constantRate = true; break;   // diagnostic: encode every interval even when idle
         case "--dry-input": dryInput = true; break;           // log the SendInput records instead of injecting
         case "--input-log": inputLog = true; break;           // log each injected event (never typed text)
@@ -77,6 +91,13 @@ for (int i = 0; i < args.Length; i++)
         case "--test-desktop-flip": testDesktopFlip = double.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
         case "--secure-pipe": securePipe = Next(); break;
         case "--secure-test-pipe": secureTestPipe = true; break;
+        case "--power-tools": powerToolsFile = Next(); break;
+        case "--no-power-tools": noPowerTools = true; break;
+        case "--dry-actions": dryActions = true; break;
+        case "--audit-dir": auditDir = Next(); break;
+        case "--accounts-helper": accountsHelper = Next(); break;   // Linux path of host-win/wsl/cwb-accounts
+        case "--accounts-config": accountsConfig = Next(); break;   // Linux path of the accounts config
+        case "--wsl-distro": wslDistro = Next(); break;
         case "--test-stall":
             {
                 var parts = Next().Split(',');
@@ -125,7 +146,8 @@ if (secureHelper)
     return rc;
 }
 
-using var id = Identity.LoadOrCreate(repair, Log);
+if (identityDir is not null && !noSecure) { Log("--identity-dir needs --no-secure (the secure-desktop helper only knows the real identity)"); return 64; }
+using var id = Identity.LoadOrCreate(repair, Log, identityDir);
 if (pairingFile is not null || qrFile is not null)
 {
     var host = pairHost ?? Environment.MachineName.ToLowerInvariant();
@@ -161,8 +183,21 @@ if (quitOnStdinEof)
 Log($"WinRemoteHost pid {Environment.ProcessId}");
 using var secure = noSecure ? null
     : new SecureLink(securePipe ?? SecureConstants.HelperPipe(SecureWin32.CurrentSessionId()), secureTestPipe, Log);
+WinRemote.Power.PowerTools? power = null;
+if (!noPowerTools)
+{
+    var cfg = WinRemote.Power.PowerConfig.Load(powerToolsFile ?? WinRemote.Power.PowerConfig.DefaultPath, Log);
+    if (cfg is not null)
+        power = new WinRemote.Power.PowerTools(cfg, id.Key,
+            new WinRemote.Power.PowerTools.Options(dryActions, auditDir ?? WinRemote.Power.AuditLog.DefaultDir), Log);
+}
+using var powerScope = power;
+using var accounts = accountsHelper is null ? null
+    : new AccountsBridge(new AccountsBridge.Options(wslDistro!, accountsHelper, accountsConfig), Log,
+        confirmKey: ConfirmProof.DeriveKey(id.Key))
+    { Audit = new WinRemote.Power.AuditLog(auditDir ?? WinRemote.Power.AuditLog.DefaultDir) };
 var server = new Server(id, new Server.Options(port, fps, mbps * 1_000_000, maxWidth, loopbackOnly, 30, constantRate,
-    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure };
+    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure, Power = power, Accounts = accounts };
 try { await server.RunAsync(cts.Token); }
 catch (OperationCanceledException) { }
 Log("stopped");

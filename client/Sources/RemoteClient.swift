@@ -66,6 +66,22 @@ final class RemoteClient: ObservableObject {
     /// when there is more than one.
     @Published var displays: [HostDisplay] = []
     @Published var currentDisplay = 0
+    /// Last `hostStatus` byte: 1 locked, 2 unlocked, 3 secure desktop,
+    /// 4 capture lost, 5 displays changed. nil until the host reports one.
+    @Published var hostStatus: UInt8?
+
+    /// Power-tools and accounts messages (0x40-0x6F) for LiveControlSource.
+    var onControlMessage: ((UInt8, Data) -> Void)?
+    /// The streamed monitor's taskbar and DPI scale (Windows host, 0x54).
+    @Published var displayInfo: DisplayInfoWire?
+
+    /// This PC's pairing key (Windows pairings only). Face ID proofs never use
+    /// it directly: they read the confirm key from its Face ID Keychain item
+    /// (ConfirmKeyStore), which this key only names and, once, fills.
+    var pairingKey: Data? {
+        guard case .windowsV2(let link) = profile else { return nil }
+        return link.key
+    }
 
     /// Where the PC's pointer is (normalized), from `cursorPos`; nil until the
     /// host reports it. Not @Published: it changes at the video frame rate.
@@ -160,6 +176,10 @@ final class RemoteClient: ObservableObject {
         disconnect()
         status = .connecting
         self.profile = profile
+        if case .windowsV2(let link) = profile {
+            // The Face ID Keychain item for this pairing (adding it needs no Face ID).
+            DispatchQueue.global(qos: .utility).async { ConfirmKeyStore.ensure(pairingKey: link.key) }
+        }
         target = endpoint
         fallbackTarget = fallback
         triedFallback = false
@@ -249,7 +269,9 @@ final class RemoteClient: ObservableObject {
         }
         connection?.cancel()
         generation += 1
-        status = .failed(error.map(Self.explain) ?? "Couldn't reach the host.")
+        var windows = false
+        if case .windowsV2 = profile { windows = true }
+        status = .failed(error.map { Self.explain($0, windows: windows) } ?? "Couldn't reach the host.")
     }
 
     private func markConnected() {
@@ -422,6 +444,8 @@ final class RemoteClient: ObservableObject {
         cursorFromHost = false
         displays = []
         currentDisplay = 0
+        displayInfo = nil
+        hostStatus = nil
         favoriteID = nil
         UIApplication.shared.isIdleTimerDisabled = false
         status = .idle
@@ -439,8 +463,15 @@ final class RemoteClient: ObservableObject {
                     self.sessionBytes += Int64(data.count)
                     self.rxWindowBytes += data.count
                     self.rxBuffer.append(data)
-                    for (type, payload) in Framing.drain(&self.rxBuffer) {
-                        self.handle(type, payload)
+                    for (raw, payload) in Framing.drainRaw(&self.rxBuffer) {
+                        if raw == MessageType.displayInfo.rawValue {
+                            self.displayInfo = PowerWire.decode(DisplayInfoWire.self, payload)
+                        } else if ControlWireID.isControl(raw) {
+                            self.onControlMessage?(raw, payload)
+                        } else if let type = MessageType(rawValue: raw) {
+                            self.handle(type, payload)
+                        }
+                        // Other unknown types are dropped, not fatal.
                     }
                 }
             }
@@ -480,6 +511,8 @@ final class RemoteClient: ObservableObject {
                 rttMs = Int(payload.u32(8) / 1000)
                 hostMbps = Double(payload.u32(12)) / 1_000_000
             }
+        case .hostStatus:
+            hostStatus = payload.u8(0)
         case .cursorPos:
             let p = CGPoint(x: CGFloat(payload.f32(0)), y: CGFloat(payload.f32(4)))
             cursor = p
@@ -543,6 +576,24 @@ final class RemoteClient: ObservableObject {
 
     /// For input helpers in other files (WindowsKeys.swift).
     func sendRaw(_ type: MessageType, _ payload: Data) { send(type, payload) }
+
+    /// A control-channel message by raw type (ControlWire.swift).
+    func sendRawType(_ type: UInt8, _ payload: Data) {
+        guard let conn = connection, conn.state == .ready else { return }
+        conn.send(content: Framing.encode(rawType: type, payload), completion: .idempotent)
+    }
+
+    /// Ctrl+Alt+Del through the host's secure-desktop service.
+    func sendSecureAttention() { send(.secureAttention) }
+
+    /// Reconnect now instead of waiting out the backoff (the reconnect card's
+    /// Retry now).
+    func retryNow() {
+        guard case .reconnecting = status, let target else { return }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        open(target)
+    }
 
     func sendMouseMove(nx: Float, ny: Float) {
         send(.mouseMove, Data.from(f32: nx) + Data.from(f32: ny))
@@ -651,14 +702,19 @@ final class RemoteClient: ObservableObject {
         return options
     }
 
-    private static func explain(_ error: NWError) -> String {
+    /// `windows`: the saved host is a Windows PC, so the hints name the PC
+    /// and its host, not the Mac.
+    static func explain(_ error: NWError, windows: Bool) -> String {
         switch error {
         case .tls:
-            return "Handshake failed — check the pairing code (or, for a PC, that the link is current)."
+            return windows ? "Handshake failed — pair again with a current link from the PC."
+                           : "Handshake failed — check the pairing code."
         case .posix(let code) where code == .ECONNREFUSED:
-            return "Connection refused — is MacRemote Host running?"
+            return windows ? "Connection refused — is WinRemoteHost running on the PC?"
+                           : "Connection refused — is MacRemote Host running?"
         case .posix(let code) where code == .ETIMEDOUT:
-            return "Timed out — is the Mac on this Wi-Fi network?"
+            return windows ? "Timed out — is the PC on and on the same network or tailnet?"
+                           : "Timed out — is the Mac on this Wi-Fi network?"
         default:
             return error.localizedDescription
         }

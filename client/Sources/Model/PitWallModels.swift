@@ -1,0 +1,428 @@
+import Foundation
+
+// Model types for the Wall, Sessions, Actions and Accounts tabs. They follow
+// spikes/sessions.md (the session registry on the PC) and PLAN-power-tools.md
+// sections 2-4. The wire shapes (0x40-0x5F power tools, 0x60-0x6F accounts)
+// live in shared/Protocol.swift; ControlWire.swift is the one place that maps
+// those messages onto these types.
+//
+// Every enum decodes unknown values softly (as `.unknown`), so a new status in
+// a CLI update shows up as "unknown" instead of hiding the session.
+
+enum AgentTool: String, Codable, CaseIterable, Identifiable {
+    case claude, codex
+    var id: String { rawValue }
+    var title: String { self == .claude ? "Claude" : "Codex" }
+    var symbol: String { self == .claude ? "asterisk" : "curlybraces" }
+}
+
+/// A session's status, from `<root>/sessions/<pid>.json` (spike section 2).
+enum SessionStatus: String, Codable {
+    /// A turn is running.
+    case busy
+    /// At the prompt.
+    case idle
+    /// At the prompt, but background shells are still running.
+    case shell
+    /// Blocked on you; see `AgentSession.waiting`.
+    case waiting
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = SessionStatus(rawValue: raw) ?? .unknown
+    }
+}
+
+/// What a waiting session is blocked on. The registry's `waitingFor` field is
+/// "permission prompt" or "input needed".
+enum WaitKind: String, Codable {
+    case permission = "permission prompt"
+    case input = "input needed"
+    case unknown
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = WaitKind(rawValue: raw) ?? .unknown
+    }
+
+    var phrase: String {
+        switch self {
+        case .permission: return "Wants to run"
+        case .input: return "Asked you a question"
+        case .unknown: return "Needs you"
+        }
+    }
+}
+
+/// The meaning of a prompt option. The spike found that option numbers are
+/// not fixed ("No" was option 4 in one test), so the phone sends the meaning
+/// and the host picks the digit after re-reading the live prompt.
+enum AnswerRole: String, Codable {
+    case yes, always, no, other
+
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AnswerRole(rawValue: raw) ?? .other
+    }
+}
+
+struct PromptOption: Codable, Hashable, Identifiable {
+    /// The option's number as Claude shows it ("1", "2", ...).
+    var number: Int
+    var label: String
+    var role: AnswerRole
+    var id: Int { number }
+}
+
+/// Read from the transcript: the last tool_use with no tool_result yet.
+struct WaitingPrompt: Codable, Hashable {
+    var kind: WaitKind
+    /// The tool waiting for approval ("Bash"), when known.
+    var tool: String?
+    /// Its command or main input ("npm test -- billing").
+    var command: String?
+    /// The question text, for `input needed`.
+    var question: String?
+    /// Claude's own options, in order. Empty when the host could not read them.
+    var options: [PromptOption]
+    var since: Date
+
+    /// One line for the island, the pit board and notifications.
+    var summary: String {
+        if let command, !command.isEmpty { return command }
+        if let question, !question.isEmpty { return question }
+        return kind.phrase
+    }
+
+    func option(_ role: AnswerRole) -> PromptOption? { options.first { $0.role == role } }
+}
+
+/// Whether the host can find this session's Windows Terminal tab. Tab titles
+/// are a glyph, a space, then the session name; names can repeat, and the
+/// host refuses to type into an ambiguous match (spike section 3).
+enum TabMatch: String, Codable {
+    case unique, ambiguous, none, tmux, unknown
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = TabMatch(rawValue: raw) ?? .unknown
+    }
+}
+
+struct AgentSession: Codable, Identifiable, Hashable {
+    /// The registry's `sessionId`.
+    var id: String
+    var name: String
+    var tool: AgentTool
+    /// Which account the session runs on (`AgentAccount.id`).
+    var accountId: String?
+    /// The current folder (not the one it started in).
+    var cwd: String?
+    var status: SessionStatus
+    var statusSince: Date?
+    var waiting: WaitingPrompt?
+    /// Last assistant line, at most 160 characters.
+    var lastLine: String?
+    var tab: TabMatch?
+    /// The host's handle for actions: "pid:procStart".
+    var ref: String? = nil
+    /// The registry's statusUpdatedAt (epoch ms), sent back with an answer so
+    /// the host refuses if the prompt changed.
+    var statusAt: Int64? = nil
+    /// The account label as the host names it ("Claude 2").
+    var accountLabel: String? = nil
+    var remoteControl: Bool? = nil
+
+    var isWaiting: Bool { status == .waiting }
+    var isBusy: Bool { status == .busy }
+    var isIdle: Bool { status == .idle || status == .shell }
+    /// The time the current wait started, else the status time.
+    var waitStart: Date? { waiting?.since ?? statusSince }
+}
+
+// MARK: - Accounts
+
+enum AccountState: String, Codable {
+    case ok, reauth, stale, pending, limit, signedOut, unknown
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AccountState(rawValue: raw) ?? .unknown
+    }
+}
+
+struct UsageWindow: Codable, Hashable, Identifiable {
+    /// "5h", "week", or a model's own window such as a weekly model cap.
+    var key: String
+    var label: String
+    /// 0...100 (can exceed 100 when maxed).
+    var pct: Double
+    var resetsAt: Date?
+    var id: String { key }
+}
+
+struct AgentAccount: Codable, Identifiable, Hashable {
+    var id: String
+    var tool: AgentTool
+    /// 1-based position in the host's list: drives the default label
+    /// "Claude 1" ... "Claude 11", "Codex 1" ... "Codex 3".
+    var index: Int
+    /// The label from the host config, if it set one. Never an email.
+    var label: String?
+    var state: AccountState
+    var plan: String?
+    var windows: [UsageWindow]
+    var sessionCount: Int
+    var waitingCount: Int?
+    var active: Bool
+    /// Someone else on the shared pool is using it right now.
+    var inUseByOther: Bool?
+    var checkedAt: Date?
+    /// The helper's own chip: active, free, maxed, inUse, needsSignIn, stale,
+    /// low, excluded (a newer value shows as is).
+    var chip: String? = nil
+    /// Why it can't take sessions now, in plain words.
+    var reason: String? = nil
+    /// The helper's pick for the next switch.
+    var best: Bool? = nil
+    /// When a maxed account has room again.
+    var backAt: Date? = nil
+    /// native, pool or codex.
+    var kind: String? = nil
+
+    var week: UsageWindow? { windows.first { $0.key == "week" } }
+    var fiveHour: UsageWindow? { windows.first { $0.key == "5h" } }
+    /// The highest blocking window: what "maxed" is measured against.
+    var peakPct: Double { windows.map(\.pct).max() ?? 0 }
+    var isMaxed: Bool { peakPct >= 100 || state == .limit }
+    var isSignedIn: Bool { state == .ok || state == .stale || state == .limit }
+}
+
+enum AutoSwitchMode: String, Codable, CaseIterable, Identifiable {
+    case ask, auto, off
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+}
+
+/// A switch of every session to another account (the helper's `switch`).
+struct SwitchPlan: Codable, Hashable {
+    struct Item: Codable, Hashable, Identifiable {
+        var sessionId: String
+        var name: String
+        /// The helper's state: queued, waiting-turn, waiting-background,
+        /// moving, moved, gone, still-busy, failed, skipped, cancelled.
+        var step: String
+        var note: String? = nil
+        var id: String { sessionId }
+
+        /// Still waiting for a busy turn or background task: "Move anyway" can cut it.
+        var canForce: Bool { ["waiting-turn", "waiting-background", "still-busy", "queued"].contains(step) }
+        var isFinished: Bool { ["moved", "gone", "failed", "skipped", "cancelled"].contains(step) }
+        var phrase: String {
+            switch step {
+            case "queued": return "Waiting its turn"
+            case "waiting-turn": return "Busy · moves after this turn"
+            case "waiting-background": return "Background task running"
+            case "moving": return "Moving now"
+            case "moved": return "Moved"
+            case "gone": return "Ended before it moved"
+            case "still-busy": return "Still busy · left in place"
+            case "failed": return "Failed · put back"
+            case "skipped": return "Skipped"
+            case "cancelled": return "Cancelled"
+            default: return step
+            }
+        }
+    }
+    var tool: AgentTool
+    var fromAccountId: String
+    var toAccountId: String
+    var items: [Item]
+    /// true while sessions are still moving.
+    var running: Bool
+    var toLabel: String? = nil
+    /// planning, running, done, partial, cancelled, failed
+    var state: String? = nil
+
+    var doneCount: Int { items.filter { $0.step == "moved" || $0.step == "done" }.count }
+    var finishedCount: Int { items.filter(\.isFinished).count }
+}
+
+/// One-time sign-in run on the PC. Claude: a URL to open and maybe a code
+/// to paste back. Codex: a device code to type on the provider's page.
+/// Tokens never leave the PC; only the code and URL do.
+struct SignInFlow: Codable, Hashable {
+    var accountId: String
+    var url: String?
+    var code: String?
+    var expiresAt: Date?
+    /// starting, code, done, failed, cancelled.
+    var state: String
+    var message: String?
+    var signInId: String? = nil
+    var tool: AgentTool? = nil
+    /// Claude: the page shows a code to paste back here.
+    var needsInput: Bool? = nil
+    var label: String? = nil
+
+    var isOpen: Bool { state == "starting" || state == "code" || state == "waiting" }
+}
+
+/// Per-tool settings and facts from the accounts snapshot.
+struct AccountsMeta: Hashable {
+    var autoSwitch: AutoSwitchMode = .ask
+    /// Switch when the active account reaches this (50-100).
+    var threshold: Double = 100
+    /// Warn (and pick the target) from here.
+    var preArm: Double = 95
+    /// The account a switch would move to now.
+    var next: String?
+    var nextBack: (account: String, label: String, at: Date?)?
+    var usageError: String?
+    var usageAt: Date?
+    var attention: Int = 0
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.autoSwitch == b.autoSwitch && a.threshold == b.threshold && a.preArm == b.preArm && a.next == b.next
+            && a.nextBack?.account == b.nextBack?.account && a.usageError == b.usageError && a.attention == b.attention
+    }
+    func hash(into h: inout Hasher) { h.combine(threshold); h.combine(next) }
+}
+
+/// The helper proposes a switch (Ask mode).
+struct SwitchSuggestion: Hashable {
+    var tool: AgentTool
+    var fromLabel: String
+    var to: String
+    var toLabel: String
+    var pct: Double?
+    var sessions: Int
+}
+
+// MARK: - PC status
+
+enum HealthLevel: String, Codable {
+    case ok, warn, bad, unknown
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = HealthLevel(rawValue: raw) ?? .unknown
+    }
+}
+
+struct DiskStatus: Codable, Hashable, Identifiable {
+    var id: String
+    var label: String
+    var freeGiB: Double
+    var totalGiB: Double
+    /// The machine-wide floor: 25 GiB on both the Linux disk and M:.
+    static let floorGiB: Double = 25
+    var level: HealthLevel { freeGiB < Self.floorGiB ? .bad : (freeGiB < 50 ? .warn : .ok) }
+}
+
+struct ServiceStatus: Codable, Hashable, Identifiable {
+    var id: String
+    var label: String
+    var level: HealthLevel
+    var detail: String
+}
+
+enum WSLMode: String, Codable { case night, game, unknown
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = WSLMode(rawValue: raw) ?? .unknown
+    }
+}
+
+/// `statusSnapshot` (PLAN-power-tools section 2). Every field is optional so a
+/// partial snapshot still renders.
+struct PCStatus: Codable, Hashable {
+    var name: String
+    /// "awake", "locked", "secure", "signedOut".
+    var desktop: String?
+    var uptimeSec: Double?
+    var cpuPct: Double?
+    var cpuModel: String?
+    var gpuPct: Double?
+    var gpuModel: String?
+    var gpuTempC: Double?
+    var ramUsedGB: Double?
+    var ramTotalGB: Double?
+    var disks: [DiskStatus]?
+    var wslMemUsedGB: Double?
+    var wslMemTotalGB: Double?
+    var wslMode: WSLMode?
+    var services: [ServiceStatus]?
+    var alerts: [String]?
+    /// "direct" or "relay" (Tailscale path to this device).
+    var path: String?
+}
+
+// MARK: - Actions
+
+enum ActionRisk: String, Codable {
+    /// One tap.
+    case low
+    /// Slide to confirm.
+    case medium
+    /// Slide plus Face ID.
+    case high
+    init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = ActionRisk(rawValue: raw) ?? .high
+    }
+
+    var chip: String {
+        switch self {
+        case .low: return "One tap"
+        case .medium: return "Slide"
+        case .high: return "Face ID"
+        }
+    }
+}
+
+/// One verb from the host's action catalog. Never a free command.
+struct ActionItem: Hashable, Identifiable {
+    var id: String
+    var label: String
+    var subtitle: String?
+    /// "start", "accounts", "send", "pc", "power".
+    var group: String
+    var risk: ActionRisk
+    var symbol: String?
+    /// What happens and what you lose, said before a risky action.
+    var consequence: String?
+    /// Shut down also needs the word typed.
+    var typedConfirm: String?
+    /// The host's parameters; required ones the phone can't fill by itself
+    /// open a form first.
+    var params: [PowerParam] = []
+}
+
+struct ActionResult: Hashable {
+    var actionId: String
+    var requestId: String
+    /// "accepted", "needsConfirm", "progress", "done", "failed".
+    var state: String
+    var message: String?
+    /// Output lines (proc.top, audit.tail, claude.recent ...).
+    var lines: [String] = []
+}
+
+extension ActionResult: Identifiable { var id: String { requestId } }
+
+/// The host wants the Face ID proof for a request (high-risk action or
+/// accounts "Move anyway").
+struct PendingConfirm: Identifiable, Hashable {
+    enum Kind: Hashable { case action, forceMove }
+    var requestId: String
+    var kind: Kind
+    var title: String
+    var summary: String?
+    var nonce: String
+    var id: String { requestId }
+}
+
+/// Last lines of a session's transcript (the helper tails the last 64 KB).
+struct TranscriptTail: Codable, Hashable {
+    var sessionId: String
+    var lines: [String]
+}

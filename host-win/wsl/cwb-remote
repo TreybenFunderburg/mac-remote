@@ -1,0 +1,1206 @@
+#!/usr/bin/env python3
+"""cwb-remote: the WSL side of WinRemoteHost's power tools (Python 3 stdlib only).
+
+Modes
+  serve          JSON lines on stdin/stdout, one request per line:
+                   {"id": 1, "verb": "sessions.list", "args": {...}}
+                 answered by
+                   {"id": 1, "ok": true, "result": {...}}  or  {"id": 1, "ok": false, "error": "..."}
+                 Only the fixed verbs in VERBS exist. There is no shell and no
+                 command passthrough; every argument is checked here again,
+                 even though the Windows host checked it first.
+  launch <b64>   Run Claude in this terminal (a Windows Terminal tab the host
+                 opened). <b64> is base64 of a JSON object (name, dir, root,
+                 resume, prompt, tmux, slice, args, shellAfter). Base64 keeps
+                 free text away from wt.exe's command-line parsing.
+  shell <b64>    A plain login shell in the given directory.
+
+Secrets: session records carry a peerToken and sit next to *.key files. This
+helper drops the token, never opens a .key file, and never reads
+.credentials.json, auth.json or any token.
+"""
+
+import base64
+import fcntl
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+VERSION = 1
+HOME = os.path.expanduser("~")
+UID = os.getuid()
+TAIL_BYTES = 64 * 1024
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._ -]{0,39}$")  # no leading "-" or space
+PANE_RE = re.compile(r"%(\d+)$")
+OPTION_RE = re.compile(r"^\s*(?:[❯>]\s*)?(\d)\.\s+(.*\S)\s*$")
+# Extra Claude arguments the host's config may add (never from the phone).
+ALLOWED_EXTRA = {"--model", "--permission-mode", "--setting-sources", "--remote-control",
+                 "--dangerously-skip-permissions", "--add-dir"}
+
+# The accounts helper (cwb-accounts) holds <stateDir>/session-locks/<sid>.lock
+# while it moves a conversation to another account. A Resume must not start a
+# second writer in that gap (see resume_guard).
+ACCOUNTS_CONFIG = "~/.config/cwb-remote/accounts.json"
+ACCOUNTS_STATE = "~/.local/state/cwb-remote"
+
+CONFIG = {
+    "claudeRoots": [{"label": "Claude 1", "dir": "~/.claude"}],
+    "poolProfiles": True,
+    "poolLabels": {},
+    "codexHomes": [{"label": "Codex 1", "dir": "~/.codex"}],
+    "dirRoots": ["~"],
+    "macHost": "",
+}
+
+
+def expand(p):
+    return os.path.realpath(os.path.expanduser(p))
+
+
+def under(path, roots):
+    for r in roots:
+        r = expand(r)
+        if path == r or path.startswith(r.rstrip("/") + "/"):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------- liveness
+
+def proc_start(pid):
+    """Field 22 of /proc/<pid>/stat (start time in clock ticks), or None."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            s = f.read()
+        return s[s.rindex(")") + 2:].split()[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_uid(pid):
+    try:
+        return os.stat(f"/proc/{int(pid)}").st_uid
+    except (OSError, ValueError):
+        return None
+
+
+def proc_environ(pid):
+    try:
+        with open(f"/proc/{int(pid)}/environ", "rb") as f:
+            raw = f.read()
+    except (OSError, ValueError):
+        return {}
+    env = {}
+    for item in raw.split(b"\0"):
+        k, sep, v = item.partition(b"=")
+        if sep and k in (b"CLAUDE_CONFIG_DIR", b"TMUX", b"CODEX_HOME"):
+            env[k.decode()] = v.decode(errors="replace")
+    return env
+
+
+def proc_cmdline(pid):
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except (OSError, ValueError):
+        return []
+
+
+def proc_comm(pid):
+    try:
+        with open(f"/proc/{int(pid)}/comm") as f:
+            return f.read().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def is_claude(pid):
+    if proc_comm(pid) == "claude":
+        return True
+    cmd = proc_cmdline(pid)
+    return any(os.path.basename(a) == "claude" for a in cmd[:2])
+
+
+# ---------------------------------------------------------------- resume guard
+
+def accounts_state_dir():
+    """The accounts helper's stateDir from its config, or the default."""
+    d = None
+    try:
+        with open(os.path.expanduser(ACCOUNTS_CONFIG)) as f:
+            d = json.load(f).get("stateDir")
+    except (OSError, ValueError, AttributeError):
+        pass
+    return os.path.abspath(os.path.expanduser(d if isinstance(d, str) and d else ACCOUNTS_STATE))
+
+
+def own_pids():
+    out = []
+    for name in os.listdir("/proc"):
+        if name.isdigit() and proc_uid(int(name)) == UID:
+            out.append(int(name))
+    return out
+
+
+def my_ancestors():
+    """This process and its parents (their command lines carry the spec, not the id)."""
+    out, pid = set(), os.getpid()
+    while pid > 1 and pid not in out:
+        out.add(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                s = f.read()
+            pid = int(s[s.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def resume_lock(sid):
+    """Take the accounts helper's lock for this conversation (non-blocking).
+    Returns the open fd; raises Refused while a move holds it."""
+    path = os.path.join(accounts_state_dir(), "session-locks", sid + ".lock")
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise Refused("an account move of this session is running; try again when it is done")
+    return fd
+
+
+def resume_blocker(sid):
+    """Why starting `sid` now would make a second writer on its transcript, or None."""
+    for _, _, rec in live_records():
+        if rec.get("sessionId") == sid:
+            return "that session is already running"
+    mine = my_ancestors()
+    launch_dir = os.path.join(accounts_state_dir(), "launch") + os.sep
+    tail = "/" + sid + ".jsonl"
+    for pid in own_pids():
+        if pid in mine:
+            continue
+        argv = proc_cmdline(pid)
+        if any(sid in a for a in argv):
+            return f"pid {pid} is starting or running that session"
+        for a in argv[1:3]:
+            if a.startswith(launch_dir) and a.endswith(".sh"):
+                try:
+                    with open(a, encoding="utf-8", errors="replace") as f:
+                        if sid in f.read():
+                            return f"pid {pid} is starting that session"
+                except OSError:
+                    pass
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                if os.readlink(f"/proc/{pid}/fd/{fd}").endswith(tail):
+                    return f"pid {pid} has that session's transcript open"
+            except OSError:
+                pass
+    return None
+
+
+def resume_guard(sid):
+    """Refuse a Resume that would be a second writer: a move of this
+    conversation holds the accounts lock, or a process already has it. The
+    lock is held only while checking, so a later move can still take it."""
+    fd = resume_lock(sid)
+    try:
+        why = resume_blocker(sid)
+        if why:
+            raise Refused(why)
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def no_shell_escape(text, newlines=False):
+    """A line that starts with "!" runs as a shell command in Claude's input
+    box (bash mode). The phone types text, never commands. Control
+    characters are refused too: Ctrl+A ("x\\x01!") would move the cursor to
+    the start of the line and type the "!" there, and Esc starts key
+    sequences. A first prompt (argv, never typed) may have line breaks."""
+    for ch in text:
+        o = ord(ch)
+        if (o < 0x20 and not (newlines and ch == "\n")) or 0x7F <= o <= 0x9F:
+            raise Refused("only plain text is sent (no control characters); not sent")
+    if text.lstrip().startswith("!"):
+        raise Refused('a line that starts with "!" would run a shell command; not sent')
+    return text
+
+
+# ---------------------------------------------------------------- roots
+
+def claude_roots():
+    """[(label, realpath)] for every configured native root and pool profile."""
+    roots = []
+    seen = set()
+    for r in CONFIG.get("claudeRoots", []):
+        d = expand(r.get("dir", ""))
+        if d in seen or not os.path.isdir(d) or not under(d, [HOME]):
+            continue
+        seen.add(d)
+        roots.append((str(r.get("label") or os.path.basename(d))[:40], d))
+    if CONFIG.get("poolProfiles"):
+        labels = CONFIG.get("poolLabels") or {}
+        base = os.path.join(HOME, ".config/claude-pool/profiles")
+        n = 0
+        for d in sorted(glob.glob(os.path.join(base, "*"))):
+            if not os.path.isdir(d):
+                continue
+            n += 1
+            d = os.path.realpath(d)
+            if d in seen:
+                continue
+            seen.add(d)
+            # Profile folder names contain account emails: never output them.
+            label = labels.get(os.path.basename(d)) or f"Pool {n}"
+            roots.append((str(label)[:40], d))
+    return roots
+
+
+def root_for_dir(d):
+    d = expand(d)
+    for label, path in claude_roots():
+        if path == d:
+            return label, path
+    return None
+
+
+# ---------------------------------------------------------------- transcripts
+
+def find_transcript(root, sid):
+    if not UUID_RE.match(sid or ""):
+        return None
+    hits = glob.glob(os.path.join(root, "projects", "*", sid + ".jsonl"))
+    return hits[0] if hits else None
+
+
+def tail_entries(path, nbytes=TAIL_BYTES):
+    """Parsed JSON lines from the end of a transcript. Some entries (request
+    blobs) are large, so if 64 KB holds no assistant/user entry, read 1 MB."""
+    out = _tail(path, nbytes)
+    if nbytes < 1024 * 1024 and not any(e.get("type") in ("assistant", "user") for e in out):
+        out = _tail(path, 1024 * 1024)
+    return out
+
+
+def _tail(path, nbytes):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - nbytes))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.split(b"\n")
+    if size > nbytes:
+        lines = lines[1:]  # first line is probably cut
+    out = []
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            out.append(json.loads(ln))
+        except ValueError:
+            continue
+    return out
+
+
+def short(text, n):
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def content_items(entry):
+    msg = entry.get("message") or {}
+    c = msg.get("content")
+    if isinstance(c, str):
+        return [{"type": "text", "text": c}]
+    return c if isinstance(c, list) else []
+
+
+def transcript_summary(path):
+    """Last visible line and the pending tool call (tool_use with no result)."""
+    entries = tail_entries(path)
+    last = None
+    results = set()
+    pending = None
+    for e in entries:
+        if e.get("type") not in ("assistant", "user"):
+            continue
+        for it in content_items(e):
+            if not isinstance(it, dict):
+                continue
+            if it.get("type") == "tool_result":
+                results.add(it.get("tool_use_id"))
+    for e in reversed(entries):
+        t = e.get("type")
+        if t not in ("assistant", "user"):
+            continue
+        items = [i for i in content_items(e) if isinstance(i, dict)]
+        if last is None:
+            for it in items:
+                if it.get("type") == "text" and str(it.get("text", "")).strip():
+                    last = {"role": t, "text": short(it["text"], 160)}
+                    break
+                if it.get("type") == "tool_use":
+                    last = {"role": t, "text": short("[" + str(it.get("name", "tool")) + "]", 160)}
+                    break
+        if pending is None and t == "assistant":
+            for it in items:
+                if it.get("type") == "tool_use" and it.get("id") not in results:
+                    pending = pending_info(it)
+        if last is not None and pending is not None:
+            break
+    return last, pending
+
+
+def pending_info(tool_use):
+    name = str(tool_use.get("name", ""))
+    inp = tool_use.get("input") or {}
+    info = {"tool": name[:60]}
+    if name == "AskUserQuestion" and isinstance(inp, dict):
+        qs = inp.get("questions") or []
+        info["questionCount"] = len(qs)
+        if qs and isinstance(qs[0], dict):
+            q = qs[0]
+            info["question"] = short(q.get("question", ""), 200)
+            opts = q.get("options") or []
+            info["options"] = [short(o.get("label", o) if isinstance(o, dict) else o, 60) for o in opts][:9]
+    else:
+        if isinstance(inp, dict):
+            for key in ("command", "file_path", "path", "url", "pattern", "description", "prompt"):
+                if key in inp:
+                    info["preview"] = short(inp[key], 200)
+                    break
+            else:
+                info["preview"] = short(json.dumps(inp)[:400], 200)
+    return info
+
+
+# ---------------------------------------------------------------- sessions
+
+KEEP = ("pid", "procStart", "sessionId", "cwd", "name", "status", "statusUpdatedAt",
+        "waitingFor", "startedAt", "kind", "version")
+STATUSES = {"busy", "idle", "shell", "waiting"}
+
+
+def read_record(path):
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    rec.pop("peerToken", None)
+    return rec
+
+
+def live_records():
+    """[(label, root, record)] for records whose pid is alive with the same start time."""
+    out = []
+    for label, root in claude_roots():
+        for path in glob.glob(os.path.join(root, "sessions", "*.json")):
+            rec = read_record(path)
+            if not rec:
+                continue
+            pid = rec.get("pid")
+            if not isinstance(pid, int) or pid <= 1:
+                continue
+            if proc_start(pid) != str(rec.get("procStart")):
+                continue
+            out.append((label, root, rec))
+    return out
+
+
+def find_live(pid, proc_start_value):
+    for label, root, rec in live_records():
+        if rec.get("pid") == pid and str(rec.get("procStart")) == str(proc_start_value):
+            return label, root, rec
+    return None
+
+
+def session_view(label, root, rec, with_transcript=True):
+    v = {k: rec.get(k) for k in KEEP}
+    v["ref"] = f"{rec.get('pid')}:{rec.get('procStart')}"
+    v["account"] = label
+    st = rec.get("status")
+    v["status"] = st if st in STATUSES else "unknown"
+    v["name"] = str(rec.get("name") or "")[:80]
+    v["remoteControl"] = bool(rec.get("bridgeSessionId"))
+    v["tmux"] = bool(rec.get("tmux")) and tmux_target(rec) is not None
+    if with_transcript:
+        tr = find_transcript(root, str(rec.get("sessionId") or ""))
+        if tr:
+            last, pending = transcript_summary(tr)
+            v["lastLine"] = last
+            if v["status"] == "waiting":
+                v["pending"] = pending
+    if v["status"] == "waiting" and v["tmux"]:
+        try:
+            scr = screen_prompt(*tmux_target(rec))
+        except (OSError, subprocess.SubprocessError):
+            scr = None
+        if scr and scr["options"]:
+            p = dict(v.get("pending") or {})
+            p["choices"] = [{"n": n, "label": short(lab, 80)} for n, lab in sorted(scr["options"].items())]
+            if rec.get("waitingFor") == "input needed" and not p.get("question"):
+                p["question"] = scr["question"]
+            v["pending"] = p
+    return v
+
+
+def codex_sessions():
+    out = []
+    homes = [(h.get("label", "Codex"), expand(h.get("dir", ""))) for h in CONFIG.get("codexHomes", [])]
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        if proc_uid(pid) != UID:
+            continue
+        cmd = proc_cmdline(pid)
+        if not cmd:
+            continue
+        exe = os.path.basename(cmd[0])
+        if exe != "codex" and not (len(cmd) > 1 and os.path.basename(cmd[1]) == "codex"):
+            continue
+        rollout = None
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if re.search(r"/sessions/\d{4}/\d{2}/\d{2}/rollout-.*\.jsonl$", target):
+                    rollout = target
+                    break
+        except OSError:
+            continue
+        env = proc_environ(pid)
+        home = expand(env.get("CODEX_HOME", "~/.codex"))
+        label = next((lab for lab, p in homes if p == home), os.path.basename(home))
+        item = {"pid": pid, "procStart": proc_start(pid), "account": label, "status": "unknown"}
+        item["ref"] = f"{pid}:{item['procStart']}"
+        if rollout:
+            item.update(codex_rollout_state(rollout))
+        out.append(item)
+    return out
+
+
+def codex_rollout_state(path):
+    state = {"status": "unknown"}
+    for e in reversed(tail_entries(path)):
+        if e.get("type") == "event_msg":
+            t = (e.get("payload") or {}).get("type")
+            if t == "task_started":
+                state["status"] = "busy"
+                break
+            if t == "task_complete":
+                state["status"] = "idle"
+                break
+    try:
+        with open(path) as f:
+            meta = json.loads(f.readline())
+        p = meta.get("payload") or {}
+        state["sessionId"] = p.get("id")
+        state["cwd"] = p.get("cwd")
+    except (OSError, ValueError):
+        pass
+    return state
+
+
+# ---------------------------------------------------------------- tmux
+
+def tmux_target(rec):
+    """(socket path, pane) for a session started inside tmux, else None."""
+    t = rec.get("tmux")
+    if not isinstance(t, str):
+        return None
+    m = PANE_RE.search(t)
+    if not m:
+        return None
+    env = proc_environ(rec.get("pid"))
+    sock = env.get("TMUX", "").split(",")[0]
+    if not sock or not sock.startswith(f"/tmp/tmux-{UID}/") or ".." in sock:
+        return None
+    return sock, "%" + m.group(1)
+
+
+def tmux(sock, *args):
+    return subprocess.run(["tmux", "-S", sock, *args], capture_output=True, text=True, timeout=5)
+
+
+def screen_prompt(sock, pane):
+    """The numbered options on the pane's screen, and the line above them."""
+    r = tmux(sock, "capture-pane", "-p", "-t", pane)
+    lines = r.stdout.splitlines()[-40:]
+    opts, first = {}, None
+    for i, line in enumerate(lines):
+        m = OPTION_RE.match(line)
+        if m:
+            opts[int(m.group(1))] = m.group(2)
+            if first is None:
+                first = i
+    question = None
+    if first is not None:
+        for line in reversed(lines[:first]):
+            t = line.strip(" \t│┃|╭╮╰╯─")
+            if t:
+                question = short(t, 200)
+                break
+    return {"options": opts, "question": question}
+
+
+def screen_options(sock, pane):
+    return screen_prompt(sock, pane)["options"]
+
+
+TYPE_OWN_RE = re.compile(r"type something", re.I)
+
+
+# ---------------------------------------------------------------- verbs
+
+class Refused(Exception):
+    pass
+
+
+def need_int(args, key, lo=None, hi=None):
+    v = args.get(key)
+    if not isinstance(v, int) or isinstance(v, bool):
+        raise Refused(f"{key} must be an integer")
+    if (lo is not None and v < lo) or (hi is not None and v > hi):
+        raise Refused(f"{key} out of range")
+    return v
+
+
+def need_str(args, key, maxlen=200, pattern=None, optional=False):
+    v = args.get(key)
+    if v is None and optional:
+        return None
+    if not isinstance(v, str) or not v or len(v) > maxlen:
+        raise Refused(f"{key} must be a string of 1..{maxlen} characters")
+    if pattern and not re.match(pattern, v):
+        raise Refused(f"{key} has characters that are not allowed")
+    return v
+
+
+def v_ping(args):
+    return {"version": VERSION, "pid": os.getpid()}
+
+
+def v_configure(args):
+    for key in ("claudeRoots", "codexHomes"):
+        if key in args:
+            items = args[key]
+            if not isinstance(items, list):
+                raise Refused(f"{key} must be a list")
+            clean = []
+            for it in items[:32]:
+                if isinstance(it, dict) and isinstance(it.get("dir"), str):
+                    d = expand(it["dir"])
+                    if not under(d, [HOME]):
+                        raise Refused(f"{key}: {it['dir']} is not under the home folder")
+                    clean.append({"label": str(it.get("label", ""))[:40], "dir": d})
+            CONFIG[key] = clean
+    if "poolProfiles" in args:
+        CONFIG["poolProfiles"] = bool(args["poolProfiles"])
+    if isinstance(args.get("poolLabels"), dict):
+        CONFIG["poolLabels"] = {str(k): str(v)[:40] for k, v in args["poolLabels"].items()}
+    if isinstance(args.get("dirRoots"), list):
+        CONFIG["dirRoots"] = [str(r) for r in args["dirRoots"][:32]]
+    # An ssh alias, never an ssh option ("-o..."): no leading "-".
+    if isinstance(args.get("macHost"), str) and re.match(r"^(?:[A-Za-z0-9._][A-Za-z0-9._-]{0,63})?$", args["macHost"]):
+        CONFIG["macHost"] = args["macHost"]
+    return {"roots": [lab for lab, _ in claude_roots()], "codexHomes": [h["label"] for h in CONFIG["codexHomes"]]}
+
+
+def v_sessions_list(args):
+    claude = [session_view(lab, root, rec) for lab, root, rec in live_records()]
+    claude.sort(key=lambda s: (s["status"] != "waiting", str(s.get("name") or "").lower()))
+    return {"claude": claude, "codex": codex_sessions(), "at": int(time.time() * 1000)}
+
+
+def v_sessions_recent(args):
+    limit = args.get("limit", 30)
+    limit = limit if isinstance(limit, int) and 1 <= limit <= 200 else 30
+    want = args.get("account")
+    live = {str(rec.get("sessionId")) for _, _, rec in live_records()}
+    items = []
+    for label, root in claude_roots():
+        if want and want != label:
+            continue
+        for path in glob.glob(os.path.join(root, "projects", "*", "*.jsonl")):
+            sid = os.path.basename(path)[:-6]
+            if not UUID_RE.match(sid) or sid in live:
+                continue
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            items.append((mtime, label, path, sid))
+    items.sort(reverse=True)
+    out = []
+    for mtime, label, path, sid in items[:limit]:
+        cwd, title, first = None, None, None
+        try:
+            with open(path, errors="replace") as f:
+                for i, line in enumerate(f):
+                    if i > 40:
+                        break
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    cwd = cwd or e.get("cwd")
+                    if e.get("type") in ("custom-title", "summary"):
+                        title = title or e.get("customTitle") or e.get("summary")
+                    if first is None and e.get("type") == "user":
+                        for it in content_items(e):
+                            if isinstance(it, dict) and it.get("type") == "text":
+                                first = short(it.get("text", ""), 100)
+                                break
+        except OSError:
+            continue
+        out.append({"sessionId": sid, "account": label, "cwd": cwd, "title": short(title, 80) if title else None,
+                    "first": first, "mtime": int(mtime * 1000)})
+    return {"sessions": out}
+
+
+def check_waiting(pid, start, status_at):
+    hit = find_live(pid, start)
+    if not hit:
+        raise Refused("that session is no longer running")
+    label, root, rec = hit
+    if rec.get("status") != "waiting":
+        raise Refused(f"that session is not waiting (status {rec.get('status')})")
+    if status_at is not None and rec.get("statusUpdatedAt") != status_at:
+        raise Refused("that prompt changed since the phone saw it; refresh and try again")
+    return label, root, rec
+
+
+def answer_keys(rec, root, choice, option, text, screen):
+    """Keys for one answer. Tokens: '1'..'9', 'Escape', 'Enter', ('text', s)."""
+    waiting_for = rec.get("waitingFor") or ""
+    pending = None
+    tr = find_transcript(root, str(rec.get("sessionId") or ""))
+    if tr:
+        _, pending = transcript_summary(tr)
+    options = (pending or {}).get("options")
+    if choice == "no":
+        return ["Escape"]
+    if waiting_for == "permission prompt":
+        if choice == "yes":
+            return ["1"]
+        if choice == "always":
+            if screen is None:
+                raise Refused("'Always' needs the session's screen (tmux); use Yes, No, or Show on PC")
+            for n, label in sorted(screen.items()):
+                low = label.lower()
+                if n > 1 and low.startswith("yes") and ("always" in low or "don't ask again" in low or "dont ask again" in low):
+                    return [str(n)]
+            raise Refused("this prompt offers no 'always' option")
+        raise Refused(f"'{choice}' does not answer a permission prompt")
+    if waiting_for == "input needed":
+        # The screen (tmux) is the truth; the transcript often has no entry
+        # for a question until it is answered.
+        own = None
+        if screen:
+            own = next((n for n, lab in sorted(screen.items()) if TYPE_OWN_RE.search(lab)), None)
+        if choice == "option":
+            if not isinstance(option, int) or option < 1 or option > 9:
+                raise Refused("option must be 1..9")
+            if screen:
+                if option not in screen or option == own:
+                    raise Refused(f"no option {option} on the screen")
+            elif options is not None:
+                if option > len(options):
+                    raise Refused(f"the question has {len(options)} options")
+            else:
+                raise Refused("the options are not known; use Show on PC")
+            return [str(option)]
+        if choice == "text":
+            no_shell_escape(text if isinstance(text, str) else "")
+            if own is not None:
+                return [str(own), ("text", text), "Enter"]
+            if screen:
+                raise Refused("this question takes no typed answer")
+            if not options or (pending or {}).get("questionCount", 1) != 1:
+                raise Refused("a typed answer needs the question's options; use Show on PC")
+            if len(options) + 1 > 9:
+                raise Refused("too many options to reach 'Type something else'")
+            return [str(len(options) + 1), ("text", text), "Enter"]
+        raise Refused(f"'{choice}' does not answer a question")
+    raise Refused(f"unknown prompt kind '{waiting_for}'; use Show on PC")
+
+
+def v_session_answer(args):
+    pid = need_int(args, "pid", 2)
+    start = need_str(args, "procStart", 32, r"^\d+$")
+    status_at = args.get("statusAt")
+    choice = need_str(args, "choice", 10, r"^(yes|always|no|option|text)$")
+    option = args.get("option")
+    text = args.get("text")
+    if choice == "text":
+        text = need_str(args, "text", 2000)
+        if "\n" in text or "\r" in text:
+            raise Refused("a typed answer is one line")
+    label, root, rec = check_waiting(pid, start, status_at)
+    target = tmux_target(rec)
+    screen = screen_options(*target) if target else None
+    keys = answer_keys(rec, root, choice, option, text, screen)
+    if not target:
+        # The host types these into the Windows Terminal tab itself.
+        return {"route": "windows", "name": rec.get("name"), "keys": [k if isinstance(k, str) else {"text": k[1]} for k in keys]}
+    if not args.get("send", True):
+        return {"route": "tmux", "keys": len(keys)}
+    sock, pane = target
+    check_waiting(pid, start, status_at)  # once more, right before the keys
+    for k in keys:
+        if isinstance(k, tuple):
+            # "--": a typed answer that starts with "-" is text, not a tmux option.
+            r = tmux(sock, "send-keys", "-t", pane, "-l", "--", k[1])
+        else:
+            r = tmux(sock, "send-keys", "-t", pane, k)
+        if r.returncode != 0:
+            raise Refused(f"tmux send-keys failed: {r.stderr.strip()[:200]}")
+        time.sleep(0.15)
+    return {"route": "tmux", "sent": len(keys)}
+
+
+def v_session_resume_check(args):
+    """Before the host opens a tab for a Resume: no move running, no other writer."""
+    sid = need_str(args, "sessionId", 36, UUID_RE.pattern)
+    resume_guard(sid)
+    return {"ok": True}
+
+
+def v_session_check(args):
+    pid = need_int(args, "pid", 2)
+    start = need_str(args, "procStart", 32, r"^\d+$")
+    check_waiting(pid, start, args.get("statusAt"))
+    return {"waiting": True}
+
+
+def v_session_stop(args):
+    pid = need_int(args, "pid", 2)
+    start = need_str(args, "procStart", 32, r"^\d+$")
+    sid = need_str(args, "sessionId", 40)
+    hit = find_live(pid, start)
+    if not hit:
+        raise Refused("that session is no longer running")
+    _, _, rec = hit
+    if str(rec.get("sessionId")) != sid:
+        raise Refused("session id does not match")
+    if rec.get("status") != "idle":
+        raise Refused(f"only an idle session can be stopped (status {rec.get('status')})")
+    if proc_uid(pid) != UID or not is_claude(pid):
+        raise Refused("not a Claude process of this user")
+    os.kill(pid, signal.SIGTERM)
+    for _ in range(150):
+        time.sleep(0.1)
+        if proc_start(pid) != start:
+            return {"stopped": True}
+    return {"stopped": False, "note": "still running after 15 s; SIGTERM sent"}
+
+
+def v_session_type(args):
+    """Type a line into a live session's input box (a reply to an idle or
+    busy session; a busy one queues it). Waiting prompts go through
+    session.answer: typed text there could pick an option."""
+    pid = need_int(args, "pid", 2)
+    start = need_str(args, "procStart", 32, r"^\d+$")
+    text = need_str(args, "text", 4000)
+    if "\n" in text or "\r" in text:
+        raise Refused("one line only")
+    no_shell_escape(text)
+    enter = args.get("enter", True) is True
+    hit = find_live(pid, start)
+    if not hit:
+        raise Refused("that session is no longer running")
+    _, _, rec = hit
+    if rec.get("status") == "waiting":
+        raise Refused("that session is waiting on a prompt; answer it instead")
+    keys = [{"text": text}] + (["Enter"] if enter else [])
+    target = tmux_target(rec)
+    if not target:
+        return {"route": "windows", "name": rec.get("name"), "keys": keys}
+    sock, pane = target
+    hit = find_live(pid, start)  # once more, right before the keys
+    if not hit or hit[2].get("status") == "waiting":
+        raise Refused("that session changed; nothing was typed")
+    # "--": a line that starts with "-" ("- item", "-v") is text, not a tmux option.
+    r = tmux(sock, "send-keys", "-t", pane, "-l", "--", text)
+    if r.returncode == 0 and enter:
+        time.sleep(0.15)
+        r = tmux(sock, "send-keys", "-t", pane, "Enter")
+    if r.returncode != 0:
+        raise Refused(f"tmux send-keys failed: {r.stderr.strip()[:200]}")
+    return {"route": "tmux", "sent": len(keys)}
+
+
+def v_session_tail(args):
+    """The last visible lines of a live session's transcript (text and tool
+    calls, each at most 300 characters)."""
+    pid = need_int(args, "pid", 2)
+    start = need_str(args, "procStart", 32, r"^\d+$")
+    n = args.get("n", 20)
+    if not isinstance(n, int) or isinstance(n, bool) or not 1 <= n <= 40:
+        raise Refused("n must be 1..40")
+    hit = find_live(pid, start)
+    if not hit:
+        raise Refused("that session is no longer running")
+    _, root, rec = hit
+    sid = str(rec.get("sessionId") or "")
+    tr = find_transcript(root, sid)
+    lines = []
+    if tr:
+        for e in reversed(tail_entries(tr)):
+            t = e.get("type")
+            if t not in ("assistant", "user"):
+                continue
+            for it in reversed([i for i in content_items(e) if isinstance(i, dict)]):
+                if it.get("type") == "text" and str(it.get("text", "")).strip():
+                    lines.append({"role": t, "text": short(it["text"], 300)})
+                elif it.get("type") == "tool_use":
+                    info = pending_info(it)
+                    lines.append({"role": "tool", "text": short(f"[{info.get('tool', 'tool')}] {info.get('preview') or info.get('question') or ''}".strip(), 300)})
+                if len(lines) >= n:
+                    break
+            if len(lines) >= n:
+                break
+    lines.reverse()
+    return {"sessionId": sid, "lines": lines}
+
+
+def v_dir_check(args):
+    p = need_str(args, "path", 1024)
+    if not p.startswith("/") and not p.startswith("~"):
+        raise Refused("path must be absolute")
+    real = expand(p)
+    if not os.path.isdir(real):
+        raise Refused("no such folder")
+    if not under(real, CONFIG.get("dirRoots") or ["~"]):
+        raise Refused("folder is outside the allowed roots")
+    return {"path": real}
+
+
+def systemctl_user(*args):
+    env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{UID}")
+    return subprocess.run(["systemctl", "--user", *args], capture_output=True, text=True, timeout=10, env=env)
+
+
+def v_wsl_mode(args):
+    mode = need_str(args, "mode", 10, r"^(game|night|status)$")
+    if mode != "status":
+        value = "MemoryHigh=14G" if mode == "game" else "MemoryHigh=infinity"
+        r = systemctl_user("set-property", "--runtime", "cwb.slice", value)
+        if r.returncode != 0:
+            raise Refused(f"systemctl failed: {r.stderr.strip()[:200]}")
+    return {"mode": slice_mode(), **slice_stats()}
+
+
+def slice_stats():
+    r = systemctl_user("show", "cwb.slice", "-p", "MemoryCurrent", "-p", "MemoryHigh")
+    out = {}
+    for line in r.stdout.splitlines():
+        k, _, v = line.partition("=")
+        out[k] = v
+    def num(v):
+        return int(v) if v and v.isdigit() else None
+    return {"sliceMemoryCurrent": num(out.get("MemoryCurrent")), "sliceMemoryHigh": out.get("MemoryHigh")}
+
+
+def slice_mode():
+    high = slice_stats().get("sliceMemoryHigh")
+    if high == "infinity":
+        return "night"
+    if high and high.isdigit() and int(high) <= 15 * 1024 ** 3:
+        return "game"
+    return "unknown"
+
+
+def v_stats(args):
+    st = os.statvfs("/")
+    mem = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, _, v = line.partition(":")
+                mem[k] = int(v.split()[0]) * 1024
+    except OSError:
+        pass
+    out = {"rootFreeBytes": st.f_bavail * st.f_frsize, "rootTotalBytes": st.f_blocks * st.f_frsize,
+           "memTotalBytes": mem.get("MemTotal"), "memAvailableBytes": mem.get("MemAvailable")}
+    try:
+        out.update(slice_stats())
+        out["mode"] = slice_mode()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return out
+
+
+def proc_rows():
+    page = os.sysconf("SC_PAGE_SIZE")
+    rows = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        if proc_uid(pid) != UID:
+            continue
+        try:
+            with open(f"/proc/{pid}/statm") as f:
+                rss = int(f.read().split()[1]) * page
+        except (OSError, ValueError, IndexError):
+            continue
+        if rss == 0:
+            continue
+        rows.append({"pid": pid, "start": proc_start(pid), "comm": proc_comm(pid)[:32], "rssBytes": rss})
+    rows.sort(key=lambda r: -r["rssBytes"])
+    return rows
+
+
+def v_proc_top(args):
+    return {"processes": proc_rows()[:10]}
+
+
+def v_proc_kill(args):
+    pid = need_int(args, "pid", 2)
+    start = need_str(args, "start", 32, r"^\d+$")
+    if proc_start(pid) != start:
+        raise Refused("that process is gone (start time changed)")
+    if proc_uid(pid) != UID:
+        raise Refused("not this user's process")
+    if pid in (os.getpid(), os.getppid()):
+        raise Refused("refusing to stop the helper itself")
+    comm = proc_comm(pid)
+    if comm in ("systemd", "init", "(sd-pam)", "dbus-daemon", "tmux: server"):
+        raise Refused(f"refusing to stop {comm}")
+    if is_claude(pid):
+        raise Refused("that is a Claude session; use Stop session instead")
+    os.kill(pid, signal.SIGTERM)
+    return {"signalled": True, "comm": comm}
+
+
+def v_mac_check(args):
+    host = CONFIG.get("macHost")
+    if not host:
+        raise Refused("no Mac configured")
+    r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, "uptime; df -k /"],
+                       capture_output=True, text=True, timeout=15)
+    if r.returncode != 0:
+        return {"reachable": False}
+    lines = r.stdout.strip().splitlines()
+    out = {"reachable": True, "uptime": short(lines[0], 120) if lines else None}
+    if len(lines) >= 3:
+        parts = lines[-1].split()
+        if len(parts) >= 4 and parts[3].isdigit():
+            out["diskFreeBytes"] = int(parts[3]) * 1024
+    return out
+
+
+VERBS = {
+    "ping": v_ping,
+    "configure": v_configure,
+    "stats": v_stats,
+    "sessions.list": v_sessions_list,
+    "sessions.recent": v_sessions_recent,
+    "session.answer": v_session_answer,
+    "session.check": v_session_check,
+    "session.resumeCheck": v_session_resume_check,
+    "session.stop": v_session_stop,
+    "session.type": v_session_type,
+    "session.tail": v_session_tail,
+    "dir.check": v_dir_check,
+    "wsl.mode": v_wsl_mode,
+    "proc.top": v_proc_top,
+    "proc.kill": v_proc_kill,
+    "mac.check": v_mac_check,
+}
+
+
+def handle(line):
+    try:
+        req = json.loads(line)
+    except ValueError:
+        return {"id": None, "ok": False, "error": "bad json"}
+    if not isinstance(req, dict):
+        return {"id": None, "ok": False, "error": "bad request"}
+    rid = req.get("id")
+    fn = VERBS.get(req.get("verb"))
+    if fn is None:
+        return {"id": rid, "ok": False, "error": "unknown verb"}
+    args = req.get("args")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return {"id": rid, "ok": False, "error": "args must be an object"}
+    try:
+        return {"id": rid, "ok": True, "result": fn(args)}
+    except Refused as e:
+        return {"id": rid, "ok": False, "error": str(e)}
+    except Exception as e:  # never let one request kill the helper
+        return {"id": rid, "ok": False, "error": f"{type(e).__name__}: {short(e, 200)}"}
+
+
+def serve():
+    os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{UID}")
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        sys.stdout.write(json.dumps(handle(line), separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+# ---------------------------------------------------------------- launch
+
+def decode_spec(b64):
+    try:
+        spec = json.loads(base64.b64decode(b64, validate=True).decode())
+    except (ValueError, UnicodeDecodeError):
+        raise Refused("bad launch spec")
+    if not isinstance(spec, dict):
+        raise Refused("bad launch spec")
+    return spec
+
+
+def launch_env(root_dir):
+    env = dict(os.environ)
+    nvm = sorted(glob.glob(os.path.join(HOME, ".nvm/versions/node/*/bin")))
+    env["PATH"] = ":".join([os.path.join(HOME, ".local/bin"), *nvm[-1:], "/usr/local/bin", "/usr/bin", "/bin", env.get("PATH", "")])
+    env["XDG_RUNTIME_DIR"] = f"/run/user/{UID}"
+    env.pop("CLAUDE_CONFIG_DIR", None)
+    if root_dir and root_dir != os.path.join(HOME, ".claude"):
+        env["CLAUDE_CONFIG_DIR"] = root_dir
+    return env
+
+
+def launch_argv(spec):
+    """Validated claude argv and environment from a launch spec."""
+    name = spec.get("name")
+    if name is not None and not (isinstance(name, str) and NAME_RE.match(name)):
+        raise Refused("bad name")
+    d = spec.get("dir")
+    if not isinstance(d, str) or not d.startswith("/"):
+        raise Refused("dir must be absolute")
+    d = os.path.realpath(d)
+    if not os.path.isdir(d):
+        raise Refused("no such folder")
+    root = spec.get("root")
+    if root is not None:
+        root = expand(root)
+        ok = root == os.path.join(HOME, ".claude") or re.match(re.escape(HOME) + r"/\.claude-[A-Za-z0-9._-]+$", root) \
+            or root.startswith(os.path.join(HOME, ".config/claude-pool/profiles") + "/")
+        if not ok or not os.path.isdir(root):
+            raise Refused("bad account folder")
+    argv = ["claude"]
+    if name:
+        argv += ["-n", name]
+    resume = spec.get("resume")
+    if resume is not None:
+        if not (isinstance(resume, str) and UUID_RE.match(resume)):
+            raise Refused("bad session id")
+        argv += ["--resume", resume]
+    extra = spec.get("args") or []
+    if not isinstance(extra, list):
+        raise Refused("bad args")
+    i = 0
+    while i < len(extra):
+        a = extra[i]
+        if not isinstance(a, str) or a not in ALLOWED_EXTRA:
+            raise Refused(f"argument {a!r} is not allowed")
+        argv.append(a)
+        if a not in ("--dangerously-skip-permissions",):
+            i += 1
+            if i >= len(extra) or not isinstance(extra[i], str) or extra[i].startswith("-") or len(extra[i]) > 200:
+                raise Refused(f"{a} needs a value")
+            argv.append(extra[i])
+        i += 1
+    prompt = spec.get("prompt")
+    if prompt is not None:
+        if not isinstance(prompt, str) or not prompt or len(prompt) > 4000:
+            raise Refused("bad prompt")
+        no_shell_escape(prompt, newlines=True)
+        # The prompt comes from the phone. One that starts with "-" would be
+        # read as a claude option (--dangerously-skip-permissions, --mcp-config
+        # ...), so it gets a leading space: still the same words to Claude.
+        if prompt.startswith("-"):
+            prompt = " " + prompt
+        argv.append(prompt)
+    if spec.get("slice"):
+        argv = ["systemd-run", "--user", "--scope", "--slice=cwb.slice", "--quiet", *argv]
+    return argv, d, launch_env(root)
+
+
+def launch(b64):
+    spec = decode_spec(b64)
+    argv, d, env = launch_argv(spec)
+    os.chdir(d)
+    name = spec.get("name") or "claude"
+    sys.stdout.write(f"\033]0;{name}\007")
+    sys.stdout.flush()
+    if spec.get("tmux") and "TMUX" not in os.environ:
+        sess = "cwb-" + re.sub(r"[^A-Za-z0-9_-]", "-", name)[:40] + "-" + str(os.getpid())
+        inner = dict(spec, tmux=False)
+        b = base64.b64encode(json.dumps(inner).encode()).decode()
+        os.execvpe("tmux", ["tmux", "-L", "cwb", "new-session", "-s", sess, "--",
+                            sys.executable, os.path.abspath(__file__), "launch", b], env)
+    if spec.get("resume"):
+        # Checked here, in the process that runs claude (inside tmux when
+        # asked), right before it starts.
+        resume_guard(spec["resume"])
+    rc = subprocess.call(argv, env=env)
+    if spec.get("shellAfter", True):
+        print(f"Claude exited ({rc}). Shell left open.")
+        os.execvpe("bash", ["bash", "-l"], env)
+    # No shell wanted: exit 0 so Windows Terminal closes the tab.
+    return 0
+
+
+def shell(b64):
+    spec = decode_spec(b64)
+    d = spec.get("dir")
+    if not isinstance(d, str) or not d.startswith("/") or not os.path.isdir(os.path.realpath(d)):
+        raise Refused("no such folder")
+    os.chdir(os.path.realpath(d))
+    os.execvpe("bash", ["bash", "-l"], launch_env(None))
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[1] == "serve":
+        return serve()
+    try:
+        if len(argv) == 3 and argv[1] == "launch":
+            return launch(argv[2])
+        if len(argv) == 3 and argv[1] == "shell":
+            return shell(argv[2])
+    except Refused as e:
+        print(f"cwb-remote: {e}", file=sys.stderr)
+        time.sleep(10)  # leave the message on screen in the tab
+        return 2
+    print("usage: cwb-remote serve | launch <b64> | shell <b64>", file=sys.stderr)
+    return 64
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
