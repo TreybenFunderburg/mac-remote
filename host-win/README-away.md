@@ -145,7 +145,9 @@ Other alerts use `cwbr.kind` = `pcOffline`, `pcBack`, `hostDown`, `disk`,
   (title up to 80 characters, body up to 300) into
   `%LOCALAPPDATA%\WinRemoteHost\alerts\inbox\` (`*.json`). The host reads the
   folder every 5 s and deletes each file after sending. From WSL:
-  `cwb-remote alert --kind work --title "Blast sent" --body "..."`.
+  `cwb-remote alert --kind work --title "Blast sent" --body "..."` (it finds
+  the folder under `/mnt/c/Users/*/AppData/Local` without running any Windows
+  command; `CWB_REMOTE_ALERT_DIR` overrides).
 - Kinds a tool may post: `work`, `account`, `disk`, `health`, `pc`.
 
 ## Wake and recover
@@ -201,9 +203,13 @@ with a manifest:
         manifest.sig       ECDSA P-256 / SHA-256 signature of manifest.json's bytes (IEEE P1363, base64)
         files\...          the build
 
-`tools/stage-update.ps1` writes both (it signs with the update key in
-`%LOCALAPPDATA%\WinRemoteHost\update-signing\`, created on first use; its
-public half goes to the service in the one elevated install). The service
+`tools/stage-update.ps1 -Source <publish> -Version <v>` writes both: it runs
+that build's `WinRemoteHost.exe --stage-update`, which signs with the update
+key in `%LOCALAPPDATA%\WinRemoteHost\update-signing\` (made by install.ps1
+through `--update-keygen`; this user and SYSTEM only), then waits for the
+service's verdict. install.ps1's one elevated run gives the service the
+public half (`%ProgramData%\WinRemoteHost\secure\update-pub.pem`) and its
+settings (`secure\update.json`: app folder, port, task). The service
 checks the staging folder every 30 s (and at once on `update.apply`):
 
 1. copies it into its own SYSTEM-only work folder (never following links),
@@ -217,7 +223,13 @@ checks the staging folder every 30 s (and at once on `update.apply`):
    if it does not, it restores both backups and starts the old host again.
 
 The result goes to `%ProgramData%\WinRemoteHost\update\status.json` (readable
-by users) and to the phone (`update.last`, and a push). The first install of
+by users) and to the phone (`update.last` in the snapshot, and one push per
+finished update: "PC remote updated" or, urgent, "PC remote update undone").
+When the update replaced the service's own exe (the running one is renamed
+to `.old`), the service exits with an error after the host is back and the
+service manager starts the new one (install.ps1 set restart-on-failure).
+A refused build (bad signature, changed file) changes nothing and is
+reported in status.json. The first install of
 this capability needs one elevated `install.ps1` run.
 
 ## Before-trip checklist

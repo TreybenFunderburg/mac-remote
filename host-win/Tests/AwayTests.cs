@@ -214,6 +214,33 @@ static class AwayTests
             try { Directory.Delete(root, true); } catch { }
         }
 
+        Console.WriteLine("Away: staging tool (key, sign, stage)");
+        {
+            var root = TempDir();
+            string keys = Path.Combine(root, "keys"), staging = Path.Combine(root, "staging"), pub = Path.Combine(root, "publish");
+            Directory.CreateDirectory(staging);
+            Directory.CreateDirectory(Path.Combine(pub, "runtimes"));
+            File.WriteAllText(Path.Combine(pub, "WinRemoteHost.exe"), "host v5");
+            File.WriteAllText(Path.Combine(pub, "WinRemoteHost.pdb"), "symbols");
+            File.WriteAllText(Path.Combine(pub, "runtimes", "a.dll"), "a");
+            var log = new List<string>();
+            Check("stage without a key refused", UpdateStaging.Stage(pub, "5", keys, staging, log.Add) == 66);
+            Check("key made", UpdateStaging.KeyGen(keys, log.Add) == 0 && File.Exists(Path.Combine(keys, "update-key.pem")));
+            var pubPem1 = File.ReadAllText(Path.Combine(keys, "update-pub.pem"));
+            UpdateStaging.KeyGen(keys, log.Add);
+            Check("second keygen keeps the key", File.ReadAllText(Path.Combine(keys, "update-pub.pem")) == pubPem1);
+            File.WriteAllText(Path.Combine(staging, "manifest.sig"), "old");
+            Directory.CreateDirectory(Path.Combine(staging, "files"));
+            File.WriteAllText(Path.Combine(staging, "files", "stale.dll"), "old");
+            Check("staged", UpdateStaging.Stage(pub, "5", keys, staging, log.Add) == 0, string.Join(" | ", log));
+            var mb = File.ReadAllBytes(Path.Combine(staging, "manifest.json"));
+            Check("staged signature verifies with the public key", UpdateManifest.VerifySignature(mb, File.ReadAllText(Path.Combine(staging, "manifest.sig")), pubPem1));
+            var sm = UpdateManifest.Parse(mb, out _);
+            Check("staged files match, old files gone, no .pdb", sm is not null && sm.Version == "5" && sm.CheckFiles(Path.Combine(staging, "files")) is null
+                && !File.Exists(Path.Combine(staging, "files", "stale.dll")) && !sm.Files.Any(f => f.Path.EndsWith(".pdb")));
+            try { Directory.Delete(root, true); } catch { }
+        }
+
         Console.WriteLine("Away: APNs client (fake endpoint, fake clock)");
         using var apnsEc = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         using var apnsKey = ApnsKey.FromPem("KEY1234567", apnsEc.ExportPkcs8PrivateKeyPem());
@@ -273,7 +300,7 @@ static class AwayTests
         Console.WriteLine("Away: settings and quiet hours");
         {
             var s = AwaySettings.FromPhone("""{"quietHours":{"on":true,"start":"22:00","end":"07:00"},"urgentInQuiet":false,"kinds":{"work":false,"bogus":true},"tz":"America/Chicago"}"""u8.ToArray(), out var err)!;
-            Check("settings parse", s is not null && err is null, err);
+            Check("settings parse", err is null, err);
             Check("unknown kinds dropped, others default on", !s.Kinds.ContainsKey("bogus") && s.Kinds["claude"] && !s.Kinds["work"]);
             var night = new DateTimeOffset(2026, 12, 24, 5, 0, 0, TimeSpan.Zero);   // 23:00 in Chicago
             var day = new DateTimeOffset(2026, 12, 24, 18, 0, 0, TimeSpan.Zero);    // 12:00 in Chicago

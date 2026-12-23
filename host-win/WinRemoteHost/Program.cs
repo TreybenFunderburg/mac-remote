@@ -40,12 +40,18 @@
 // Away-ready (README-away.md: push alerts, health, before-trip checklist):
 //   --no-away              none of it
 //   --away-dir <dir>       tests: the push key folder, settings, devices and alert inbox in <dir>
+//   --update-keygen        install.ps1: make the self-update signing key if missing
+//                          (%LOCALAPPDATA%\WinRemoteHost\update-signing)
+//   --stage-update <dir> --update-version <v>
+//                          tools/stage-update.ps1: sign the build in <dir> and put it in
+//                          %ProgramData%\WinRemoteHost\update\staging (the service installs it)
 // Tests only: --test-user (helper as this user, its own identity),
 //   --test-desktop <name> and --test-desktop-flip <s> (pretend the input desktop
 //   is <name>, then Default after <s> seconds), --secure-pipe <name>,
 //   --secure-test-pipe (the host accepts a helper owned by this user).
 
 using System.IO;
+using System.Security.Cryptography;
 using WinRemote;
 
 static void Log(string msg) => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {msg}");
@@ -62,7 +68,8 @@ string? accountsHelper = null, accountsConfig = null, wslDistro = "Ubuntu";
 double testDesktopFlip = 0;
 string? powerToolsFile = null, auditDir = null;
 bool noPowerTools = false, dryActions = false, noAway = false;
-string? awayDir = null;
+string? awayDir = null, stageUpdate = null, updateVersion = null;
+bool updateKeygen = false;
 for (int i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -101,6 +108,9 @@ for (int i = 0; i < args.Length; i++)
         case "--audit-dir": auditDir = Next(); break;
         case "--no-away": noAway = true; break;          // no push alerts, health or checklist
         case "--away-dir": awayDir = Next(); break;      // tests: keep apns, settings, devices and inbox in <dir>
+        case "--update-keygen": updateKeygen = true; break;
+        case "--stage-update": stageUpdate = Next(); break;
+        case "--update-version": updateVersion = Next(); break;
         case "--accounts-helper": accountsHelper = Next(); break;   // Linux path of host-win/wsl/cwb-accounts
         case "--accounts-config": accountsConfig = Next(); break;   // Linux path of the accounts config
         case "--wsl-distro": wslDistro = Next(); break;
@@ -115,6 +125,15 @@ for (int i = 0; i < args.Length; i++)
     }
 }
 fps = Math.Clamp(fps, 1, 60);
+
+if (updateKeygen) return WinRemote.Away.UpdateStaging.KeyGen(null, Log);
+if (stageUpdate is not null)
+{
+    if (updateVersion is null) { Log("--stage-update needs --update-version"); return 64; }
+    try { return WinRemote.Away.UpdateStaging.Stage(Path.GetFullPath(stageUpdate), updateVersion, null, null, Log); }
+    catch (Exception e) when (e is IOException or UnauthorizedAccessException or CryptographicException or ArgumentException)
+    { Log($"--stage-update failed: {e.Message}"); return 1; }
+}
 
 if (provisionSecure)
 {

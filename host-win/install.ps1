@@ -27,10 +27,18 @@ Installs WinRemoteHost for the signed-in user.
       Windows\CurrentVersion\Policies\System) so services may send
       Ctrl+Alt+Del, and only that value; the old value is recorded for
       uninstall.ps1;
-   g. -SignInScreen only: lets the helper serve the sign-in screen after a
+   g. self-update (README-away.md): makes %ProgramData%\WinRemoteHost\update
+      with staging\ (this user may write there; the ship step drops builds
+      in it), work\ and backup\ (SYSTEM and Administrators only), writes
+      secure\update.json (app folder, port, task) and copies the public half
+      of this user's update signing key to secure\update-pub.pem. After this
+      one elevated run, new builds install with no UAC prompt.
+   h. -SignInScreen only: lets the helper serve the sign-in screen after a
       reboot, before anyone signs in (same port, same Tailscale-only firewall
       scope, for the Program Files copy of WinRemoteHost.exe). Off by default:
       without it the helper never listens on the network.
+   The normal half also makes the update signing key, if there is none, in
+   %LOCALAPPDATA%\WinRemoteHost\update-signing (this user and SYSTEM only).
 6. Starts the task and the service (unless -NoStart).
 
 Power tools and the Accounts page (optional; the logon task passes these to
@@ -259,6 +267,8 @@ function Invoke-SecureDesktopPart {
         Set-Content -LiteralPath (Join-Path $DataSecureDir 'config.txt') -Value $config -Encoding ASCII
     }
 
+    Invoke-UpdatePart
+
     $bin = "`"$svcExe`""
     if ($svc) {
         Step "service $ServiceName" "Update: runs $bin as LocalSystem, Automatic (at boot, before sign-in)" {
@@ -304,6 +314,35 @@ function Invoke-SecureDesktopPart {
         }
     } elseif (Get-NetFirewallRule -Name $SignInRuleName -ErrorAction SilentlyContinue) {
         Step "firewall rule $SignInRuleName" 'Remove it (no -SignInScreen this time)' { Remove-NetFirewallRule -Name $SignInRuleName }
+    }
+}
+
+function Invoke-UpdatePart {
+    # Self-update (README-away.md). update\ inherits the data folder's rights
+    # (SYSTEM and Administrators full, Users read); staging\ adds Modify for
+    # the installing user only.
+    $updateDir = Join-Path $DataDir 'update'
+    $staging = Join-Path $updateDir 'staging'
+    Step $updateDir "Create staging\ ($User may write), work\ and backup\ (SYSTEM and Administrators only)" {
+        foreach ($d in @($updateDir, $staging, (Join-Path $updateDir 'work'), (Join-Path $updateDir 'backup'))) {
+            if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Path $d | Out-Null }
+        }
+        $acl = Get-Acl -LiteralPath $staging
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($User, 'Modify', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+        $acl.SetAccessRule($rule)
+        Set-Acl -LiteralPath $staging -AclObject $acl
+    }
+    Step (Join-Path $DataSecureDir 'update.json') "Write the app folder ($AppDir), port $Port and task name for the updater" {
+        $cfg = [ordered]@{ appDir = $AppDir; port = $Port; task = $TaskName }
+        Set-Content -LiteralPath (Join-Path $DataSecureDir 'update.json') -Value ($cfg | ConvertTo-Json) -Encoding ASCII
+    }
+    $pub = Join-Path (Split-Path $AppDir -Parent) 'update-signing\update-pub.pem'
+    if (Test-Path -LiteralPath $pub) {
+        Step (Join-Path $DataSecureDir 'update-pub.pem') "Copy the public update key from $pub" {
+            Copy-Item -LiteralPath $pub -Destination (Join-Path $DataSecureDir 'update-pub.pem') -Force
+        }
+    } else {
+        Write-Warning "No update signing key at $pub; self-update stays off until install.ps1 runs again."
     }
 }
 
@@ -354,6 +393,12 @@ Step $AppDir "Replace the app folder with $($files.Count) files from $Source, pl
     Copy-Item -LiteralPath (Join-Path $ScriptDir 'uninstall.ps1') -Destination $AppDir -Force
 }
 Step $logDir 'Create the log folder (host.log, install-elevated.log)' { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+if (-not $NoSecureDesktop) {
+    Step (Join-Path (Split-Path $AppDir -Parent) 'update-signing') 'Make the update signing key if there is none (this user and SYSTEM only)' {
+        & (Join-Path $AppDir 'WinRemoteHost.exe') --update-keygen
+        if ($LASTEXITCODE -ne 0) { Write-Warning "--update-keygen exited $LASTEXITCODE; self-update stays off." }
+    }
+}
 
 if ($WhatIfPreference) {
     Write-Host 'These steps need administrator rights (one UAC prompt in a real run):'

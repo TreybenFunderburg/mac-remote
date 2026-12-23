@@ -13,7 +13,10 @@ Removes what install.ps1 added for the signed-in user.
    (UAC), and only if one of them exists.
 3. Deletes %LOCALAPPDATA%\WinRemoteHost\app and the logs (keep them with -KeepLogs).
    The pairing identity (identity.dat) stays unless -RemoveIdentity, so a
-   reinstall keeps every paired iPhone and iPad.
+   reinstall keeps every paired iPhone and iPad. The away-ready files stay
+   too (README-away.md: the push key in apns\, the update signing key in
+   update-signing\, alert settings and registered phones), so a reinstall
+   keeps push alerts and self-update working.
 
 Running it again is safe: whatever is already gone is skipped. -WhatIf shows
 every step and changes nothing.

@@ -215,6 +215,13 @@ Watch `secure-service.log`, `secure-helper.log` and `host.log` while testing.
 6. **Re-pair warning.** After "Re-pair" (`--repair`) the helper refuses the
    phone (`helper refused this phone`) until `install.ps1` runs again.
 
+## Away-ready (push alerts, wake, health, self-update, before-trip checklist)
+
+See [README-away.md](README-away.md): Claude-needs-you and PC pushes (APNs),
+the Mac watchdog with Wake-on-LAN, the Health card, the Power page, the
+before-trip checklist, and self-update through the WinRemoteSecure service
+(`tools/stage-update.ps1`). Messages 0x70-0x75.
+
 ## Power tools (sessions, actions, status)
 
 Plan: `../PLAN-power-tools.md` phases P1-P3. The phone sees the PC's Claude

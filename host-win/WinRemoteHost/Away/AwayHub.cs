@@ -282,6 +282,26 @@ sealed class AwayHub : IDisposable
         foreach (var a in _health.Check(inputs, _now())) await Alerts.Post(a);
     }
 
+    /// One push per finished update (applied or rolled back), also after the
+    /// host itself was replaced: the last one told is kept next to the settings.
+    async Task UpdateNews(DateTimeOffset now)
+    {
+        if (_update?["last"] is not JsonObject last) return;
+        long at = last["at"]?.GetValue<long>() ?? 0;
+        string result = last["result"]?.GetValue<string>() ?? "";
+        if (result is not ("applied" or "rolledBack") || at == 0) return;
+        var seenPath = Path.Combine(Path.GetDirectoryName(_opt.SettingsPath)!, "update-told.txt");
+        long told = 0;
+        try { long.TryParse(File.ReadAllText(seenPath).Trim(), out told); } catch (IOException) { }
+        if (at <= told) return;
+        try { AtomicFile.Write(seenPath, System.Text.Encoding.ASCII.GetBytes(at.ToString())); } catch (IOException) { return; }
+        if (told == 0 && now.ToUnixTimeMilliseconds() - at > 3_600_000) return;   // first run: old news
+        string version = last["version"]?.GetValue<string>() ?? "?";
+        await Alerts.Post(result == "applied"
+            ? new Alert("update", "PC remote updated", $"Version {version} is installed and running.", Collapse: "update")
+            : new Alert("update", "PC remote update undone", $"Version {version} did not start, so the previous version is back.", Urgent: true, Collapse: "update"));
+    }
+
     public async Task RefreshChecklist()
     {
         var now = _now();
@@ -293,6 +313,7 @@ sealed class AwayHub : IDisposable
             if (s["result"]?["update"] is JsonObject u) { u["available"] = true; _update = u; }
         }
         catch (InvalidOperationException) { _updateService = null; _update = null; }
+        await UpdateNews(now);
         var adapter = WindowsProbes.WiredAdapter();
         if (now.ToUnixTimeMilliseconds() - _slow.at > 10 * 60_000 || _slow.at == 0)
             _slow = (WindowsProbes.PowerSettings(adapter?.name), WindowsProbes.RdpTailscaleOnly(), now.ToUnixTimeMilliseconds());
