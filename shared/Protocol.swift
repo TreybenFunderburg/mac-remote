@@ -62,6 +62,15 @@ public enum MessageType: UInt8 {
     case awaySubscribe = 0x71
     /// {quietHours, urgentInQuiet, kinds, tz}: push alert settings.
     case awaySettings = 0x72
+    // Files (0x78-0x7F), client -> host. Sent on the transfer channel (a
+    // control connection), so big files never slow the video. Shapes and
+    // chunk framing: host-win/Shared/FilesProtocol.cs, client FilesWire.swift.
+    /// {id, op, ...} JSON; answered by `filesReply`.
+    case filesRequest = 0x78
+    /// One upload chunk: [u32 header length][{"up","offset"}][bytes].
+    case filesUpload = 0x79
+    /// {dl, offset, length}: the next piece of a download (`filesData`).
+    case filesRead = 0x7A
 
     // host -> client
     case helloOK     = 0x02
@@ -128,6 +137,13 @@ public enum MessageType: UInt8 {
     case awaySnapshot = 0x74
     /// {kind, title, body, at}: the alert a push just carried, for an open app.
     case awayAlert = 0x75
+    // Files, host -> client.
+    /// {id, op, ok, result? | error? | needsConfirm, nonce, summary, action}.
+    case filesReply = 0x7C
+    /// One download chunk: [u32 header length][{"dl","offset","eof"}][bytes].
+    case filesData = 0x7D
+    /// {up, have} per stored upload chunk; {id, op:"search", items} while searching.
+    case filesProgress = 0x7E
 }
 
 /// Bits of hello's u32 clientCaps.

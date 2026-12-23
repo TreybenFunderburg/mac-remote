@@ -70,6 +70,19 @@ sealed class PowerTools : IDisposable
         if (opt.DryActions) log("power tools: DRY-RUN for PC, power, WSL and app actions (logged, not run)");
     }
 
+    /// The WSL user's home folder, from the helper (null while WSL is down).
+    public async Task<string?> WslHomeAsync()
+    {
+        if (_cfg.WslHome.Length > 0) return _cfg.WslHome;
+        if (_helper is null) return null;
+        try
+        {
+            var r = await _helper.CallAsync("ping", null, 10_000);
+            return r.TryGetProperty("home", out var h) && h.GetString() is { } home && home.StartsWith('/') ? home : null;
+        }
+        catch (HelperException) { return null; }
+    }
+
     public List<string> Features => _helper is null ? ["actions", "status"] : ["actions", "status", "sessions"];
 
     // ------------------------------------------------------------ connections

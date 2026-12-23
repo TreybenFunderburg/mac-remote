@@ -433,6 +433,24 @@ class TmuxTests(Fixture):
         with self.assertRaises(cr.Refused):
             cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": "two\nlines"})
 
+    def test_send_to_claude_message_obeys_the_safe_send_rules(self):
+        # Send to Claude types "Look at this file: <inbox path>" through
+        # session.type: refused (nothing typed, no Enter) while a permission
+        # prompt is open; typed with Enter once the session is busy or idle.
+        msg = "Look at this file: /home/u/cwb-inbox/tmuxed/20261223-141502-photo.jpg"
+        with self.assertRaisesRegex(cr.Refused, "waiting on a prompt"):
+            cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": msg, "enter": True})
+        self.assertEqual(self.keys(), [], "no keys and no Enter while a prompt is open")
+        rec_path = os.path.join(self.root, "sessions", f"{self.pid}.json")
+        with open(rec_path) as f:
+            rec = json.load(f)
+        rec.update({"status": "busy", "waitingFor": None})
+        write_json(rec_path, rec)
+        r = cr.v_session_type({"pid": self.pid, "procStart": self.start, "text": msg, "enter": True})
+        self.assertEqual(r, {"route": "tmux", "sent": 2})
+        typed = self.keys()
+        self.assertEqual("".join(eval(k) for k in typed), msg + "\n")
+
     def test_text_starting_with_a_dash_is_typed_not_read_as_a_tmux_option(self):
         rec_path = os.path.join(self.root, "sessions", f"{self.pid}.json")
         with open(rec_path) as f:
@@ -593,6 +611,7 @@ class ServeTests(unittest.TestCase):
         lines = [json.loads(x) for x in p.stdout.splitlines()]
         self.assertEqual(lines[0]["id"], 1)
         self.assertTrue(lines[0]["ok"])
+        self.assertEqual(lines[0]["result"]["home"], TMP, "ping names the home folder (the Files tab maps it)")
         self.assertEqual(lines[1], {"id": 2, "ok": False, "error": "unknown verb"})
 
 

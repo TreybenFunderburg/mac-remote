@@ -103,6 +103,25 @@ public enum MessageType : byte
     /// {kind, title, body, at}: an alert, for a phone that is connected.
     AwayAlert = 0x75,
 
+    // Files (0x78-0x7F): browse, move files both ways, Send to Claude, PC
+    // screenshot. JSON shapes and chunk framing in Shared/FilesProtocol.cs.
+    // client -> host
+    /// {id, op, ...}: roots, list, search, cancel, thumb, mkdir, rename, delete,
+    /// download, close, uploadBegin, uploadFinish, uploadCancel, inbox,
+    /// screenshot, clipboardGet. Answered by FilesReply.
+    FilesRequest = 0x78,
+    /// One upload chunk: [u32 header length][{"up","offset"}][bytes].
+    FilesUpload = 0x79,
+    /// {dl, offset, length}: the next piece of a download; answered by FilesData.
+    FilesRead = 0x7A,
+    // host -> client
+    /// {id, op, ok, result? | error? | needsConfirm, nonce, summary}.
+    FilesReply = 0x7C,
+    /// One download chunk: [u32 header length][{"dl","offset","eof"}][bytes].
+    FilesData = 0x7D,
+    /// {up, have} after each stored upload chunk; {id, op:"search", items[]} while a search runs.
+    FilesProgress = 0x7E,
+
     // host -> client
     /// The PC's monitors, sent after helloOK and after every switch:
     /// [u8 count][u8 current index] then per monitor [u16 width][u16 height]

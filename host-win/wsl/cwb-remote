@@ -701,7 +701,8 @@ def need_str(args, key, maxlen=200, pattern=None, optional=False):
 
 
 def v_ping(args):
-    return {"version": VERSION, "pid": os.getpid()}
+    # home: the Windows host maps it to \\wsl.localhost\<distro>\... for the Files tab.
+    return {"version": VERSION, "pid": os.getpid(), "home": HOME}
 
 
 def v_configure(args):

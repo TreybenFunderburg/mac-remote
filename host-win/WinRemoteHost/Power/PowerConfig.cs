@@ -24,6 +24,8 @@ sealed class PowerConfig
     [JsonPropertyName("wtWindow")] public string WtWindow { get; set; } = "cwb";
     /// Favorite folders (WSL paths) shown on the phone.
     [JsonPropertyName("dirs")] public List<Dir> Dirs { get; set; } = [];
+    /// The WSL home for the Files tab (e.g. /home/you). Empty = ask the helper.
+    [JsonPropertyName("wslHome")] public string WslHome { get; set; } = "";
     /// Any other folder must resolve under one of these (WSL paths).
     [JsonPropertyName("dirRoots")] public List<string> DirRoots { get; set; } = ["~"];
     /// Native Claude config roots, shown as accounts ("Claude 1", "Claude 2"...).
@@ -108,6 +110,7 @@ sealed class PowerConfig
         if (!SafeToken(Distro, 64)) return "distro has characters that are not allowed";
         if (HelperPath.Length > 0 && (!HelperPath.StartsWith('/') || !SafeToken(HelperPath, 200))) return "helperPath must be an absolute WSL path";
         if (!SafeToken(WtWindow, 40) || WtWindow.Contains('/')) return "wtWindow has characters that are not allowed";
+        if (WslHome.Length > 0 && (!WslHome.StartsWith('/') || !SafeToken(WslHome, 200) || WslHome.Contains(".."))) return "wslHome must be an absolute WSL path";
         if (UprightAspect is < 0.3 or > 1.0) return "uprightAspect must be between 0.3 and 1.0";
         foreach (var a in Apps) if (a.Argv.Length == 0) return $"app {a.Id} has no argv";
         if (ClaudeRoots.Count == 0) return "claudeRoots is empty";

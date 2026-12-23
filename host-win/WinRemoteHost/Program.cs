@@ -209,14 +209,24 @@ Log($"WinRemoteHost pid {Environment.ProcessId}");
 using var secure = noSecure ? null
     : new SecureLink(securePipe ?? SecureConstants.HelperPipe(SecureWin32.CurrentSessionId()), secureTestPipe, Log);
 WinRemote.Power.PowerTools? power = null;
+WinRemote.Files.FilesService? files = null;
 if (!noPowerTools)
 {
     var cfg = WinRemote.Power.PowerConfig.Load(powerToolsFile ?? WinRemote.Power.PowerConfig.DefaultPath, Log);
     if (cfg is not null)
+    {
         power = new WinRemote.Power.PowerTools(cfg, id.Key,
             new WinRemote.Power.PowerTools.Options(dryActions, auditDir ?? WinRemote.Power.AuditLog.DefaultDir), Log);
+        var pt = power;
+        var hostDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinRemoteHost");
+        files = new WinRemote.Files.FilesService(
+            async () => WinRemote.Files.FilesService.StandardRoots(cfg, await pt.WslHomeAsync()), id.Key,
+            new WinRemote.Files.FilesService.Options(Path.Combine(hostDir, "uploads"), Path.Combine(hostDir, "files-temp"), dryActions), Log,
+            new WinRemote.Power.AuditLog(auditDir ?? WinRemote.Power.AuditLog.DefaultDir));
+    }
 }
 using var powerScope = power;
+using var filesScope = files;
 using var accounts = accountsHelper is null ? null
     : new AccountsBridge(new AccountsBridge.Options(wslDistro!, accountsHelper, accountsConfig), Log,
         confirmKey: ConfirmProof.DeriveKey(id.Key))
@@ -232,7 +242,7 @@ if (power is not null && !noAway)
 }
 using var awayScope = away;
 var server = new Server(id, new Server.Options(port, fps, mbps * 1_000_000, maxWidth, loopbackOnly, 30, constantRate,
-    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure, Power = power, Accounts = accounts, Away = away };
+    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure, Power = power, Accounts = accounts, Away = away, Files = files };
 try { await server.RunAsync(cts.Token); }
 catch (OperationCanceledException) { }
 Log("stopped");

@@ -50,6 +50,9 @@ sealed class Server
 
     /// Away-ready (push alerts, health, before-trip; README-away.md), or null.
     public WinRemote.Away.AwayHub? Away { get; init; }
+    /// The Files tab (0x78-0x7F), or null (no power-tools config, or the
+    /// secure helper's listener).
+    public Files.FilesService? Files { get; init; }
 
     // While the input desktop is a secure one, video and input go through the
     // helper instead of our own capture and SendInput (Windows lets neither a
@@ -558,7 +561,7 @@ sealed class Server
         {
             DisplayWidth = w, DisplayHeight = h,
             HostName = Environment.MachineName, Os = "windows", ProtocolVersion = 2,
-            Features = Power?.Features, Channel = s.IsControl ? "control" : null,
+            Features = Files is null ? Power?.Features : [.. Power?.Features ?? [], "files"], Channel = s.IsControl ? "control" : null,
         };
         s.Enqueue(MessageType.HelloOK, JsonSerializer.SerializeToUtf8Bytes(info));
         if (!s.IsControl) { _sentW = w; _sentH = h; }
@@ -807,6 +810,7 @@ sealed class Server
     {
         Power?.Detach(s);
         Away?.Detach(s);
+        Files?.Detach(s);
         lock (_gate)
         {
             if (s.IsControl)
@@ -875,7 +879,7 @@ sealed class Server
 
 /// One authenticated client: a bounded send queue drained by a writer task,
 /// and a reader that handles input and control messages.
-sealed class Session : Power.IPowerClient
+sealed class Session : Power.IPowerClient, Files.IFilesClient
 {
     public string Who { get; }
     /// A control channel (clientCaps bit 0): actions, status, text and keys; no video.
@@ -1076,6 +1080,9 @@ sealed class Session : Power.IPowerClient
                         break;
                     case MessageType.SecureAttention:
                         _server?.SendSecureAttention(this);
+                        break;
+                    case MessageType.FilesRequest or MessageType.FilesUpload or MessageType.FilesRead:
+                        _server?.Files?.Handle(this, type, payload);
                         break;
                     case MessageType.Pong:
                         OnPong(payload);
