@@ -6,6 +6,11 @@ Events go out through `out(dict)` (one JSON line each in `serve`):
   switch    a switch-all job's progress
   signIn    a sign-in flow's state (link and code while waiting)
   alert     something worth a notification (pre-arm, maxed, suggestion)
+  banner    a switch happened (or started by itself): from, to, counts and
+            until when "Switch back" is offered
+  remoteLinks  every live Claude session with its account and Remote
+            Control link (claude.ai/code/session_...)
+  log       the switch log (answer to the `log` op)
 Logs go to `log(str)` (stderr in `serve`), never to the phone. No log line
 holds an email, a token, a sign-in link or a code.
 """
@@ -14,12 +19,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import threading
 
 from . import registry, rules, usage, util
+from .launcher import TOKEN_VARS
 from .config import PROVIDERS, AUTO_MODES, Account, Config, State
 from .signin import SignInFlow
-from .switcher import SwitchJob
+from .switcher import SwitchJob, remote_control_url
 
 LIMIT_TAIL = 64 * 1024
 ALERT_KEEP_DAYS = 30
@@ -56,6 +64,12 @@ class Service:
         self._transcripts: dict[str, str] = {}
         self._pool_emails: dict[str, str | None] = {}   # memory only; never emitted or logged
         self.stop_event = threading.Event()
+        # Pre-arm: the last sign-in check per account, and failures (skipped
+        # as switch targets for a while).
+        self.prearm_cache: dict[str, dict] = {}
+        self._prearm_mu = threading.Lock()
+        self._prearm_running: set[str] = set()
+        self._last_links = None
         # One refresh at a time: a second caller waits for the running one
         # instead of starting its own ccpool and auth checks.
         self._refresh_mu = threading.Lock()
@@ -224,7 +238,8 @@ class Service:
         for s in (self.claude_sessions if provider == "claude" else self.codex_sessions):
             if s.account:
                 counts[s.account.id] = counts.get(s.account.id, 0) + 1
-        for a in self.cfg.accounts[provider]:
+        rank = {a.id: i for i, a in enumerate(self.cfg.ordered(provider))}
+        for a in self.cfg.ordered(provider):
             auth = self.auth.get(f"{provider}:{a.id}", {})
             if provider == "claude":
                 kind = "native" if a.native else "pool"
@@ -250,6 +265,7 @@ class Service:
             if provider == "claude" and a.native and a.pool_id:
                 h_dir, h_pool = auth.get("emailHash"), (self.pool.get(a.pool_id) or {}).get("emailHash")
                 v.wrong_account = bool(h_dir and h_pool and h_dir != h_pool)
+            v.rank = rank[a.id]
             v.excluded = a.id in (sec.get("exclude") or [])
             v.sessions = counts.get(a.id, 0)
             v.limit_signal_at = self.limit_signals.get(f"{provider}:{a.id}")
@@ -258,11 +274,117 @@ class Service:
             out.append(v)
         return out
 
-    def best(self, provider: str, views=None, exclude_active: bool = True) -> rules.AccountView | None:
+    def best(self, provider: str, views=None, exclude_active: bool = True, skip: set | None = None
+             ) -> rules.AccountView | None:
         views = views if views is not None else self.views(provider)
         st = self.state.read()
         active = st[provider]["active"] if exclude_active else None
-        return rules.pick_best(views, st[provider]["lastUsed"], exclude_id=active)
+        return rules.pick_best(views, st[provider]["lastUsed"], exclude_id=active,
+                               skip=(skip or set()) | self.prearm_failed_ids(provider))
+
+    # ---- pre-arm: prove a login works before a switch lands on it ----
+    PREARM_FAIL_HOLD = 30 * 60
+
+    def prearm_failed_ids(self, provider: str) -> set:
+        now = util.now()
+        with self._prearm_mu:
+            return {k.split(":", 1)[1] for k, v in self.prearm_cache.items()
+                    if k.startswith(provider + ":") and not v.get("ok") and now - v.get("at", 0) < self.PREARM_FAIL_HOLD}
+
+    def prearm_state(self, provider: str, account_id: str | None) -> dict | None:
+        if not account_id:
+            return None
+        with self._prearm_mu:
+            v = self.prearm_cache.get(f"{provider}:{account_id}")
+        return None if v is None else {"account": account_id, "ok": v.get("ok"), "at": util.iso(v.get("at")),
+                                       "method": v.get("method"), "error": v.get("error")}
+
+    def prearm_check(self, provider: str, acct: Account, force: bool = False) -> dict:
+        """{ok, at, method, error}. Native Claude: signed in, login not
+        expired, the dir holds the account its usage row belongs to, then
+        (prearmProbe "message") one tiny prompt on the cheapest model, which
+        also refreshes the login. Pool-only: the pool says its token is ok.
+        Codex: `codex login status`. No token is read or printed."""
+        key = f"{provider}:{acct.id}"
+        fresh = float(self.cfg.switch.get("prearmFreshMinutes", 30)) * 60
+        with self._prearm_mu:
+            old = self.prearm_cache.get(key)
+        if not force and old and old.get("ok") and util.now() - old.get("at", 0) < fresh:
+            return dict(old)
+        res = self._prearm_run(provider, acct)
+        res["at"] = util.now()
+        with self._prearm_mu:
+            self.prearm_cache[key] = res
+        self.log(f"pre-arm {provider} {acct.id}: {'ok' if res['ok'] else 'FAILED'} ({res['method']})"
+                 + (f": {res['error']}" if res.get("error") else ""))
+        return dict(res)
+
+    def _prearm_run(self, provider: str, acct: Account) -> dict:
+        probe = self.cfg.switch.get("prearmProbe", "message")
+        if probe == "off":
+            return {"ok": True, "method": "off"}
+        if provider == "codex":
+            st = usage.codex_login_status(self.cfg, acct)
+            return {"ok": bool(st.get("signedIn")), "method": "status",
+                    "error": None if st.get("signedIn") else "not signed in"}
+        if not acct.native:
+            p = self.pool.get(acct.pool_id or "", {})
+            ok = p.get("status") == "ok" or bool(p.get("setupTokenReady"))
+            return {"ok": ok, "method": "pool", "error": None if ok else f"pool status {p.get('status', 'unknown')}"}
+        st = usage.claude_auth_status(self.cfg, acct)
+        self.auth[f"claude:{acct.id}"] = st
+        if not st.get("signedIn"):
+            return {"ok": False, "method": "status", "error": "not signed in"}
+        exp = st.get("loginExpiresAt")
+        if exp and exp <= util.now():
+            return {"ok": False, "method": "status", "error": "login has expired; sign in again"}
+        if acct.pool_id:
+            h_pool = (self.pool.get(acct.pool_id) or {}).get("emailHash")
+            if st.get("emailHash") and h_pool and st["emailHash"] != h_pool:
+                return {"ok": False, "method": "status", "error": "signed in to a different account"}
+        if probe != "message":
+            return {"ok": True, "method": "status"}
+        from .signin import no_open_env
+        env = no_open_env(self.cfg, os.environ.copy())
+        for k in TOKEN_VARS:
+            env.pop(k, None)
+        for k, v in acct.env().items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = v
+        argv = [self.cfg.bin("claude"), "-p", "--no-session-persistence", "--strict-mcp-config", "--tools", "",
+                "--model", "haiku", "Reply with the single word OK."]
+        try:
+            r = subprocess.run(argv, env=env, cwd="/", capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                               timeout=float(self.cfg.switch.get("prearmTimeoutSeconds", 90)))
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "method": "message", "error": "no answer within the time limit"}
+        except OSError as e:
+            return {"ok": False, "method": "message", "error": type(e).__name__}
+        if r.returncode == 0 and (r.stdout or "").strip():
+            return {"ok": True, "method": "message"}
+        # Only a short, token-free reason (the CLI's first line) is kept.
+        first = ((r.stderr or r.stdout or "").strip().splitlines() or [""])[0][:120]
+        first = re.sub(r"[A-Za-z0-9_\-.~+/=]{24,}", "…", first)   # never anything token-shaped
+        return {"ok": False, "method": "message", "error": f"exit {r.returncode}" + (f": {first}" if first else "")}
+
+    def prearm_async(self, provider: str, acct: Account):
+        """Check ahead of time (at the pre-arm line), in the background."""
+        key = f"{provider}:{acct.id}"
+        with self._prearm_mu:
+            if key in self._prearm_running:
+                return
+            self._prearm_running.add(key)
+
+        def run():
+            try:
+                self.prearm_check(provider, acct)
+                self.emit_snapshot()
+            finally:
+                with self._prearm_mu:
+                    self._prearm_running.discard(key)
+        threading.Thread(target=run, daemon=True, name=f"prearm-{acct.id}").start()
 
     def snapshot(self) -> dict:
         st = self.state.read()
@@ -283,6 +405,11 @@ class Service:
                 "accounts": [v.public(active, best_all.id if best_all else None) for v in views],
                 "attention": sum(1 for v in views if v.chip in ("needsSignIn", "stale", "maxed")),
                 "sessions": sum(v.sessions for v in views),
+                "order": [v.id for v in views],
+                "idleWaitMinutes": self.cfg.switch["idleWaitMinutes"],
+                "prearm": self.prearm_state(p, best_other.id if best_other else None),
+                "lastSwitch": self.last_switch_public(p, st),
+                "loginWarnings": sum(1 for v in views if rules.login_warn(v.login_expires_at)),
             }
             if p == "claude":
                 prov["usageSource"] = {"name": "ccpool", "error": self.pool.get("_error"),
@@ -359,21 +486,57 @@ class Service:
                                    account=active, label=act.label, target=target.id, targetLabel=target.label)
                 else:
                     try:
-                        self.start_switch(p, target.id, reason, "auto", pct=act.blocking_pct)
-                        self.alert(p, "switchStarted", f"{act.label} is maxed. Moving sessions to {target.label}.",
-                                   account=active, label=act.label, target=target.id, targetLabel=target.label)
+                        job = self.start_switch(p, None, reason, "auto", pct=act.blocking_pct)
+                        self.alert(p, "switchStarted", f"{act.label} is maxed. Moving sessions to {job.target.label}.",
+                                   account=active, label=act.label, target=job.target.id, targetLabel=job.target.label)
+                        self.emit({"type": "banner", "provider": p, "kind": "autoSwitching", "from": active,
+                                   "fromLabel": act.label, "to": job.target.id, "toLabel": job.target.label,
+                                   "reason": reason, "pct": act.blocking_pct, "at": util.iso(util.now()),
+                                   "message": f"{act.label} is maxed. Moving every session to {job.target.label}."})
                     except OpError as e:
                         self.log(f"auto-switch {p} not started: {e}")
             else:
                 if self.suggestions.get(p) and self.suggestions[p]["from"] == active:
                     self.suggestions[p] = None
                 if act.blocking_pct is not None and act.blocking_pct >= float(sec["preArm"]):
-                    nxt = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active)
+                    nxt = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active,
+                                          skip=self.prearm_failed_ids(p))
+                    if nxt and mode != "off" and p not in self.jobs:
+                        acct_n = self.cfg.account(p, nxt.id)
+                        if acct_n:
+                            self.prearm_async(p, acct_n)   # its login is proven before the cutover
                     self.alert(p, "preArm",
                                f"{act.label} is at {act.blocking_pct:.0f}%."
                                + (f" Next: {nxt.label}." if nxt else " No other account is free."),
                                key=f"preArm:{p}:{active}:{reset_key}", account=active, label=act.label,
                                target=nxt.id if nxt else None, targetLabel=nxt.label if nxt else None)
+
+        self.check_logins()
+
+    def check_logins(self):
+        """One notification per login that ends within 10 days."""
+        for v in self.views("claude"):
+            if v.kind != "native" or not v.signed_in or not rules.login_warn(v.login_expires_at):
+                continue
+            days = max(0, int((v.login_expires_at - util.now()) // 86400))
+            msg = (f"{v.label}'s sign-in ends in {days} day{'s' if days != 1 else ''}. Sign in again from Accounts."
+                   if v.login_expires_at > util.now() else f"{v.label}'s sign-in has ended. Sign in again from Accounts.")
+            self.alert("claude", "loginExpiring", msg, key=f"login:{v.id}:{util.iso(v.login_expires_at)[:10]}",
+                       account=v.id, label=v.label)
+
+    # ---- the last switch, for "Switch back" ----
+    def last_switch_public(self, provider: str, st: dict | None = None) -> dict | None:
+        st = st or self.state.read()
+        ls = (st.get("lastSwitch") or {}).get(provider)
+        if not isinstance(ls, dict):
+            return None
+        until = (util.parse_iso(ls.get("at")) or 0) + float(self.cfg.switch.get("undoMinutes", 120)) * 60
+        back = self.cfg.account(provider, str(ls.get("from") or ""))
+        out = dict(ls)
+        out["undoUntil"] = util.iso(until)
+        out["canUndo"] = bool(back) and util.now() < until and provider not in self.jobs and \
+            st[provider]["active"] == ls.get("to") and not ls.get("undo")
+        return out
 
     # ---- actions ----
     def set_active(self, provider: str, account_id: str, why: str = "set from the phone"):
@@ -388,14 +551,16 @@ class Service:
                           "account": account_id, "why": why})
 
     def start_switch(self, provider: str, target_id: str | None, reason: str, initiator: str,
-                     pct: float | None = None) -> SwitchJob:
+                     pct: float | None = None, undo_of: dict | None = None) -> SwitchJob:
         with self._mu:
             if provider in self.jobs:
                 raise OpError(f"a {provider} switch is already running")
             views = self.views(provider)
             st = self.state.read()
+            auto_target = target_id is None
             if target_id is None:
-                t = rules.pick_best(views, st[provider]["lastUsed"], exclude_id=st[provider]["active"])
+                t = rules.pick_best(views, st[provider]["lastUsed"], exclude_id=st[provider]["active"],
+                                    skip=self.prearm_failed_ids(provider))
                 if not t:
                     raise OpError(f"no other {provider} account is free")
                 target_id = t.id
@@ -410,10 +575,14 @@ class Service:
                 lock.acquire()
             except util.LockBusy as e:
                 raise OpError(f"another switch is running ({e.holder or 'another process'})") from None
-            job = SwitchJob(self, provider, acct, reason, initiator, pct=pct, lock=lock)
+            job = SwitchJob(self, provider, acct, reason, initiator, pct=pct, lock=lock, auto_target=auto_target,
+                            undo_of=undo_of)
             self.jobs[provider] = job
             self.suggestions[provider] = None
         self.log(f"switch {provider} -> {acct.label} started ({reason}, by {initiator})")
+        util.append_line(os.path.join(self.cfg.state_dir, "moves.jsonl"),
+                         {"ts": util.iso(util.now()), "provider": provider, "event": "switchStart", "to": acct.id,
+                          "reason": reason, "initiator": initiator})
         job.start()
         return job
 
@@ -422,13 +591,42 @@ class Service:
             if self.jobs.get(job.provider) is job:
                 del self.jobs[job.provider]
             self.last_job_end[job.provider] = util.now()
-        c = job.public()["counts"]
+        pub = job.public()
+        c = pub["counts"]
         self.log(f"switch {job.provider} -> {job.target.label} {job.state}: "
                  + ", ".join(f"{k} {v}" for k, v in c.items() if v))
+        prev = job.previous_active
+        prev_acct = self.cfg.account(job.provider, prev or "")
+        util.append_line(os.path.join(self.cfg.state_dir, "moves.jsonl"),
+                         {"ts": util.iso(util.now()), "provider": job.provider, "event": "switchEnd",
+                          "to": job.target.id, "from": prev, "state": job.state,
+                          "reason": job.reason, "initiator": job.initiator, "counts": {k: v for k, v in c.items() if v},
+                          "prearm": {k: v for k, v in (job.prearm or {}).items() if k != "label"} or None})
+        if job.state in ("done", "partial") and prev and prev != job.target.id:
+            rec = {"provider": job.provider, "from": prev, "fromLabel": prev_acct.label if prev_acct else prev,
+                   "to": job.target.id, "toLabel": job.target.label, "at": util.iso(util.now()),
+                   "reason": job.reason, "initiator": job.initiator, "state": job.state,
+                   "moved": c.get("moved", 0), "failed": c.get("failed", 0), "busy": c.get("left-busy", 0),
+                   "undo": bool(job.undo_of)}
+            self.state.update(lambda st_: st_.setdefault("lastSwitch", {}).__setitem__(job.provider, rec))
+            ls = self.last_switch_public(job.provider)
+            self.emit({"type": "banner", "provider": job.provider,
+                       "kind": "switchedBack" if job.undo_of else ("autoSwitched" if job.initiator == "auto" else "switched"),
+                       **{k: rec[k] for k in ("from", "fromLabel", "to", "toLabel", "reason", "moved", "failed", "busy",
+                                               "state", "at")},
+                       "canUndo": bool(ls and ls.get("canUndo")), "undoUntil": ls.get("undoUntil") if ls else None,
+                       "message": f"Moved {rec['moved']} session(s) from {rec['fromLabel']} to {rec['toLabel']}"
+                                  + (f"; {rec['failed']} failed" if rec["failed"] else "")
+                                  + (f"; {rec['busy']} left busy" if rec["busy"] else "") + "."})
+        elif job.state == "failed" and job.prearm and not job.prearm.get("ok"):
+            self.emit({"type": "banner", "provider": job.provider, "kind": "switchFailed", "to": job.target.id,
+                       "toLabel": job.target.label, "at": util.iso(util.now()), "canUndo": False,
+                       "message": f"Nothing moved: {job.target.label}'s sign-in check failed"
+                                  f" ({job.prearm.get('error') or 'unknown'}). Sign in again from Accounts."})
         self.emit({"type": "alert", "provider": job.provider, "kind": "switchDone",
                    "message": f"{job.provider.title()} switch to {job.target.label}: {job.state} "
                               f"({c.get('moved', 0)} moved"
-                              + (f", {c.get('still-busy', 0)} still busy" if c.get('still-busy') else "")
+                              + (f", {c.get('left-busy', 0)} left busy" if c.get('left-busy') else "")
                               + (f", {c.get('failed', 0)} failed" if c.get('failed') else "") + ")",
                    "target": job.target.id, "targetLabel": job.target.label, "state": job.state})
         self.emit_snapshot()
@@ -466,6 +664,7 @@ class Service:
     def _dispatch(self, op, req):
         # The page's data goes out as a snapshot event; the reply stays small.
         if op == "snapshot":
+            self.emit_links(force=True)
             return {"updatedAt": self.emit_snapshot(force=True)["updatedAt"]}
         if op == "refresh":
             self.refresh(force=True)
@@ -523,12 +722,53 @@ class Service:
                     new[key] = v
             if new["preArm"] > new["threshold"]:
                 raise OpError("preArm must not be above threshold")
+            if "idleWaitMinutes" in req:
+                iw = req["idleWaitMinutes"]
+                if not isinstance(iw, int) or isinstance(iw, bool) or not 1 <= iw <= 60:
+                    raise OpError("idleWaitMinutes must be 1-60")
+                self.cfg.switch["idleWaitMinutes"] = iw
             for key in ("autoSwitch", "threshold", "preArm"):
                 sec[key] = new[key]
             self.cfg.save()
-            self.log(f"auto-switch {p}: {sec['autoSwitch']}, threshold {sec['threshold']}, pre-arm {sec['preArm']}")
+            self.log(f"auto-switch {p}: {sec['autoSwitch']}, threshold {sec['threshold']}, pre-arm {sec['preArm']},"
+                     f" idle wait {self.cfg.switch['idleWaitMinutes']} min")
             self.emit_snapshot()
-            return {k: sec[k] for k in ("autoSwitch", "threshold", "preArm")}
+            out = {k: sec[k] for k in ("autoSwitch", "threshold", "preArm")}
+            out["idleWaitMinutes"] = self.cfg.switch["idleWaitMinutes"]
+            return out
+        if op == "setOrder":
+            p = self._provider(req)
+            order = req.get("order")
+            ids = [a.id for a in self.cfg.accounts[p]]
+            if not isinstance(order, list) or not order or len(order) > len(ids) or \
+                    len(set(order)) != len(order) or any(x not in ids for x in order):
+                raise OpError("order must list this tool's account ids, each once")
+            full = list(order) + [x for x in (a.id for a in self.cfg.ordered(p)) if x not in order]
+            self.cfg.section(p)["order"] = full
+            self.cfg.save()
+            self.log(f"auto-switch order {p}: " + ", ".join(full))
+            self.emit_snapshot()
+            return {"order": full}
+        if op == "undoSwitch":
+            p = self._provider(req)
+            ls = self.last_switch_public(p)
+            if not ls or not ls.get("canUndo"):
+                raise OpError("there is no switch to undo now")
+            job = self.start_switch(p, ls["from"], "undo", req.get("initiator") or "phone", undo_of=ls)
+            return {"to": job.target.id, "toLabel": job.target.label}
+        if op == "prearm":
+            p = self._provider(req)
+            a = self._account(p, req)
+            threading.Thread(target=lambda: (self.prearm_check(p, a, force=True), self.emit_snapshot()),
+                             daemon=True).start()
+            return {"checking": a.id}
+        if op == "log":
+            n = req.get("n", 100)
+            if not isinstance(n, int) or not 1 <= n <= 500:
+                raise OpError("n must be 1-500")
+            entries = self.log_entries(n)
+            self.emit({"type": "log", "entries": entries})
+            return {"count": len(entries)}
         if op == "rename":
             p = self._provider(req)
             a = self._account(p, req)
@@ -578,6 +818,44 @@ class Service:
             return {"moves": out}
         raise OpError("unknown op")
 
+    def log_entries(self, n: int) -> list[dict]:
+        """The last n lines of moves.jsonl, newest last, with only the
+        fields the phone shows."""
+        path = os.path.join(self.cfg.state_dir, "moves.jsonl")
+        keep = ("ts", "provider", "event", "session", "from", "to", "toLabel", "reason", "initiator", "result",
+                "note", "seconds", "state", "counts", "account", "why", "forced", "checks", "launch")
+        out = []
+        for l in registry.tail_lines(path, 1024 * 1024)[-n:]:
+            try:
+                d = json.loads(l)
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                out.append({k: d[k] for k in keep if k in d})
+        return out
+
+    # ---- Remote Control links ----
+    def remote_links(self) -> dict:
+        """Every live Claude session: its account and its Remote Control
+        link. The Claude app lists a Remote Control session only while it is
+        signed in to that session's account."""
+        sess = []
+        for s in sorted(self.claude_sessions, key=lambda x: (x.account.id if x.account else "~", x.name)):
+            url = remote_control_url(s.bridge)
+            sess.append({"sessionId": s.session_id, "name": s.name, "status": s.status,
+                         "account": s.account.id if s.account else None,
+                         "accountLabel": s.account.label if s.account else None,
+                         "remoteControl": bool(url), "url": url})
+        accounts = sorted({x["account"] for x in sess if x["account"]})
+        return {"type": "remoteLinks", "sessions": sess, "accounts": accounts}
+
+    def emit_links(self, force: bool = False):
+        ev = self.remote_links()
+        key = json.dumps(ev, sort_keys=True)
+        if force or key != self._last_links:
+            self._last_links = key
+            self.emit(ev)
+
     # ---- background loop ----
     def run_loop(self, tick: float = 5.0):
         """Rescan sessions every tick; usage on its own interval; triggers each pass."""
@@ -586,6 +864,7 @@ class Service:
                 self.refresh()
                 self.check_triggers()
                 self.emit_snapshot()
+                self.emit_links()
             except Exception as e:
                 self.log(f"poll error: {type(e).__name__}: {e}")
             self.stop_event.wait(tick)

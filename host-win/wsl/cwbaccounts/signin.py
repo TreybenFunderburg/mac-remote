@@ -12,7 +12,11 @@ Links, codes and the CLI's output are never logged or written to disk.
   is made first with `sessions/` linked to the shared home, so a thread can be
   resumed from any account.
 
-Done when the CLI exits 0 and the status check says signed in.
+Done when the CLI exits 0 and the status check says signed in, or as soon
+as the status check (run every few seconds while the link is shown) says
+the account is newly signed in: the sign-in may finish without the code
+coming back here (approved on the PC's own browser, or by `/login` in a
+session of that account). The row then flips to Signed in by itself.
 """
 
 from __future__ import annotations
@@ -32,8 +36,34 @@ from .config import Account, Config
 URL_RE = re.compile(r"https://[^\s\"'<>\x1b]+")
 DEVICE_CODE_RE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,5}\b")
 TIMEOUT_S = 15 * 60
+POLL_S = 5.0
 SHARED_CLAUDE_ITEMS = ("CLAUDE.md", "skills", "commands", "agents", "output-styles")
 NEVER_SHARE = (".credentials.json", ".claude.json", "sessions", "projects", "settings.json", "settings.local.json")
+
+
+# Programs a CLI might use to open a browser. Under WSL they reach Windows
+# (a browser window, or an error box on the PC's screen). The sign-in link
+# belongs on the phone, so the CLI gets do-nothing stand-ins for all of them.
+OPENERS = ("xdg-open", "wslview", "sensible-browser", "www-browser", "x-www-browser", "open", "gio",
+           "cmd.exe", "powershell.exe", "pwsh.exe", "rundll32.exe", "explorer.exe", "wsl-open")
+
+
+def no_open_env(cfg: Config, env: dict) -> dict:
+    """`env` for a CLI that must never open anything on the PC: BROWSER is a
+    no-op, the openers above are no-op stand-ins first on PATH, Windows
+    folders are off PATH, and the WSL interop hints are removed."""
+    d = os.path.join(cfg.state_dir, "no-open")
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    for name in OPENERS:
+        p = os.path.join(d, name)
+        if not os.path.exists(p):
+            util.atomic_write(p, "#!/bin/sh\n# cwb-accounts: the link is shown on the phone instead.\nexit 0\n", 0o700)
+    path = [x for x in env.get("PATH", "/usr/bin:/bin").split(":") if x and not x.startswith("/mnt/")]
+    env["PATH"] = ":".join([d] + path)
+    env["BROWSER"] = os.path.join(d, "xdg-open")
+    for k in ("WSL_INTEROP", "WSLENV", "DISPLAY", "WAYLAND_DISPLAY"):
+        env.pop(k, None)
+    return env
 
 
 def prepare_claude_dir(cfg: Config, acct: Account) -> list[str]:
@@ -144,7 +174,7 @@ class SignInFlow(threading.Thread):
         self.cancel_event.set()
 
     def _argv_env(self) -> tuple[list[str], dict]:
-        env = os.environ.copy()
+        env = no_open_env(self.cfg, os.environ.copy())
         for k in ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY"):
             env.pop(k, None)
         for k, v in self.acct.env().items():
@@ -152,7 +182,6 @@ class SignInFlow(threading.Thread):
                 env.pop(k, None)
             else:
                 env[k] = v
-        env["BROWSER"] = "true"      # the phone opens the link, not the PC
         env["TERM"] = env.get("TERM") or "xterm-256color"
         if self.acct.provider == "claude":
             argv = [self.cfg.bin("claude"), "auth", "login"]
@@ -177,6 +206,20 @@ class SignInFlow(threading.Thread):
             self._emit()
             self.svc.signin_finished(self)
 
+    def _status(self) -> dict:
+        return (usage.claude_auth_status(self.cfg, self.acct) if self.acct.provider == "claude"
+                else usage.codex_login_status(self.cfg, self.acct))
+
+    def _newly_signed_in(self, before: dict) -> bool:
+        """Signed in now, and it is a new sign-in: it was signed out, or
+        (Claude) the login's end date moved."""
+        now = self._status()
+        if not now.get("signedIn"):
+            return False
+        if not before.get("signedIn"):
+            return True
+        return self.acct.provider == "claude" and now.get("loginExpiresAt") not in (None, before.get("loginExpiresAt"))
+
     def _kill(self):
         if self.child:
             try:
@@ -199,6 +242,7 @@ class SignInFlow(threading.Thread):
         if steps:
             self.svc.log(f"sign-in {self.acct.label}: " + ", ".join(steps))
         self._emit()
+        before = self._status()
         argv, env = self._argv_env()
         pid, fd = pty.fork()
         if pid == 0:  # child
@@ -214,6 +258,7 @@ class SignInFlow(threading.Thread):
         buf = ""
         found_url_at = None
         status = None
+        next_poll = time.monotonic() + POLL_S
         while True:
             if self.cancel_event.is_set():
                 self.state = "cancelled"
@@ -243,6 +288,12 @@ class SignInFlow(threading.Thread):
                 status = os.waitstatus_to_exitcode(st)
                 self.child = None
                 break
+            if self._sent_code and time.monotonic() >= next_poll:
+                next_poll = time.monotonic() + POLL_S
+                if self._newly_signed_in(before):
+                    self.state = "done"
+                    self.url = self.code = None
+                    return
             ready = self.url and (self.acct.provider == "claude" or self.code or
                                   (found_url_at and time.monotonic() - found_url_at > 3))
             if ready and not self._sent_code:

@@ -13,6 +13,15 @@ Where it runs:
 - wt: a new Windows Terminal tab in the configured window, with the same
   title and folder. The old tab keeps its shell prompt.
 - exec: detached, without a terminal (tests and headless tools only).
+
+`plan_for` picks how, in this order (launcher.mode "auto"):
+1. handoff: the session runs under a tab keeper or a phone-opened tab
+   (cwb-remote launch): the next session starts in the same tab when this
+   one exits (keeper.py);
+2. tmux: the same pane;
+3. adopt: the session runs under a shell in a Windows Terminal tab: the
+   shell is paused and a keeper runs the next session in that same tab;
+4. wt: a new tab in the same window (the old tab keeps its shell).
 """
 
 from __future__ import annotations
@@ -42,6 +51,56 @@ def wt_arg(s: str) -> str:
 
 class LaunchError(Exception):
     pass
+
+
+TERM_VARS = ("TERM", "COLORTERM", "WT_SESSION", "WT_PROFILE_ID", "LANG", "LC_ALL", "TERM_PROGRAM")
+
+
+class Plan:
+    """How one session starts again (see the module notes)."""
+
+    def __init__(self, mode: str, keeper_pid: int | None = None, tty: str | None = None,
+                 stop_pid: int | None = None, stop_start: str | None = None, term_env: dict | None = None,
+                 tmux_socket: str | None = None, tmux_pane: str | None = None):
+        self.mode = mode
+        self.keeper_pid = keeper_pid
+        self.tty = tty
+        self.stop_pid = stop_pid
+        self.stop_start = stop_start
+        self.term_env = term_env or {}
+        self.tmux_socket = tmux_socket
+        self.tmux_pane = tmux_pane
+
+    @property
+    def same_tab(self) -> bool:
+        return self.mode in ("handoff", "adopt", "tmux")
+
+
+def _is_shell(pid: int) -> bool:
+    argv = util.proc_cmdline(pid)
+    if not argv:
+        return False
+    return os.path.basename(argv[0]).lstrip("-") in SHELLS
+
+
+def plan_for(cfg: Config, pid: int, tmux_socket: str | None = None, tmux_pane: str | None = None) -> Plan:
+    from . import keeper
+    mode = cfg.launcher.get("mode", "auto")
+    if mode != "auto":
+        return Plan(mode, tmux_socket=tmux_socket, tmux_pane=tmux_pane)
+    same = cfg.launcher.get("sameTab", True)
+    ppid = util.proc_ppid(pid)
+    if same and ppid and ppid > 1 and keeper.is_keeper(util.proc_cmdline(ppid)):
+        return Plan("handoff", keeper_pid=ppid)
+    if tmux_pane and shutil.which(cfg.bin("tmux")):
+        return Plan("tmux", tmux_socket=tmux_socket, tmux_pane=tmux_pane)
+    t = keeper.tty_of(pid)
+    if same and t and ppid and ppid > 1 and keeper.tty_of(ppid) == t and _is_shell(ppid):
+        return Plan("adopt", tty=t, stop_pid=ppid, stop_start=util.proc_start(ppid),
+                    term_env=util.proc_env_keys(pid, TERM_VARS))
+    if shutil.which(cfg.bin("wt")):
+        return Plan("wt")
+    raise LaunchError("no terminal to start the session in (no keeper, tmux pane, tab shell or wt.exe)")
 
 
 class LaunchSpec:

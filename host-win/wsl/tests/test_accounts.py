@@ -86,7 +86,8 @@ class Env(unittest.TestCase):
                                    {"id": "codex-2", "home": "~/.codex-accounts/codex-2"}],
                       "sharedHome": "~/.codex"},
             "switch": {"idleWaitMinutes": 0.2, "spacingSeconds": 0.3, "exitWaitSeconds": 5,
-                       "verifySeconds": 6, "cooldownMinutes": 0},
+                       "verifySeconds": 6, "cooldownMinutes": 0, "remoteControlSeconds": 4,
+                       "busyRetryMinutes": 1},
             "launcher": {"mode": "exec"},
             "bins": {"claude": os.path.join(FAKES, "fake_claude.py"), "codex": os.path.join(FAKES, "fake_codex.py"),
                      "ccpool": os.path.join(FAKES, "fake_ccpool.py")},
@@ -123,8 +124,15 @@ class Env(unittest.TestCase):
         time.sleep(0.1)
         pids = set(p.pid for p in self.procs)
         if os.path.exists(self.fake_log):
-            for line in open(self.fake_log):
-                pids.add(json.loads(line)["pid"])
+            with open(self.fake_log) as f:
+                for line in f:
+                    rec = json.loads(line)
+                    # Probe runs exited long ago: their pid may belong to
+                    # someone else now. Sessions are checked by command line.
+                    if rec.get("probe"):
+                        continue
+                    if "fake_claude" in " ".join(util.proc_cmdline(rec["pid"])):
+                        pids.add(rec["pid"])
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -205,7 +213,8 @@ class Env(unittest.TestCase):
     def launches(self):
         if not os.path.exists(self.fake_log):
             return []
-        return [json.loads(l) for l in open(self.fake_log)]
+        with open(self.fake_log) as f:
+            return [json.loads(l) for l in f]
 
     def wait_job(self, svc, provider="claude", timeout=40):
         end = time.time() + timeout
@@ -402,10 +411,34 @@ class RuleTests(unittest.TestCase):
                               windows=[window("5h", h5), window("week", week, reset_h)], **kw)
         return rules.evaluate(v, ["5h", "week"], 100, 900)
 
-    def test_best_prefers_soonest_weekly_reset_near_top(self):
+    def test_best_is_the_most_room(self):
         views = [self.v("a", 20, reset_h=100), self.v("b", 30, reset_h=10), self.v("c", 60, reset_h=1)]
-        # top headroom 80 (a); b at 70 is within 15 and resets sooner; c at 40 is too far.
+        # a has 80 points of room, b 70, c 40: the most room wins.
+        self.assertEqual(rules.pick_best(views, {}).id, "a")
+        # The 5-hour window counts too: a's 5-hour at 90% leaves it 10 points.
+        views = [self.v("a", 20, h5=90), self.v("b", 30)]
         self.assertEqual(rules.pick_best(views, {}).id, "b")
+
+    def test_near_ties_follow_the_drag_order_then_soonest_reset(self):
+        views = [self.v("a", 20, reset_h=100, rank=2), self.v("b", 23, reset_h=50, rank=0),
+                 self.v("c", 22, reset_h=1, rank=1)]
+        # All within 5 points of the top: the person's order decides.
+        self.assertEqual(rules.pick_best(views, {}).id, "b")
+        for v in views:
+            v.rank = 0
+        # Same rank: the soonest weekly reset (its room expires first).
+        self.assertEqual(rules.pick_best(views, {}).id, "c")
+        # Skipped ids (a failed pre-arm) are never picked.
+        self.assertEqual(rules.pick_best(views, {}, skip={"c"}).id, "b")
+
+    def test_has_room_badge_and_login_warning(self):
+        v = self.v("a", 20)
+        v.login_expires_at = time.time() + 5 * 86400
+        pub = v.public(None, None)
+        self.assertTrue(pub["hasRoom"])
+        self.assertTrue(pub["loginWarn"])
+        self.assertFalse(rules.login_warn(time.time() + 11 * 86400))
+        self.assertFalse(self.v("m", 100).public(None, None)["hasRoom"])
 
     def test_excludes_maxed_others_unsigned_low(self):
         views = [self.v("max", 100), self.v("busy", 0, others_using=1), self.v("low", 95),
@@ -436,10 +469,13 @@ class SwitchTests(Env):
         svc.refresh(force=True)
         self.assertEqual(svc.snapshot()["claude"]["sessions"], 3)
         job = svc.start_switch("claude", "claude-2", "limit", "test", pct=100)
+
+        def states():
+            return {i["name"]: i["state"] for i in job.public()["sessions"]}
         # Busy session must not be touched while busy.
-        time.sleep(3)
-        pub = job.public()
-        states = {i["name"]: i["state"] for i in pub["sessions"]}
+        self.assertTrue(util.wait_until(lambda: states().get("Alpha") == "moved" and states().get("Charlie") == "moved",
+                                        40, 0.2), states())
+        states = states()
         self.assertEqual(states["Alpha"], "moved")
         self.assertEqual(states["Charlie"], "moved")
         self.assertEqual(states["Bravo"], "waiting-turn")

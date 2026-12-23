@@ -225,6 +225,16 @@ def proc_start_epoch(pid: int) -> float | None:
         return None
 
 
+def proc_ppid(pid: int) -> int | None:
+    """Field 4 of /proc/<pid>/stat: the parent pid."""
+    try:
+        with open(f"/proc/{pid}/stat", "r") as f:
+            s = f.read()
+        return int(s[s.rindex(")") + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def proc_state(pid: int) -> str | None:
     """Field 3 of /proc/<pid>/stat: R, S, D, Z (zombie), X (dead) ..."""
     try:

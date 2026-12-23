@@ -33,6 +33,9 @@ DEFAULTS = {
         "remoteControl": True,
         "sharedFrom": None,
         "settingsTemplate": None,
+        # Auto-switch preference, best first (account ids). Accounts not
+        # listed follow in config order. Set by dragging rows on the phone.
+        "order": [],
     },
     "codex": {
         "accounts": [],
@@ -41,9 +44,26 @@ DEFAULTS = {
         "threshold": 100,
         "preArm": 95,
         "exclude": [],
+        "order": [],
     },
     "switch": {
-        "idleWaitMinutes": 20,
+        # How long a busy session gets to finish its turn before the switch
+        # moves on to the rest. It keeps being retried after that, and moves
+        # the moment it is idle, for up to busyRetryMinutes in all.
+        "idleWaitMinutes": 10,
+        "busyRetryMinutes": 120,
+        # Before a switch: prove the target's login works ("message": one
+        # tiny prompt on the cheapest model; "status": only `claude auth
+        # status`). A check younger than prearmFreshMinutes is reused.
+        "prearmProbe": "message",
+        "prearmFreshMinutes": 30,
+        "prearmTimeoutSeconds": 90,
+        # Remote Control must show up in the restarted session's record
+        # within this many seconds; else /remote-control is typed into it
+        # once it is idle (keeper and tmux sessions only).
+        "remoteControlSeconds": 45,
+        # How long "Switch back" stays offered after a switch.
+        "undoMinutes": 120,
         "spacingSeconds": 6,
         "exitWaitSeconds": 15,
         "verifySeconds": 30,
@@ -56,6 +76,10 @@ DEFAULTS = {
         "distro": "Ubuntu",
         "wrap": [],
         "path": None,
+        # Restart a moved session in its own tab: through the tab keeper it
+        # runs under, or by adopting the tab's terminal (the shell below it
+        # is paused while the session runs, and resumes when it exits).
+        "sameTab": True,
     },
     "bins": {
         "claude": "claude",
@@ -183,6 +207,9 @@ class Config:
                     raise ConfigError(f"{p}.{key} must be a number from {lo} to {hi}")
             if sec["preArm"] > sec["threshold"]:
                 raise ConfigError(f"{p}.preArm must not be above {p}.threshold")
+            order = sec.get("order") or []
+            if not isinstance(order, list) or not all(isinstance(x, str) and ID_RE.match(x) for x in order):
+                raise ConfigError(f"{p}.order must be a list of account ids")
             seen = set()
             for a in sec.get("accounts", []):
                 if not isinstance(a, dict) or not isinstance(a.get("id"), str) or not ID_RE.match(a["id"]):
@@ -202,6 +229,11 @@ class Config:
                     raise ConfigError(f"codex.{a['id']}: needs home")
         if d["launcher"]["mode"] not in ("auto", "tmux", "wt", "exec"):
             raise ConfigError("launcher.mode must be auto, tmux, wt or exec")
+        iw = d["switch"].get("idleWaitMinutes")
+        if not isinstance(iw, (int, float)) or isinstance(iw, bool) or not 0 < iw <= 120:
+            raise ConfigError("switch.idleWaitMinutes must be a number from 0 to 120")
+        if d["switch"].get("prearmProbe") not in ("message", "status", "off"):
+            raise ConfigError("switch.prearmProbe must be message, status or off")
 
     # ---- writing (labels and auto-switch settings only) ----
     def save(self) -> None:
@@ -210,10 +242,19 @@ class Config:
         raw = util.read_json(self.path, {}) or {}
         for p in PROVIDERS:
             raw.setdefault(p, {})
-            for key in ("autoSwitch", "threshold", "preArm"):
+            for key in ("autoSwitch", "threshold", "preArm", "order"):
                 raw[p][key] = self.data[p][key]
             raw[p]["accounts"] = self.data[p]["accounts"]
+        raw.setdefault("switch", {})
+        raw["switch"]["idleWaitMinutes"] = self.data["switch"]["idleWaitMinutes"]
         util.atomic_write_json(self.path, raw)
+
+    def ordered(self, provider: str) -> list[Account]:
+        """Accounts in the person's preference order (config order for the rest)."""
+        order = [x for x in (self.data[provider].get("order") or [])]
+        rank = {a: i for i, a in enumerate(order)}
+        accts = self.accounts[provider]
+        return sorted(accts, key=lambda a: (rank.get(a.id, len(order)), accts.index(a)))
 
 
 def load(path: str | None = None) -> Config:

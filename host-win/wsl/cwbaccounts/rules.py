@@ -4,9 +4,12 @@ Plan section 4.2:
 - Eligible: signed in (or a ready pool token), no blocking window at or over
   the threshold, nobody else using it, not excluded, at least 10 points of
   headroom.
-- Best: the most headroom; among accounts within 15 points of the top, the
-  soonest weekly reset (that headroom expires first); then the most recently
-  used (warm caches).
+- Best: the MOST room (100 minus the fuller of the 5-hour and weekly
+  windows). Accounts within 5 points of the top count as equal; among those
+  the person's drag order wins, then the soonest weekly reset (that room
+  expires first), then the most recently used (warm caches).
+- Has room: eligible (the phone's "has room" badge).
+- Login warning: a native login that ends within 10 days.
 """
 
 from __future__ import annotations
@@ -16,7 +19,8 @@ from dataclasses import dataclass, field
 from . import util
 
 MIN_HEADROOM = 10
-NEAR_TOP = 15
+NEAR_TOP = 5
+LOGIN_WARN_DAYS = 10
 
 
 @dataclass
@@ -38,6 +42,7 @@ class AccountView:
     login_expires_at: float | None = None
     remote_control: bool = False
     wrong_account: bool = False     # the dir is signed in to another account than its usage row
+    rank: int = 0                   # place in the person's auto-switch order (0 = first)
     # computed
     blocking_pct: float | None = None
     headroom: float | None = None
@@ -63,8 +68,18 @@ class AccountView:
             "active": self.id == active, "best": self.id == best,
             "backAt": util.iso(self.back_at),
             "loginExpiresAt": util.iso(self.login_expires_at),
+            "loginWarn": login_warn(self.login_expires_at),
             "remoteControl": self.remote_control,
+            "hasRoom": self.eligible,
+            "rank": self.rank,
         }
+
+
+def login_warn(expires: float | None, now: float | None = None) -> bool:
+    """True when a login ends within LOGIN_WARN_DAYS (or has ended)."""
+    if expires is None:
+        return False
+    return expires - (now if now is not None else util.now()) <= LOGIN_WARN_DAYS * 86400
 
 
 def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window_s: float) -> AccountView:
@@ -108,18 +123,22 @@ def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window
     return v
 
 
-def pick_best(views: list[AccountView], last_used: dict, exclude_id: str | None = None) -> AccountView | None:
-    cands = [v for v in views if v.eligible and v.id != exclude_id]
+def pick_best(views: list[AccountView], last_used: dict, exclude_id: str | None = None,
+              skip: set | None = None) -> AccountView | None:
+    """The eligible account with the most room (see the module notes).
+    `skip`: ids that failed their pre-arm check a moment ago."""
+    cands = [v for v in views if v.eligible and v.id != exclude_id and v.id not in (skip or ())]
     if not cands:
         return None
     known = [v for v in cands if v.headroom is not None]
     if not known:
-        # No usage data at all: the most recently used signed-in account.
-        return max(cands, key=lambda v: last_used.get(v.id, 0))
+        # No usage data at all: the person's order, then the most recently used.
+        return min(cands, key=lambda v: (v.rank, -last_used.get(v.id, 0)))
     top = max(v.headroom for v in known)
     near = [v for v in known if v.headroom >= top - NEAR_TOP]
     far_future = float("inf")
-    near.sort(key=lambda v: (v.resets_week if v.resets_week else far_future, -last_used.get(v.id, 0), -v.headroom))
+    near.sort(key=lambda v: (v.rank, v.resets_week if v.resets_week else far_future,
+                             -last_used.get(v.id, 0), -v.headroom))
     return near[0]
 
 

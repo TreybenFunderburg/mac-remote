@@ -6,10 +6,20 @@ For each session (account spike, section 5):
 2. SIGTERM the exact pid (checked against its start time) and wait for it to
    exit and for its registry record to go;
 3. check that nothing else has the conversation open (two-writer guard);
-4. start it again in the same pane or a new tab with the target account,
-   `--resume <absolute transcript>`, the same model and permission mode,
-   `--remote-control <name>` (native accounts), and a short continue prompt;
-5. check that a live registry entry for the conversation appears.
+4. start it again IN THE SAME TAB (tab keeper hand-off, the same tmux pane,
+   or by adopting the tab's terminal; a new tab only when none of those
+   fit) with the target account, `--resume <absolute transcript>`, the same
+   model and permission mode, `--remote-control <name>` (native accounts),
+   and a short continue prompt;
+5. verify it is back: the process is up on the target account, the
+   transcript is growing again, and Remote Control is registered (its
+   record carries a Remote Control session id). If Remote Control does not
+   come back by itself, `/remote-control <name>` is typed into the session
+   once it is idle (keeper and tmux sessions only).
+
+Busy sessions are never cut: the rest move first, and a busy one is tried
+again every pass and moves the moment its turn ends (for up to
+`busyRetryMinutes`; "Move anyway" cuts it after Face ID).
 
 One switch per tool at a time (a lock file held for the whole job), one move
 per conversation at a time (a per-session lock), and every move is written to
@@ -33,12 +43,21 @@ import sys
 import threading
 import time
 
-from . import claudecfg, registry, util
+from . import claudecfg, keeper, registry, util
 from .config import Account, Config
-from .launcher import LaunchError, LaunchSpec, launch
+from .launcher import LaunchError, LaunchSpec, launch, plan_for, write_script
 
 MOVED = "moved"
-DONE_STATES = ("moved", "gone", "still-busy", "failed", "skipped", "cancelled")
+DONE_STATES = ("moved", "gone", "failed", "skipped", "cancelled", "left-busy")
+RC_URL_RE = re.compile(r"^session_[A-Za-z0-9]{8,64}$")
+
+
+def remote_control_url(bridge) -> str | None:
+    """The claude.ai link of a Remote Control session id (opens in the
+    Claude app when it is installed)."""
+    if isinstance(bridge, str) and RC_URL_RE.match(bridge):
+        return "https://claude.ai/code/" + bridge
+    return None
 
 
 def reason_text(reason: str, from_label: str, pct: float | None) -> str:
@@ -66,6 +85,13 @@ def continue_prompt(from_label: str, to_label: str, reason: str, pct: float | No
     return p
 
 
+def _size(path: str) -> int:
+    try:
+        return os.stat(path).st_size
+    except OSError:
+        return -1
+
+
 def _tmux_target(cfg: Config, s) -> tuple[str | None, str | None]:
     env = util.proc_env_keys(s.pid, ("TMUX", "TMUX_PANE"))
     socket = env.get("TMUX", "").split(",")[0] or None
@@ -78,7 +104,8 @@ def _tmux_target(cfg: Config, s) -> tuple[str | None, str | None]:
 
 class SwitchJob(threading.Thread):
     def __init__(self, svc, provider: str, target: Account, reason: str, initiator: str,
-                 pct: float | None = None, lock: util.FileLock | None = None):
+                 pct: float | None = None, lock: util.FileLock | None = None, auto_target: bool = False,
+                 undo_of: dict | None = None):
         super().__init__(daemon=True, name=f"switch-{provider}")
         self.svc = svc
         self.cfg: Config = svc.cfg
@@ -88,6 +115,10 @@ class SwitchJob(threading.Thread):
         self.initiator = initiator
         self.pct = pct
         self.lock = lock
+        # The helper picked the target (auto-switch, "best"): a target whose
+        # login fails its check is skipped for the next best one.
+        self.auto_target = auto_target
+        self.undo_of = undo_of
         self.cancel_event = threading.Event()
         self.forced: set[str] = set()
         self.items: dict[str, dict] = {}
@@ -96,6 +127,8 @@ class SwitchJob(threading.Thread):
         self.started = util.now()
         self.finished: float | None = None
         self.from_ids: set[str] = set()
+        self.previous_active: str | None = None
+        self.prearm: dict | None = None
         self._mu = threading.Lock()
 
     # ---- public view ----
@@ -105,10 +138,11 @@ class SwitchJob(threading.Thread):
         return {
             "provider": self.provider, "state": self.state, "reason": self.reason,
             "initiator": self.initiator, "to": self.target.id, "toLabel": self.target.label,
-            "from": sorted(self.from_ids), "startedAt": util.iso(self.started),
-            "finishedAt": util.iso(self.finished),
+            "from": sorted(self.from_ids), "previous": self.previous_active,
+            "startedAt": util.iso(self.started), "finishedAt": util.iso(self.finished),
+            "prearm": self.prearm, "undo": bool(self.undo_of),
             "counts": {s: sum(1 for i in items if i["state"] == s) for s in
-                       ("queued", "waiting-turn", "waiting-background", "moving") + DONE_STATES},
+                       ("queued", "waiting-turn", "waiting-background", "still-busy", "moving") + DONE_STATES},
             "sessions": items,
         }
 
@@ -126,12 +160,11 @@ class SwitchJob(threading.Thread):
     def force(self, session_id: str) -> bool:
         with self._mu:
             it = self.items.get(session_id)
-            if not it:
+            if not it or it["state"] in DONE_STATES:
                 return False
             self.forced.add(session_id)
             if it["state"] == "still-busy":
                 it["state"] = "queued"
-                it["queuedAt"] = util.now()
         self._emit()
         return True
 
@@ -160,7 +193,7 @@ class SwitchJob(threading.Thread):
                 return
             self.items[key] = {"sessionId": key, "name": s.name, "from": s.account.id,
                                "fromLabel": s.account.label, "state": "queued", "status": s.status,
-                               "queuedAt": util.now()}
+                               "queuedAt": util.now(), "checks": {}}
             self.order.append(key)
             self.from_ids.add(s.account.id)
 
@@ -178,8 +211,36 @@ class SwitchJob(threading.Thread):
             self._emit()
             self.svc.switch_finished(self)
 
+    def _prearm(self) -> bool:
+        """Prove the target's login works before anything moves. With an
+        auto-picked target, a failing one is skipped for the next best."""
+        tried: set[str] = set()
+        while True:
+            self.state = "checking"
+            self._emit()
+            res = self.svc.prearm_check(self.provider, self.target)
+            self.prearm = {"account": self.target.id, "label": self.target.label, **res}
+            self._emit()
+            if res.get("ok"):
+                return True
+            tried.add(self.target.id)
+            self.svc.log(f"switch {self.provider}: {self.target.id} failed its sign-in check ({res.get('error')})")
+            if not self.auto_target or self.cancel_event.is_set():
+                return False
+            nxt = self.svc.best(self.provider, skip=tried | self.svc.prearm_failed_ids(self.provider))
+            if not nxt:
+                return False
+            acct = self.cfg.account(self.provider, nxt.id)
+            if acct is None:
+                return False
+            self.target = acct
+
     def _run(self):
         sw = self.cfg.switch
+        self.previous_active = self.svc.state.read()[self.provider]["active"]
+        if not self._prearm():
+            self.state = "failed"
+            return
         self.svc.set_active(self.provider, self.target.id, why=f"switch ({self.reason})")
         live = self._scan()
         for s in live.values():
@@ -188,6 +249,7 @@ class SwitchJob(threading.Thread):
         self.state = "running"
         self._emit()
         idle_wait = float(sw["idleWaitMinutes"]) * 60
+        busy_cap = max(idle_wait, float(sw.get("busyRetryMinutes", 120)) * 60)
         spacing = float(sw["spacingSeconds"])
         last_move = 0.0
         while True:
@@ -219,9 +281,16 @@ class SwitchJob(threading.Thread):
                 forced = key in self.forced
                 if not (s.idle or forced):
                     waited = util.now() - it["queuedAt"]
-                    if waited > idle_wait:
-                        self._set(key, state="still-busy", status=s.status,
-                                  note=f"still {s.status} after {idle_wait / 60:.0f} min; tap Move anyway to cut it")
+                    if waited > busy_cap:
+                        self._set(key, state="left-busy", status=s.status,
+                                  note=f"still {s.status} after {busy_cap / 60:.0f} min; left on {s.account.label}")
+                    elif waited > idle_wait:
+                        # The rest have moved on; this one is retried every
+                        # pass and moves the moment its turn ends.
+                        if it["state"] != "still-busy" or it.get("status") != s.status:
+                            self._set(key, state="still-busy", status=s.status,
+                                      note=f"still {s.status} after {idle_wait / 60:.0f} min; it moves when its turn ends"
+                                           " (or tap Move anyway)")
                     else:
                         st = "waiting-background" if s.status == "shell" else "waiting-turn"
                         if it["state"] != st or it.get("status") != s.status:
@@ -233,11 +302,14 @@ class SwitchJob(threading.Thread):
                 result = self.move(s, forced)
                 last_move = util.now()
                 moved_one = True
+                if result.get("state") == "waiting-turn":
+                    # A turn started right before the stop: back in the queue.
+                    result["state"] = "waiting-turn" if util.now() - it["queuedAt"] <= idle_wait else "still-busy"
                 self._set(key, **result)
             if self.cancel_event.wait(1.0):
                 continue
         items = [self.items[k] for k in self.order]
-        bad = [i for i in items if i["state"] in ("failed", "still-busy")]
+        bad = [i for i in items if i["state"] in ("failed", "left-busy")]
         self.state = "partial" if bad else "done"
 
     # ---- one move ----
@@ -263,7 +335,8 @@ class SwitchJob(threading.Thread):
                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log,
                                      env=env, cwd="/", start_new_session=True)
         sw = self.cfg.switch
-        limit = float(sw["exitWaitSeconds"]) + 2 * float(sw["verifySeconds"]) + 60
+        limit = (float(sw["exitWaitSeconds"]) + 2 * float(sw["verifySeconds"])
+                 + float(sw.get("remoteControlSeconds", 45)) + 150)
         end = util.now() + limit
         result = None
         while util.now() < end:
@@ -310,7 +383,7 @@ class SwitchJob(threading.Thread):
             "from": s.account.id, "to": self.target.id, "reason": self.reason, "initiator": self.initiator,
             "oldPid": s.pid, "newPid": res.get("newPid"), "statusBefore": s.status, "forced": forced,
             "result": res["state"], "note": res.get("note"), "launch": res.get("launch"),
-            "seconds": res["seconds"],
+            "checks": res.get("checks"), "seconds": res["seconds"],
         })
         return res
 
@@ -358,11 +431,10 @@ class SwitchJob(threading.Thread):
         why = self._still_open_claude(s.session_id, transcript, except_pid=s.pid)
         if why:
             return {"state": "failed", "note": f"left running: {why} (two-writer guard)"}
-        if not self._stop(s.pid, s.proc_start, s.record_path):
-            return {"state": "failed", "note": "did not exit within the wait; left running on the old account"}
-        why = self._still_open_claude(s.session_id, transcript)
-        if why:
-            return {"state": "failed", "note": f"not restarted: {why} (two-writer guard)"}
+        try:
+            plan = plan_for(self.cfg, s.pid, socket, pane)
+        except LaunchError as e:
+            return {"state": "failed", "note": f"left running: {e}"}
 
         def build(target: Account, prompt: str | None) -> tuple[list[str], dict]:
             # Carried flags first (--add-dir takes several values), then
@@ -396,11 +468,40 @@ class SwitchJob(threading.Thread):
             claudecfg.mark_onboarded(self.target)
             trust_note = claudecfg.carry_trust(s.account, self.target, s.cwd)
         argv, env = build(self.target, prompt)
-        how = launch(self.cfg, LaunchSpec(argv, env, s.cwd, s.name, socket, pane))
+        spec = LaunchSpec(argv, env, s.cwd, s.name, socket, pane)
+        size_before = _size(transcript)
+        keeper_pid = None
+        if plan.mode == "handoff":
+            # The keeper starts the next session in this tab the moment the
+            # old one exits.
+            script = write_script(self.cfg, spec, keep_shell=False)
+            keeper.write_handoff(self.cfg.state_dir, plan.keeper_pid, script, s.session_id)
+            keeper_pid = plan.keeper_pid
+            if not self._stop(s.pid, s.proc_start, s.record_path):
+                return {"state": "failed", "note": "did not exit within the wait; it starts on the new account when it exits"}
+            how = {"mode": "handoff", "where": "same tab"}
+        elif plan.mode == "adopt":
+            how, err = self._adopt(s, transcript, plan, spec)
+            if err:
+                return {"state": "failed", "note": err}
+            keeper_pid = how.pop("keeperPid", None)
+        else:
+            if not self._stop(s.pid, s.proc_start, s.record_path):
+                return {"state": "failed", "note": "did not exit within the wait; left running on the old account"}
+            why = self._still_open_claude(s.session_id, transcript)
+            if why:
+                return {"state": "failed", "note": f"not restarted: {why} (two-writer guard)"}
+            how = launch(self.cfg, spec)
         new = self._verify_claude(s.session_id, transcript, self.target)
         if new:
+            checks = self._check_back(new, transcript, size_before, plan, keeper_pid, s.name)
             note = trust_note if self.target.native else "pool account: Remote Control is not available"
-            return {"state": MOVED, "newPid": new.pid, "launch": how, "note": note}
+            if self.target.native and not checks.get("remoteControl"):
+                rc = "Remote Control did not come back; type /remote-control in the session"
+                note = f"{note}; {rc}" if note else rc
+            return {"state": MOVED, "newPid": new.pid, "launch": how, "note": note, "checks": checks,
+                    "remoteControlUrl": checks.pop("url", None), "account": self.target.id,
+                    "accountLabel": self.target.label}
         # Not up in time. A slow start (a new tab, MCP servers) can still be
         # coming up: if any process has the conversation on its command line
         # or open, starting it on the old account too would make two writers.
@@ -420,6 +521,88 @@ class SwitchJob(threading.Thread):
         return {"state": "failed", "launch": how,
                 "note": "did not start on the new account; " +
                         ("restarted on the old account" if back else "restart on the old account failed too")}
+
+    def _adopt(self, s, transcript: str, plan, spec: LaunchSpec) -> tuple[dict, str | None]:
+        """Pause the tab's shell, stop the session, and run the next one in
+        the same tab through a keeper. The shell is never left paused when
+        something fails."""
+        try:
+            os.kill(plan.stop_pid, signal.SIGSTOP)
+        except (ProcessLookupError, PermissionError):
+            return {}, "left running: could not pause the tab's shell"
+        ok = False
+        try:
+            if not self._stop(s.pid, s.proc_start, s.record_path):
+                return {}, "did not exit within the wait; left running on the old account"
+            why = self._still_open_claude(s.session_id, transcript)
+            if why:
+                return {}, f"not restarted: {why} (two-writer guard)"
+            script = write_script(self.cfg, spec, keep_shell=False)
+            env = dict(os.environ)
+            env.update(plan.term_env)
+            env.setdefault("TERM", "xterm-256color")
+            kpid = keeper.spawn_keeper(self.cfg.state_dir, plan.tty, script, plan.stop_pid, plan.stop_start,
+                                       env, self.cfg.path)
+            ok = True
+            return {"mode": "adopt", "where": "same tab", "keeperPid": kpid}, None
+        finally:
+            if not ok:
+                keeper.resume_shell(plan.stop_pid, plan.stop_start)
+
+    def _check_back(self, new, transcript: str, size_before: int, plan, keeper_pid: int | None,
+                    name: str) -> dict:
+        """After the new process registered: is the transcript growing, and
+        is Remote Control on? Types /remote-control once if it did not come
+        back by itself (only where the helper can type: keeper or tmux)."""
+        sw = self.cfg.switch
+        checks = {"process": True, "transcript": False, "remoteControl": False}
+        want_rc = self.target.native and self.cfg.section("claude").get("remoteControl", True)
+        rc_wait = float(sw.get("remoteControlSeconds", 45))
+        end = util.now() + max(rc_wait, float(sw["verifySeconds"]))
+        typed = False
+        while True:
+            if not checks["transcript"] and _size(transcript) > size_before:
+                checks["transcript"] = True
+            rec = util.read_json(new.record_path) or {}
+            url = remote_control_url(rec.get("bridgeSessionId"))
+            if url:
+                checks["remoteControl"] = True
+                checks["url"] = url
+            done = checks["transcript"] and (checks["remoteControl"] or not want_rc)
+            if done or not new.alive():
+                break
+            if util.now() >= end:
+                if want_rc and not checks["remoteControl"] and not typed:
+                    typed = True
+                    if self._type_remote_control(new, plan, keeper_pid, name):
+                        checks["typedRemoteControl"] = True
+                        end = util.now() + 20
+                        continue
+                break
+            time.sleep(0.5)
+        if not want_rc:
+            checks.pop("remoteControl", None)
+        return checks
+
+    def _type_remote_control(self, new, plan, keeper_pid: int | None, name: str) -> bool:
+        """Type `/remote-control <name>` into the session, only while it is
+        idle at its prompt and still has no Remote Control (typed into a
+        connected session it would open the status panel instead)."""
+        safe = "".join(c for c in name if c.isalnum() or c in " ._-")[:40].strip()
+        text = "/remote-control" + (f" {safe}" if safe else "")
+        if not util.wait_until(lambda: (util.read_json(new.record_path) or {}).get("status") == "idle", 90, 0.5):
+            return False
+        rec = util.read_json(new.record_path) or {}
+        if rec.get("bridgeSessionId") or rec.get("status") != "idle":
+            return False
+        if keeper_pid and util.proc_alive(keeper_pid, None):
+            return keeper.write_inject(self.cfg.state_dir, keeper_pid, text)
+        if plan.mode == "tmux" and plan.tmux_pane:
+            from .launcher import _tmux
+            r1 = _tmux(self.cfg, plan.tmux_socket, "send-keys", "-t", plan.tmux_pane, "-l", text)
+            r2 = _tmux(self.cfg, plan.tmux_socket, "send-keys", "-t", plan.tmux_pane, "Enter")
+            return r1.returncode == 0 and r2.returncode == 0
+        return False
 
     def _resume_pending(self, transcript: str) -> str | None:
         """A live process of ours (not a zombie) that is starting this

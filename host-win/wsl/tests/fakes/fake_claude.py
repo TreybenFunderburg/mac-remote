@@ -28,7 +28,7 @@ def fake_email():
 if args[:2] == ["auth", "status"]:
     print(json.dumps({"loggedIn": os.path.exists(os.path.join(cfg, "fake-login")), "authMethod": "claude.ai",
                       "email": fake_email(), "subscriptionType": "max",
-                      "loginExpiresAt": "2027-06-01T00:00:00Z"}))
+                      "loginExpiresAt": os.environ.get("FAKE_LOGIN_EXPIRES") or "2027-06-01T00:00:00Z"}))
     sys.exit(0)
 
 if args[:2] == ["auth", "login"]:
@@ -46,6 +46,19 @@ if args[:2] == ["auth", "login"]:
         sys.exit(0)
     print("Invalid code")
     sys.exit(1)
+
+if "-p" in args:
+    # The pre-arm probe: one tiny prompt. FAKE_PROBE_FAIL_DIR makes it fail.
+    log = os.environ.get("FAKE_LOG")
+    if log:
+        with open(log, "a") as f:
+            f.write(json.dumps({"pid": os.getpid(), "argv": args, "configDir": os.environ.get("CLAUDE_CONFIG_DIR"),
+                                "probe": True}) + "\n")
+    if os.environ.get("FAKE_PROBE_FAIL_DIR") and os.path.realpath(cfg) == os.path.realpath(os.environ["FAKE_PROBE_FAIL_DIR"]):
+        print("OAuth error: refresh token invalid", file=sys.stderr)
+        sys.exit(1)
+    print("OK")
+    sys.exit(0)
 
 if os.environ.get("FAKE_FAIL_DIR") and os.path.realpath(cfg) == os.path.realpath(os.environ["FAKE_FAIL_DIR"]):
     sys.exit(1)
@@ -89,8 +102,14 @@ ctl = os.environ.get("FAKE_CTL")
 started = int(time.time() * 1000)
 
 
+rc = "--remote-control" in args and not (ctl and os.path.exists(os.path.join(ctl, "no-rc")))
+
+
 def write(status):
-    rec = {"pid": os.getpid(), "procStart": proc_start, "sessionId": sid, "cwd": os.getcwd(), "name": name,
+    bridge = None
+    if rc and time.time() * 1000 - started > 400:
+        bridge = "session_FAKE" + sid.replace("-", "")[:16]
+    rec = {"bridgeSessionId": bridge,"pid": os.getpid(), "procStart": proc_start, "sessionId": sid, "cwd": os.getcwd(), "name": name,
            "status": status, "statusUpdatedAt": int(time.time() * 1000), "kind": "interactive",
            "startedAt": started, "peerToken": "fake-peer-token-never-read", "waitingFor": None}
     tmp = rec_path + ".tmp"
@@ -122,7 +141,8 @@ while True:
                 status = f.read().strip() or "idle"
         except OSError:
             pass
-    if status != last:
+    cur = (status, rc and time.time() * 1000 - started > 400)
+    if cur != last:
         write(status)
-        last = status
+        last = cur
     time.sleep(0.1)

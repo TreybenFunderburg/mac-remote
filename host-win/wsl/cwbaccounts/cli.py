@@ -152,6 +152,11 @@ def main(argv=None) -> int:
     sub.add_parser("serve", help="JSON lines on stdin/stdout, for the Windows host")
     mo = sub.add_parser("move-one", help=argparse.SUPPRESS)   # the detached mover; started by serve
     mo.add_argument("spec")
+    kp = sub.add_parser("keep", help=argparse.SUPPRESS)      # the tab keeper; started by a mover
+    kp.add_argument("--tty", required=True)
+    kp.add_argument("--script", required=True)
+    kp.add_argument("--stop-pid", type=int)
+    kp.add_argument("--stop-start")
     sub.add_parser("snapshot", help="print the Usage page data once")
     sub.add_parser("check-config", help="validate the config and print the accounts")
     sw = sub.add_parser("switch-all", help="move every session to another account now")
@@ -177,6 +182,9 @@ def main(argv=None) -> int:
         os.environ["PATH"] = cfg.data["path"]
     if a.cmd == "serve":
         return cmd_serve(cfg)
+    if a.cmd == "keep":
+        from .keeper import run_keeper
+        return run_keeper(cfg.state_dir, a.tty, a.script, a.stop_pid, a.stop_start or None, log=_stderr)
     if a.cmd == "move-one":
         from .switcher import run_move_one
         return run_move_one(cfg, a.spec, log=_stderr)
