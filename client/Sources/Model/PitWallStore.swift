@@ -191,6 +191,8 @@ final class PitWallStore: ObservableObject {
     }
 
     var isAvailable: Bool { source?.isAvailable ?? false }
+    /// The control connection is up (the mock counts as up).
+    var isConnected: Bool { source?.isConnected ?? false }
 
     // MARK: Derived
 

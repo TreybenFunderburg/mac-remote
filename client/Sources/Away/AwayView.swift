@@ -144,10 +144,9 @@ extension PitWallStore {
 
 struct PowerPage: View {
     @EnvironmentObject var store: PitWallStore
-    @EnvironmentObject var client: RemoteClient
     @Binding var confirm: ActionItem?
 
-    private var online: Bool { client.status == .connected && store.isAvailable }
+    private var online: Bool { store.isConnected && store.isAvailable }
 
     private let rows: [(id: String, label: String, risk: ActionRisk, warning: String)] = [
         ("pc.restart", "Restart PC", .high, "Windows restarts. Sessions close; the app is back after sign-in or at the lock screen."),
@@ -344,7 +343,6 @@ struct WakeControl: View {
 
 struct TripPage: View {
     @EnvironmentObject var store: PitWallStore
-    @EnvironmentObject var client: RemoteClient
     @Binding var confirm: ActionItem?
 
     var body: some View {
@@ -357,7 +355,7 @@ struct TripPage: View {
                 }
             }
         } else {
-            Text(client.status == .connected ? "Waiting for the PC's checklist." : "Connect to the PC to see the checklist.")
+            Text(store.isConnected ? "Waiting for the PC's checklist." : "Connect to the PC to see the checklist.")
                 .font(.pitSubhead).foregroundStyle(Pit.ink2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(14).pitCard()
