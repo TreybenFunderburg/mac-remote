@@ -24,6 +24,7 @@ public enum MessageType : byte
     ScrollPhased = 0x17,
     SetQuality = 0x20,
     // v2, client -> host
+    /// [u8 index] into the host's last DisplayList.
     SelectDisplay = 0x21,
     SetQuality2 = 0x22,
     /// Empty. Asks for the PC's clipboard text; answered with ClipboardText.
@@ -34,6 +35,10 @@ public enum MessageType : byte
     Pong = 0x25,
 
     // host -> client
+    /// The PC's monitors, sent after helloOK and after every switch:
+    /// [u8 count][u8 current index] then per monitor [u16 width][u16 height]
+    /// [u8 flags: bit0 primary], in pixels. The client offers a picker if count > 1.
+    DisplayList = 0x0B,
     HelloOK = 0x02,
     HelloFail = 0x03,
     /// H.264 access unit, AVCC framed. First byte: 1 = keyframe, 0 = delta.

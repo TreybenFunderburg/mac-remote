@@ -29,6 +29,7 @@ string? host = null, pairFile = null, dump = null, frameOut = null, scriptFile =
 int port = 0, frames = 60;
 double seconds = 0;   // with --seconds, stop after this long instead of after N frames
 bool wrongKey = false, clipboardGet = false;
+int selectDisplay = 0;     // 1-based monitor to switch to 3 s after the first frame
 double throttleKbps = 0, throttleAfter = 0, throttleFor = 1e9;
 for (int i = 0; i < args.Length; i++)
 {
@@ -47,6 +48,7 @@ for (int i = 0; i < args.Length; i++)
         case "--throttle-after": throttleAfter = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--throttle-for": throttleFor = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--clipboard-get": clipboardGet = true; break;
+        case "--select-display": selectDisplay = int.Parse(args[++i]); break;
         default: host = args[i]; break;
     }
 }
@@ -165,6 +167,25 @@ while (true)
             break;
         case MessageType.CursorPos:
             break;
+        case MessageType.DisplayList:
+            {
+                var sb = new StringBuilder($"{DateTime.Now:HH:mm:ss.fff} displayList: {p[0]} monitor(s), current {p[1] + 1}:");
+                for (int d = 0; d < p[0] && 2 + 5 * d + 5 <= p.Length; d++)
+                    sb.Append($" [{d + 1}] {(p[2 + 5 * d] << 8) | p[3 + 5 * d]}x{(p[4 + 5 * d] << 8) | p[5 + 5 * d]}{((p[6 + 5 * d] & 1) != 0 ? " primary" : "")}");
+                Console.WriteLine(sb);
+                if (selectDisplay > 0)
+                {
+                    int want = selectDisplay - 1;
+                    selectDisplay = 0;
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(3000);
+                        Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} sending selectDisplay {want + 1}");
+                        await SendAsync(MessageType.SelectDisplay, [(byte)want]);
+                    });
+                }
+                break;
+            }
         case MessageType.ClipboardText:
             Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} clipboardText: {p.Length} bytes (text not shown)");
             break;

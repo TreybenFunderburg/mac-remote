@@ -172,11 +172,13 @@ sealed class Server
     // rate); with Auto on, the host adapts below them (AdaptLoop).
     int _ceilBps, _ceilFps, _ceilWidth;
     bool _auto = true;
+    string? _display;   // DXGI device name chosen by the client; null = primary
     long _lastRebuild;
 
     Streamer CreateStreamer(int maxWidth, int fps, int bps)
     {
-        var st = new Streamer(fps, bps, maxWidth, _opt.ConstantRate, _log, _opt.TestAllKeyframes);
+        var st = new Streamer(fps, bps, maxWidth, _opt.ConstantRate, _log, _opt.TestAllKeyframes, _display);
+        StreamedMonitor.Rect = st.DesktopRect;
         st.Config += cfg =>
         {
             _lastConfig = cfg;
@@ -242,6 +244,7 @@ sealed class Server
             var cfg = _lastConfig ?? _streamer.CurrentConfig;
             if (cfg is not null) s.Enqueue(MessageType.VideoConfig, cfg);
             s.Ready = true;
+            SendDisplayList(s);
             _streamer.RequestKeyframe();
             if (_opt.FocusDetection)
             {
@@ -282,6 +285,38 @@ sealed class Server
     }
 
     const int MinBps = 300_000;
+
+    /// Tells the client which monitors there are and which one it sees. Call under _gate.
+    void SendDisplayList(Session s)
+    {
+        if (_streamer is null) return;
+        try { s.Enqueue(MessageType.DisplayList, Displays.Payload(Displays.Enumerate(), _streamer.OutputName)); }
+        catch (Exception e) { _log($"listing monitors failed: {e.Message}"); }
+    }
+
+    /// selectDisplay from the client: stream another monitor; input follows it.
+    internal void SelectDisplay(Session s, int index)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_active, s) || _streamer is null) return;
+            var list = Displays.Enumerate();
+            if (index < 0 || index >= list.Count) { _log($"selectDisplay {index + 1}: no such monitor"); SendDisplayList(s); return; }
+            var target = list[index];
+            if (target.DeviceName == _streamer.OutputName) { SendDisplayList(s); return; }
+            var previous = _display;
+            _display = target.DeviceName;
+            int width = _streamer.MaxWidth, fps = _streamer.Fps, bps = _streamer.Bitrate;
+            try { RebuildStreamer(width, fps, bps, $"monitor {index + 1} of {list.Count}, {target.Rect.Width}x{target.Rect.Height}"); }
+            catch (Exception e)
+            {
+                _log($"switching to monitor {index + 1} failed: {e.Message}; staying on the previous one");
+                _display = previous;
+                RebuildStreamer(width, fps, bps, "back to the previous monitor");
+            }
+            SendDisplayList(s);
+        }
+    }
 
     /// Step the picture down at low bitrates (plan 2, adaptive bitrate), with
     /// hysteresis so it doesn't flap: down below 1.5 / 0.6 Mbit/s, back up above 2.0 / 0.9.
@@ -651,7 +686,10 @@ sealed class Session
                             });
                             break;
                         }
-                    // selectDisplay: later. Unknown types are ignored.
+                    case MessageType.SelectDisplay when payload.Length >= 1:
+                        _server?.SelectDisplay(this, payload[0]);
+                        break;
+                    // Unknown types are ignored.
                 }
             }
         }

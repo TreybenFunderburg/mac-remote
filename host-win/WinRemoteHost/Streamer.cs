@@ -13,6 +13,7 @@ sealed class Streamer : IDisposable
     public int Height => _capture.Height;
     public string EncoderName => _encoder.Name;
     public string OutputName => _capture.OutputName;
+    public Win32.RECT DesktopRect => _capture.DesktopRect;
 
     public event Action<byte[]>? Config;
     public event Action<byte[], bool>? Frame;
@@ -54,7 +55,8 @@ sealed class Streamer : IDisposable
     /// interval even when nothing changed, to measure throughput on an idle desktop.
     /// allKeyframes: test only. Every frame is an IDR, so even a still desktop
     /// produces a full-bitrate stream (for congestion tests).
-    public Streamer(int fps, int bitrate, int maxWidth, bool constantRate, Action<string> log, bool allKeyframes = false)
+    public Streamer(int fps, int bitrate, int maxWidth, bool constantRate, Action<string> log, bool allKeyframes = false,
+        string? display = null)
     {
         _fps = fps;
         _captureFps = fps;
@@ -62,7 +64,7 @@ sealed class Streamer : IDisposable
         _constantRate = constantRate || allKeyframes;
         _allKeyframes = allKeyframes;
         _log = log;
-        _capture = new Capture(maxWidth, fps);
+        _capture = new Capture(maxWidth, fps, display);
         try
         {
             _encoder = new Encoder(_capture.Device, _capture.Width, _capture.Height, fps, bitrate, 6, log);

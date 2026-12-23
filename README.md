@@ -235,7 +235,7 @@ it pans to follow the cursor). The app's own UI runs at 120 Hz on ProMotion
 - Dev-signed builds expire in 7 days on a free account, 1 year on a paid one.
   Re-run the install commands above when it stops launching.
 - One client at a time; a second connection displaces the first.
-- Main display only — no multi-monitor picker yet.
+- Mac host: main display only. The Windows host has a monitor picker.
 - No audio.
 
 ## Porting to other platforms (iPad, Windows, …)

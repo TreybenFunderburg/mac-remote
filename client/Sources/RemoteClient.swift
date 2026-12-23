@@ -62,6 +62,10 @@ final class RemoteClient: ObservableObject {
     }
     /// Short notice for the remote view ("Copied from the PC").
     @Published var notice: String?
+    /// The PC's monitors (Windows host), from `displayList`; the picker shows
+    /// when there is more than one.
+    @Published var displays: [HostDisplay] = []
+    @Published var currentDisplay = 0
 
     /// Where the PC's pointer is (normalized), from `cursorPos`; nil until the
     /// host reports it. Not @Published: it changes at the video frame rate.
@@ -416,6 +420,8 @@ final class RemoteClient: ObservableObject {
         sessionBytes = 0
         cursor = nil
         cursorFromHost = false
+        displays = []
+        currentDisplay = 0
         favoriteID = nil
         UIApplication.shared.isIdleTimerDisabled = false
         status = .idle
@@ -479,6 +485,18 @@ final class RemoteClient: ObservableObject {
             cursor = p
             cursorFromHost = true
             onCursor?(p)
+        case .displayList:
+            guard payload.count >= 2 else { break }
+            let b = [UInt8](payload)
+            var list: [HostDisplay] = []
+            for i in 0..<Int(b[0]) where 2 + 5 * i + 5 <= b.count {
+                let o = 2 + 5 * i
+                list.append(HostDisplay(width: Int(b[o]) << 8 | Int(b[o + 1]),
+                                        height: Int(b[o + 2]) << 8 | Int(b[o + 3]),
+                                        primary: b[o + 4] & 1 != 0))
+            }
+            displays = list
+            currentDisplay = Int(b[1])
         case .clipboardText:
             let text = String(decoding: payload, as: UTF8.self)
             UIPasteboard.general.string = text
@@ -565,6 +583,12 @@ final class RemoteClient: ObservableObject {
     /// Asks the PC for its clipboard text; the answer lands on this device's
     /// clipboard (handle(.clipboardText)).
     func requestHostClipboard() { send(.clipboardRequest) }
+
+    /// Streams another of the PC's monitors; input follows it.
+    func selectDisplay(_ index: Int) {
+        guard displays.indices.contains(index), index != currentDisplay else { return }
+        send(.selectDisplay, Data([UInt8(index)]))
+    }
 
     /// Puts this device's clipboard text on the PC's clipboard.
     func sendClipboardToHost() {

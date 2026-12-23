@@ -117,6 +117,7 @@ struct RemoteView: View {
             keyboardButton
             dragLockButton
             Spacer()
+            DisplayMenu()
             QualityMenu()
         }
         .font(.title3)
@@ -229,6 +230,7 @@ struct RemoteView: View {
             dragLockButton
             keyboardButton
             ModeMenu(modes: modes, landscape: landscape)
+            DisplayMenu()
             QualityMenu()
         }
         .foregroundStyle(.white)

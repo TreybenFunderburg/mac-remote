@@ -9,7 +9,7 @@ namespace WinRemote;
 
 /// Turns client input messages into SendInput calls (plan 1.4).
 ///
-/// Coordinates: normalized positions map onto the streamed (primary) monitor,
+/// Coordinates: normalized positions map onto the streamed monitor (StreamedMonitor),
 /// then onto 0..65535 across the virtual desktop. Relative moves are applied as
 /// absolute = cursor + delta, clamped to that monitor, so Windows' "Enhance
 /// pointer precision" doesn't stack on the client's own acceleration.
@@ -98,7 +98,7 @@ sealed class InputInjector : IDisposable
 
     void MoveNormalized(float nx, float ny, string what)
     {
-        var m = PrimaryMonitorRect();
+        var m = StreamedMonitor.Rect;
         int x = m.Left + (int)Math.Round(Math.Clamp(nx, 0f, 1f) * (m.Width - 1));
         int y = m.Top + (int)Math.Round(Math.Clamp(ny, 0f, 1f) * (m.Height - 1));
         MoveTo(x, y, what);
@@ -106,7 +106,7 @@ sealed class InputInjector : IDisposable
 
     void MoveRelative(float dx, float dy)
     {
-        var m = PrimaryMonitorRect();
+        var m = StreamedMonitor.Rect;
         int cx = _x, cy = _y;
         if (!_dryRun && GetCursorPos(out var cp)) { cx = cp.X; cy = cp.Y; }
         else if (!_haveCursor) { cx = m.Left + m.Width / 2; cy = m.Top + m.Height / 2; }

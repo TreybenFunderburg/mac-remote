@@ -119,6 +119,33 @@ struct QualityMenu: View {
     }
 }
 
+struct HostDisplay: Hashable {
+    let width: Int
+    let height: Int
+    let primary: Bool
+}
+
+/// Which of the PC's monitors to see; hidden unless there are two or more.
+struct DisplayMenu: View {
+    @EnvironmentObject var client: RemoteClient
+
+    var body: some View {
+        if client.displays.count > 1 {
+            Menu {
+                ForEach(Array(client.displays.enumerated()), id: \.offset) { i, d in
+                    Button { client.selectDisplay(i) } label: {
+                        let text = "Monitor \(i + 1) · \(d.width)×\(d.height)\(d.primary ? " · main" : "")"
+                        if i == client.currentDisplay { Label(text, systemImage: "checkmark") } else { Text(text) }
+                    }
+                }
+            } label: {
+                Image(systemName: "display.2")
+            }
+            .accessibilityLabel("Monitor")
+        }
+    }
+}
+
 /// fps, and for a Windows host: bitrate, RTT and data used this session.
 struct SessionStats: View {
     @EnvironmentObject var client: RemoteClient
@@ -349,6 +376,7 @@ struct OverlayModeView: View {
                     .foregroundStyle(client.textInputFocused ? Color.orange : Color.white)
             }
             ModeMenu(modes: modes, landscape: landscape)
+            DisplayMenu()
             QualityMenu()
         }
         .font(.title3)

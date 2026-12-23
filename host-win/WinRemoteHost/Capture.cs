@@ -28,6 +28,8 @@ sealed class Capture : IDisposable
     public int Width { get; }   // encode size
     public int Height { get; }
     public string OutputName { get; }
+    /// Where this monitor sits on the virtual desktop, in pixels.
+    public Win32.RECT DesktopRect { get; }
 
     const int PoolSize = 6;
 
@@ -50,7 +52,9 @@ sealed class Capture : IDisposable
     const int DXGI_ERROR_WAIT_TIMEOUT = unchecked((int)0x887A0027);
     const int DXGI_ERROR_ACCESS_LOST = unchecked((int)0x887A0026);
 
-    public Capture(int maxWidth, int fps)
+    /// display: a DXGI device name (\\.\DISPLAYn) to capture; null or not
+    /// found = the primary monitor.
+    public Capture(int maxWidth, int fps, string? display = null)
     {
         using var factory = DXGI.CreateDXGIFactory1<IDXGIFactory1>();
         IDXGIAdapter1? chosenAdapter = null;
@@ -61,10 +65,15 @@ sealed class Capture : IDisposable
             {
                 var d = output.Description;
                 // The primary monitor is the one whose desktop origin is (0,0).
-                if (chosenOutput is null && d.AttachedToDesktop && d.DesktopCoordinates.Left == 0 && d.DesktopCoordinates.Top == 0)
+                bool primary = d.AttachedToDesktop && d.DesktopCoordinates.Left == 0 && d.DesktopCoordinates.Top == 0;
+                bool named = display is not null && d.AttachedToDesktop && d.DeviceName == display;
+                if (named || (primary && chosenOutput is null))
                 {
+                    if (chosenOutput is not null && !ReferenceEquals(chosenAdapter, adapter)) chosenAdapter?.Dispose();
+                    chosenOutput?.Dispose();
                     chosenOutput = output;
                     chosenAdapter = adapter;
+                    if (named) display = null;   // found: stop looking
                 }
                 else output.Dispose();
             }
@@ -72,6 +81,8 @@ sealed class Capture : IDisposable
         }
         if (chosenOutput is null || chosenAdapter is null) throw new InvalidOperationException("no primary monitor found");
         OutputName = chosenOutput.Description.DeviceName;
+        var dc = chosenOutput.Description.DesktopCoordinates;
+        DesktopRect = new Win32.RECT { Left = dc.Left, Top = dc.Top, Right = dc.Right, Bottom = dc.Bottom };
 
         D3D11.D3D11CreateDevice(chosenAdapter, DriverType.Unknown,
             DeviceCreationFlags.BgraSupport | DeviceCreationFlags.VideoSupport,

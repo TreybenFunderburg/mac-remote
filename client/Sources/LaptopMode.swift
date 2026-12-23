@@ -294,6 +294,7 @@ struct LaptopModeView: View {
                     .foregroundStyle(client.textInputFocused ? Color.orange : Color.white)
             }
             ModeMenu(modes: modes, landscape: landscape)
+            DisplayMenu()
             QualityMenu()
         }
         .font(.callout)

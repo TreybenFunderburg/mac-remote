@@ -22,7 +22,8 @@ public enum MessageType: UInt8 {
     case scrollPhased = 0x17
     case setQuality  = 0x20
     // v2 (Windows host), client -> host
-    /// [u8 index]; the host answers with a new helloOK, videoConfig and IDR.
+    /// [u8 index] into the last `displayList`; the host answers with a new
+    /// videoConfig, a keyframe and an updated `displayList`.
     case selectDisplay = 0x21
     /// [u32 maxBps][u8 maxFps][u16 maxWidth][u8 flags: bit0 auto]
     case setQuality2 = 0x22
@@ -57,6 +58,9 @@ public enum MessageType: UInt8 {
     /// [f32 nx][f32 ny][u8 visible]: the PC's pointer, normalized to the
     /// streamed display. Sent when it moves, at most once per video frame.
     case cursorPos   = 0x0A
+    /// The PC's monitors, after helloOK and after every switch: [u8 count]
+    /// [u8 current] then per monitor [u16 width][u16 height][u8 flags: bit0 primary].
+    case displayList = 0x0B
 }
 
 public enum MouseButton: UInt8 {
