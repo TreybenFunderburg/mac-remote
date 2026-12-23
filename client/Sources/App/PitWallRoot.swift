@@ -248,7 +248,7 @@ struct PitWallRoot: View {
 }
 
 /// Floating Liquid Glass tab bar, 64 pt tall, 8 pt above the home inset. The
-/// Screen tab is the red one in the middle.
+/// Screen tab is the red one in the middle. Fits windows down to 320 pt.
 struct PitTabBar: View {
     @EnvironmentObject var router: PitRouter
     @EnvironmentObject var store: PitWallStore
@@ -278,11 +278,12 @@ struct PitTabBar: View {
         let isScreen = tab == .screen
         return VStack(spacing: 3) {
             Image(systemName: tab.symbol).font(.system(size: 18, weight: .semibold))
-            Text(tab.title).font(.system(size: 10, weight: .semibold))
+            Text(tab.title).font(.system(size: 10, weight: .semibold)).lineLimit(1).minimumScaleFactor(0.8)
         }
         .foregroundStyle(isScreen ? Pit.onRed : (selected ? Pit.redInk : Pit.ink2))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .frame(minWidth: isScreen ? 72 : 56)
+        // Narrow enough for a 320 pt Slide Over window: 4 x 44 + 60 + gaps.
+        .frame(minWidth: isScreen ? 60 : 44)
         .background {
             if isScreen { Capsule().fill(Pit.red).shadow(color: Pit.red.opacity(0.5), radius: 8, y: 4) }
             else if selected { Capsule().fill(Color.white.opacity(0.08)) }
