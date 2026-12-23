@@ -255,6 +255,85 @@ class LaunchTests(Fixture):
             cr.decode_spec("!!!")
 
 
+class ActiveAccountTests(Fixture):
+    """New tabs and resumes start on the accounts helper's active account."""
+
+    def setUp(self):
+        self.acct_dir = os.path.join(TMP, ".claude-accounts", "claude-2")
+        os.makedirs(os.path.join(self.acct_dir, "sessions"), exist_ok=True)
+        self.state = os.path.join(TMP, "acct-state")
+        write_json(os.path.join(TMP, ".config/cwb-remote/accounts.json"), {
+            "stateDir": self.state,
+            "claude": {"accounts": [{"id": "claude-1", "label": "Claude 1", "configDir": "~/.claude"},
+                                    {"id": "claude-2", "label": "Claude 2", "configDir": "~/.claude-accounts/claude-2"}]}})
+        self.proj = os.path.join(TMP, "proj")
+        os.makedirs(self.proj, exist_ok=True)
+
+    def tearDown(self):
+        os.remove(os.path.join(TMP, ".config/cwb-remote/accounts.json"))
+        shutil.rmtree(self.state, ignore_errors=True)
+
+    def set_active(self, aid):
+        write_json(os.path.join(self.state, "state.json"), {"claude": {"active": aid}})
+
+    def test_new_session_starts_on_the_active_account(self):
+        _, _, env = cr.launch_argv({"dir": self.proj})
+        self.assertNotIn("CLAUDE_CONFIG_DIR", env)   # no state yet: the default
+        self.set_active("claude-2")
+        _, _, env = cr.launch_argv({"dir": self.proj})
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], os.path.realpath(self.acct_dir))
+        # A named account still wins.
+        _, _, env = cr.launch_argv({"dir": self.proj, "root": self.root2})
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], os.path.realpath(self.root2))
+        _, _, env = cr.launch_argv({"dir": self.proj, "pinRoot": True})
+        self.assertNotIn("CLAUDE_CONFIG_DIR", env)
+
+    def test_resume_of_another_accounts_transcript_uses_its_path(self):
+        sid = "abcdefab-1111-2222-3333-444444444444"
+        t = os.path.join(self.root, "projects", "-p", sid + ".jsonl")
+        write_lines(t, [{"type": "user", "message": {"content": "hi"}}])
+        self.set_active("claude-2")
+        argv, _, env = cr.launch_argv({"dir": self.proj, "resume": sid})
+        self.assertEqual(argv[argv.index("--resume") + 1], os.path.realpath(t))
+        self.assertEqual(env["CLAUDE_CONFIG_DIR"], os.path.realpath(self.acct_dir))
+        # Same account: the plain id, as before.
+        self.set_active("claude-1")
+        argv, _, _ = cr.launch_argv({"dir": self.proj, "resume": sid})
+        self.assertEqual(argv[argv.index("--resume") + 1], sid)
+
+    def test_session_shows_its_remote_control_link_and_account(self):
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.acct_dir, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": SID2, "name": "rc", "status": "idle",
+                    "bridgeSessionId": "session_01ABCDEFGHJKMNPQRS"})
+        try:
+            out = cr.v_sessions_list({})
+            s = next(x for x in out["claude"] if x["name"] == "rc")
+            self.assertEqual(s["remoteControlUrl"], "https://claude.ai/code/session_01ABCDEFGHJKMNPQRS")
+            self.assertEqual((s["account"], s["accountId"]), ("Claude 2", "claude-2"))
+        finally:
+            os.remove(os.path.join(self.acct_dir, "sessions", f"{pid}.json"))
+
+    def test_handoff_runs_only_a_fresh_helper_script(self):
+        ldir = os.path.join(self.state, "launch")
+        os.makedirs(ldir, exist_ok=True)
+        good = os.path.join(ldir, "x.sh")
+        with open(good, "w") as f:
+            f.write("true\n")
+        os.chmod(good, 0o700)
+        hand = os.path.join(self.state, "keepers", f"{os.getpid()}.json")
+        write_json(hand, {"v": 1, "script": good, "at": time.time(), "sessionId": SID})
+        self.assertEqual(cr.take_handoff(), good)
+        self.assertIsNone(cr.take_handoff(), "used twice")
+        write_json(hand, {"v": 1, "script": good, "at": time.time() - 900})
+        self.assertIsNone(cr.take_handoff(), "stale hand-off ran")
+        write_json(hand, {"v": 1, "script": "/tmp/x.sh", "at": time.time()})
+        self.assertIsNone(cr.take_handoff(), "script outside the launch folder ran")
+        os.chmod(good, 0o766)
+        write_json(hand, {"v": 1, "script": good, "at": time.time()})
+        self.assertIsNone(cr.take_handoff(), "group/other-writable script ran")
+
+
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class TmuxTests(Fixture):
     """A private tmux server whose pane runs a fake prompt that logs what it reads."""

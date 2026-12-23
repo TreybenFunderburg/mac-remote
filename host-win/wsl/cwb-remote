@@ -129,6 +129,79 @@ def is_claude(pid):
 
 # ---------------------------------------------------------------- resume guard
 
+def accounts_config():
+    try:
+        with open(os.path.expanduser(ACCOUNTS_CONFIG)) as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def accounts_claude_dirs():
+    """[(account id, label, real dir)] for the accounts helper's Claude
+    accounts that have their own config folder."""
+    out = []
+    accts = ((accounts_config().get("claude") or {}).get("accounts")) or []
+    for i, a in enumerate(accts):
+        if not isinstance(a, dict) or not isinstance(a.get("configDir"), str) or not isinstance(a.get("id"), str):
+            continue
+        label = a.get("label") if isinstance(a.get("label"), str) and a.get("label") else f"Claude {i + 1}"
+        out.append((a["id"], label[:64], expand(a["configDir"])))
+    return out
+
+
+def active_claude_root():
+    """The config folder of the active Claude account (the accounts
+    helper's state), so new sessions start on the account in use now.
+    None = the default (~/.claude)."""
+    dirs = accounts_claude_dirs()
+    if not dirs:
+        return None
+    active = None
+    try:
+        with open(os.path.join(accounts_state_dir(), "state.json")) as f:
+            active = ((json.load(f).get("claude") or {}).get("active"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    for aid, _, d in dirs:
+        if aid == active and os.path.isdir(d) and under(d, [HOME]):
+            return d
+    return None
+
+
+def take_handoff():
+    """A next launch left by the accounts helper for this process (an
+    account move in the same tab), or None. Same checks as its keeper: a
+    fresh file naming a launch script the helper wrote."""
+    sd = accounts_state_dir()
+    path = os.path.join(sd, "keepers", f"{os.getpid()}.json")
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    if not isinstance(d, dict) or not isinstance(d.get("at"), (int, float)) or time.time() - d["at"] > 300:
+        return None
+    script = d.get("script")
+    ldir = os.path.realpath(os.path.join(sd, "launch"))
+    if not isinstance(script, str) or not script.endswith(".sh") or os.path.dirname(os.path.abspath(script)) != ldir:
+        return None
+    try:
+        st = os.lstat(script)
+    except OSError:
+        return None
+    import stat as _stat
+    if not _stat.S_ISREG(st.st_mode) or st.st_uid != UID or st.st_mode & 0o022:
+        return None
+    return script
+
+
 def accounts_state_dir():
     """The accounts helper's stateDir from its config, or the default."""
     d = None
@@ -248,12 +321,21 @@ def claude_roots():
     """[(label, realpath)] for every configured native root and pool profile."""
     roots = []
     seen = set()
+    # The accounts helper's names win, so the phone can match a session to
+    # its account card; its folders are listed even when the host config
+    # does not name them (accounts signed in from the phone).
+    acct_labels = {d: label for _, label, d in accounts_claude_dirs()}
     for r in CONFIG.get("claudeRoots", []):
         d = expand(r.get("dir", ""))
         if d in seen or not os.path.isdir(d) or not under(d, [HOME]):
             continue
         seen.add(d)
-        roots.append((str(r.get("label") or os.path.basename(d))[:40], d))
+        roots.append((str(acct_labels.get(d) or r.get("label") or os.path.basename(d))[:64], d))
+    for _, label, d in accounts_claude_dirs():
+        if d in seen or not os.path.isdir(d) or not under(d, [HOME]):
+            continue
+        seen.add(d)
+        roots.append((label, d))
     if CONFIG.get("poolProfiles"):
         labels = CONFIG.get("poolLabels") or {}
         base = os.path.join(HOME, ".config/claude-pool/profiles")
@@ -444,7 +526,15 @@ def session_view(label, root, rec, with_transcript=True):
     st = rec.get("status")
     v["status"] = st if st in STATUSES else "unknown"
     v["name"] = str(rec.get("name") or "")[:80]
-    v["remoteControl"] = bool(rec.get("bridgeSessionId"))
+    bridge = rec.get("bridgeSessionId")
+    v["remoteControl"] = bool(bridge)
+    # The session's claude.ai link (opens in the Claude app). The app lists
+    # it only while signed in to this session's account (`account`).
+    if isinstance(bridge, str) and re.fullmatch(r"session_[A-Za-z0-9]{8,64}", bridge):
+        v["remoteControlUrl"] = "https://claude.ai/code/" + bridge
+    aid = next((a for a, _, d in accounts_claude_dirs() if d == root), None)
+    if aid:
+        v["accountId"] = aid
     v["tmux"] = bool(rec.get("tmux")) and tmux_target(rec) is not None
     if with_transcript:
         tr = find_transcript(root, str(rec.get("sessionId") or ""))
@@ -1110,9 +1200,14 @@ def launch_argv(spec):
     if root is not None:
         root = expand(root)
         ok = root == os.path.join(HOME, ".claude") or re.match(re.escape(HOME) + r"/\.claude-[A-Za-z0-9._-]+$", root) \
+            or re.match(re.escape(HOME) + r"/\.claude-accounts/[A-Za-z0-9._-]+$", root) \
             or root.startswith(os.path.join(HOME, ".config/claude-pool/profiles") + "/")
         if not ok or not os.path.isdir(root):
             raise Refused("bad account folder")
+    elif not spec.get("pinRoot"):
+        # No account named: the account in use now (after a switch, new tabs
+        # and resumes start there, not on Claude 1).
+        root = active_claude_root()
     argv = ["claude"]
     if name:
         argv += ["-n", name]
@@ -1120,7 +1215,20 @@ def launch_argv(spec):
     if resume is not None:
         if not (isinstance(resume, str) and UUID_RE.match(resume)):
             raise Refused("bad session id")
-        argv += ["--resume", resume]
+        # `--resume <id>` finds a transcript only under its own config
+        # folder; one written under another account resumes by its path.
+        target = root or os.path.join(HOME, ".claude")
+        hit = None
+        for _, r in claude_roots():
+            t = find_transcript(r, resume)
+            if t:
+                hit = t
+                if r == target:
+                    break
+        if hit and not hit.startswith(target + os.sep):
+            argv += ["--resume", hit]
+        else:
+            argv += ["--resume", resume]
     extra = spec.get("args") or []
     if not isinstance(extra, list):
         raise Refused("bad args")
@@ -1170,6 +1278,13 @@ def launch(b64):
         # asked), right before it starts.
         resume_guard(spec["resume"])
     rc = subprocess.call(argv, env=env)
+    # An account move in this tab: the accounts helper left the next launch
+    # for this process; run it here, in the same tab (README-accounts.md).
+    while True:
+        nxt = take_handoff()
+        if not nxt:
+            break
+        rc = subprocess.call(["sh", nxt], env=env)
     if spec.get("shellAfter", True):
         print(f"Claude exited ({rc}). Shell left open.")
         os.execvpe("bash", ["bash", "-l"], env)
