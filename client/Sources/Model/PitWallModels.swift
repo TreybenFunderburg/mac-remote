@@ -166,7 +166,8 @@ struct AgentAccount: Codable, Identifiable, Hashable {
     /// 1-based position in the host's list: drives the default label
     /// "Claude 1" ... "Claude 11", "Codex 1" ... "Codex 3".
     var index: Int
-    /// The label from the host config, if it set one. Never an email.
+    /// The label from the host config, if it set one (may be the account's
+    /// email, up to 64 characters).
     var label: String?
     var state: AccountState
     var plan: String?

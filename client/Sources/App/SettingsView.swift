@@ -42,12 +42,13 @@ struct SettingsView: View {
                                 HStack {
                                     Image(systemName: a.tool.symbol).foregroundStyle(Pit.ink3).frame(width: 22)
                                     Text(store.label(a)).font(.pitTitle).foregroundStyle(Pit.ink)
-                                    Spacer()
+                                        .lineLimit(2).truncationMode(.middle)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     Text(AccountLabels.defaultLabel(tool: a.tool, index: a.index))
-                                        .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                                        .font(.pitFootnote).foregroundStyle(Pit.ink3).fixedSize()
                                     Image(systemName: "pencil").font(.caption).foregroundStyle(Pit.ink3)
                                 }
-                                .padding(.horizontal, 14).frame(minHeight: 48)
+                                .padding(.horizontal, 14).padding(.vertical, 4).frame(minHeight: 48)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)

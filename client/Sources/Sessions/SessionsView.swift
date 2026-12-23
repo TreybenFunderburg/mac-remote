@@ -163,7 +163,7 @@ struct PermissionCard: View {
             Rectangle().fill(Pit.red).frame(width: 4)
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Text(session.name).font(.pitTitle).foregroundStyle(Pit.ink)
+                    Text(session.name).font(.pitTitle).foregroundStyle(Pit.ink).layoutPriority(1)
                     if let l = store.accountLabel(for: session) { AccountChip(label: l, tool: session.tool) }
                     Spacer()
                     Text(session.waitStart?.shortAge() ?? "").font(.pitMono).foregroundStyle(Pit.ink3)
@@ -261,7 +261,7 @@ struct SwitchProgressCard: View {
                 Text("Moving \(plan.tool.title) to \(plan.toLabel ?? store.account(plan.toAccountId).map(store.label) ?? "the next account")")
                     .font(.pitTitle).foregroundStyle(Pit.ink)
                 Spacer()
-                Text("\(plan.doneCount) of \(plan.items.count)").font(.pitMono).foregroundStyle(Pit.ink2)
+                Text("\(plan.doneCount) of \(plan.items.count)").font(.pitMono).foregroundStyle(Pit.ink2).fixedSize()
             }
             UsageBar(pct: plan.items.isEmpty ? 0 : Double(plan.finishedCount) / Double(plan.items.count) * 100)
                 .tint(Pit.red)
@@ -344,10 +344,12 @@ struct SessionDetailView: View {
                         HStack(spacing: 8) {
                             if let l = store.accountLabel(for: s) {
                                 Label(l, systemImage: s.tool.symbol).font(.pitCaption).foregroundStyle(Pit.ink2)
+                                    .lineLimit(1).truncationMode(.middle)
                                     .padding(.horizontal, 10).padding(.vertical, 6).background(Pit.surface2, in: Capsule())
                             }
                             if let cwd = s.cwd {
                                 Text(cwd).font(.pitMono).foregroundStyle(Pit.ink2)
+                                    .lineLimit(1).truncationMode(.middle)
                                     .padding(.horizontal, 10).padding(.vertical, 6).background(Pit.surface2, in: Capsule())
                             }
                         }

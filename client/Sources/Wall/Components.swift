@@ -3,7 +3,8 @@ import SwiftUI
 // Components shared by the Wall, Sessions, Accounts and the iPad panel
 // (DESIGN.md section 5).
 
-/// Account chip: Claude solid, Codex outlined. Label from config, never an email.
+/// Account chip: Claude solid, Codex outlined. A long label (an email) keeps
+/// its start and its domain: truncated in the middle, never clipped.
 struct AccountChip: View {
     let label: String
     let tool: AgentTool
@@ -16,6 +17,8 @@ struct AccountChip: View {
             .background(tool == .claude ? Pit.surface3 : .clear, in: Capsule())
             .overlay(Capsule().strokeBorder(tool == .codex ? Pit.hairline2 : .clear))
             .lineLimit(1)
+            .truncationMode(.middle)
+            .frame(maxWidth: 220, alignment: .leading)
     }
 }
 
@@ -202,7 +205,7 @@ struct SessionRow: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
                     Image(systemName: session.tool.symbol).font(.caption).foregroundStyle(Pit.ink3)
-                    Text(session.name).font(.pitTitle).foregroundStyle(Pit.ink).lineLimit(1)
+                    Text(session.name).font(.pitTitle).foregroundStyle(Pit.ink).lineLimit(1).layoutPriority(1)
                     if let label = store.accountLabel(for: session) { AccountChip(label: label, tool: session.tool) }
                     if session.tab == .ambiguous {
                         Image(systemName: "exclamationmark.triangle").font(.caption).foregroundStyle(Pit.amberInk)
