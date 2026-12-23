@@ -22,6 +22,10 @@ final class H264Encoder {
     private var lastSPS: Data?
     private var lastPPS: Data?
     private var frameIndex: Int64 = 0
+    /// Set by requestKeyframe; the next encoded frame carries the
+    /// force-keyframe frame option (a session property does nothing).
+    private var forceKeyframe = false
+    private let keyLock = NSLock()
 
     func prepare(width: Int, height: Int, bitrate: Int, fps: Int) {
         teardown()
@@ -81,13 +85,19 @@ final class H264Encoder {
 
         let pts = CMTime(value: frameIndex, timescale: 600)
         frameIndex += 1
+        keyLock.lock()
+        let force = forceKeyframe
+        forceKeyframe = false
+        keyLock.unlock()
+        let props: CFDictionary? = force
+            ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue] as CFDictionary : nil
 
         VTCompressionSessionEncodeFrame(
             session,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
             duration: .invalid,
-            frameProperties: nil,
+            frameProperties: props,
             infoFlagsOut: nil) { [weak self] status, _, sampleBuffer in
                 guard status == noErr, let sampleBuffer else { return }
                 self?.handleEncoded(sampleBuffer)
@@ -97,10 +107,9 @@ final class H264Encoder {
     /// Forces the next frame to be a keyframe — needed when a client joins
     /// mid-stream, since it can't decode anything until it sees one.
     func requestKeyframe() {
-        guard let session else { return }
-        VTSessionSetProperty(session,
-                             key: kVTEncodeFrameOptionKey_ForceKeyFrame,
-                             value: kCFBooleanTrue)
+        keyLock.lock()
+        forceKeyframe = true
+        keyLock.unlock()
     }
 
     // MARK: - Output

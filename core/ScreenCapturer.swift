@@ -35,6 +35,9 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     var onError: ((String) -> Void)?
 
     private var lastEmit = CFAbsoluteTimeGetCurrent()
+    /// The last complete frame, so a client that joins while the screen is
+    /// still (SCStream then sends no new frames) gets a picture at once.
+    private var lastPixelBuffer: CVPixelBuffer?
 
     func start() async throws {
         let content = try await SCShareableContent.excludingDesktopWindows(
@@ -79,7 +82,23 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             try? await stream.stopCapture()
         }
         stream = nil
+        clearLastBuffer()
         encoder.teardown()
+    }
+
+    private func clearLastBuffer() {
+        lock.lock(); lastPixelBuffer = nil; lock.unlock()
+    }
+
+    /// Encodes the last frame again as a keyframe (a joining client on a
+    /// still screen).
+    func refresh() {
+        encoder.requestKeyframe()
+        lock.lock()
+        let buffer = lastPixelBuffer
+        lock.unlock()
+        guard let buffer else { return }
+        captureQueue.async { [weak self] in self?.encoder.encode(buffer) }
     }
 
     /// Applies new settings to a live stream. Frame rate is read per-frame, but
@@ -112,6 +131,30 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                         bitrate: new.bitrate, fps: new.fps)
     }
 
+    /// Changes only the frame rate of a live stream (no encoder rebuild), so
+    /// the host can drop to a low rate while nobody touches the phone and
+    /// come back at once on the next input. SCStream then composites fewer
+    /// frames, which is where an idle stream spends its CPU.
+    func setFrameRate(_ fps: Int) async {
+        var s = settings
+        guard s.fps != fps else { return }
+        s.fps = max(fps, 1)
+        settings = s
+        guard let stream, displaySize.width > 0 else { return }
+        let scale = min(1.0, CGFloat(s.maxWidth) / displaySize.width)
+        let config = SCStreamConfiguration()
+        config.width = max(Int((displaySize.width * scale).rounded(.down)) & ~1, 2)
+        config.height = max(Int((displaySize.height * scale).rounded(.down)) & ~1, 2)
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(s.fps))
+        config.queueDepth = 3
+        config.showsCursor = true
+        config.capturesAudio = false
+        try? await stream.updateConfiguration(config)
+    }
+
+    var isRunning: Bool { stream != nil }
+
     // MARK: - SCStreamOutput
 
     func stream(_ stream: SCStream,
@@ -131,6 +174,7 @@ final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
         lock.lock()
         let s = _settings
+        lastPixelBuffer = sampleBuffer.imageBuffer
         lock.unlock()
 
         // Respect the fps ceiling even if SCStream over-delivers.
