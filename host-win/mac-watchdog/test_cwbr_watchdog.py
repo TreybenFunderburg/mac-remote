@@ -177,8 +177,9 @@ class SigningTests(unittest.TestCase):
             out = subprocess.run([openssl, "dgst", "-sha256", "-verify", "p.pem", "-signature", "s.der", "m"],
                                  cwd=tmp, capture_output=True, text=True)
             self.assertIn("Verified OK", out.stdout)
-            # A key openssl makes parses with our reader.
-            subprocess.run([openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", "g.pem"],
+            # A key openssl makes (named curve, as in Apple's .p8) parses with our reader.
+            subprocess.run([openssl, "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                            "-pkeyopt", "ec_param_enc:named_curve", "-out", "g.pem"],
                            cwd=tmp, check=True, capture_output=True)
             with open(os.path.join(tmp, "g.pem")) as f:
                 text = f.read()
