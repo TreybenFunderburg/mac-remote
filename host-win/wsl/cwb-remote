@@ -34,6 +34,7 @@ import json
 import os
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -1456,9 +1457,29 @@ COLLAPSE_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
 ALERT_DIR_CACHE = "~/.cache/cwb-remote/alert-dir"
 
 
+WIN_USERS = "/mnt/c/Users"
+
+
+def _host_local_dirs():
+    """%LOCALAPPDATA% folders under /mnt/c/Users that hold a WinRemoteHost folder
+    (no Windows command runs: a cmd.exe from WSL can pop error windows)."""
+    found = []
+    try:
+        names = sorted(os.listdir(WIN_USERS))
+    except OSError:
+        return found
+    for name in names:
+        local = os.path.join(WIN_USERS, name, "AppData", "Local")
+        if os.path.isdir(os.path.join(local, "WinRemoteHost")) and not os.path.islink(os.path.join(local, "WinRemoteHost")):
+            found.append((name, local))
+    return found
+
+
 def alert_inbox():
     """The Windows host's alert inbox as a WSL path: $CWB_REMOTE_ALERT_DIR, the
-    cached answer, or %LOCALAPPDATA% asked from cmd.exe (then cached)."""
+    cached answer, the one /mnt/c/Users/<user>/AppData/Local that holds the
+    host's folder (power-tools.json decides between several), or
+    `wslvar LOCALAPPDATA` when wslu is installed. Never cmd.exe."""
     env = os.environ.get("CWB_REMOTE_ALERT_DIR")
     if env:
         return env
@@ -1471,17 +1492,23 @@ def alert_inbox():
             return d
     except OSError:
         pass
-    try:
-        r = subprocess.run(["cmd.exe", "/c", "echo %LOCALAPPDATA%"], capture_output=True, text=True, timeout=15,
-                           cwd="/mnt/c" if os.path.isdir("/mnt/c") else None)
-        win = r.stdout.strip().splitlines()[-1].strip() if r.stdout.strip() else ""
-        if not win or "%" in win:
-            raise Refused("could not find %LOCALAPPDATA% (set CWB_REMOTE_ALERT_DIR)")
-        lin = subprocess.run(["wslpath", "-u", win], capture_output=True, text=True, timeout=15).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        raise Refused("could not ask Windows for %LOCALAPPDATA% (set CWB_REMOTE_ALERT_DIR)")
-    if not lin.startswith("/"):
-        raise Refused("could not map %LOCALAPPDATA% to a WSL path (set CWB_REMOTE_ALERT_DIR)")
+    lin = None
+    found = _host_local_dirs()
+    if len(found) > 1:
+        with_cfg = [f for f in found if os.path.isfile(os.path.join(f[1], "WinRemoteHost", "power-tools.json"))]
+        found = with_cfg if len(with_cfg) == 1 else [f for f in found if f[0] == os.environ.get("USER")]
+    if len(found) == 1:
+        lin = found[0][1]
+    elif shutil.which("wslvar"):
+        try:
+            win = subprocess.run(["wslvar", "LOCALAPPDATA"], capture_output=True, text=True, timeout=15,
+                                 cwd="/mnt/c" if os.path.isdir("/mnt/c") else None).stdout.strip()
+            if win and "%" not in win:
+                lin = subprocess.run(["wslpath", "-u", win], capture_output=True, text=True, timeout=15).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            lin = None
+    if not lin or not lin.startswith("/"):
+        raise Refused("could not find the host's %LOCALAPPDATA% folder (set CWB_REMOTE_ALERT_DIR)")
     d = os.path.join(lin, "WinRemoteHost", "alerts", "inbox")
     try:
         os.makedirs(os.path.dirname(cache), exist_ok=True)

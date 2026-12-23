@@ -226,29 +226,49 @@ class AlertTests(unittest.TestCase):
             self.assertIn(rc, (2, 64), args)
         self.assertEqual(self.files(), [])
 
-    def test_inbox_from_cmd_exe_and_cache(self):
+    def test_inbox_found_under_users_without_any_windows_command(self):
         os.environ.pop("CWB_REMOTE_ALERT_DIR", None)
-        win_local = os.path.join(TMP, "win-localappdata")
-        os.makedirs(os.path.join(win_local, "WinRemoteHost"))
-        calls = os.path.join(TMP, "cmd.calls")
-        script(os.path.join(PC_BIN, "cmd.exe"), f"""#!/bin/sh
-echo x >> {calls}
-printf 'C:\\\\Users\\\\someone\\\\AppData\\\\Local\\r\\n'
-""")
-        script(os.path.join(PC_BIN, "wslpath"), f"""#!/bin/sh
-[ "$1" = "-u" ] && [ "$2" = 'C:\\Users\\someone\\AppData\\Local' ] && echo {win_local} && exit 0
-exit 1
-""")
+        users = os.path.join(TMP, "win-users")
+        for name in ("Public", "someone", "other"):
+            os.makedirs(os.path.join(users, name, "AppData", "Local"), exist_ok=True)
+        local = os.path.join(users, "someone", "AppData", "Local")
+        os.makedirs(os.path.join(local, "WinRemoteHost"), exist_ok=True)
+        # A second user with a host folder but no power-tools.json loses.
+        os.makedirs(os.path.join(users, "other", "AppData", "Local", "WinRemoteHost"), exist_ok=True)
+        with open(os.path.join(local, "WinRemoteHost", "power-tools.json"), "w") as f:
+            f.write("{}")
+        cmd_calls = os.path.join(TMP, "cmd.calls")
+        for exe in ("cmd.exe", "powershell.exe", "wslvar"):
+            script(os.path.join(PC_BIN, exe), f"#!/bin/sh\necho {exe} >> {cmd_calls}\nexit 1\n")
+        saved = cr.WIN_USERS
+        cr.WIN_USERS = users
         try:
-            self.assertEqual(cr.alert_inbox(), os.path.join(win_local, "WinRemoteHost", "alerts", "inbox"))
-            self.assertEqual(cr.alert_inbox(), os.path.join(win_local, "WinRemoteHost", "alerts", "inbox"))
-            with open(calls) as f:
-                self.assertEqual(len(f.read().splitlines()), 1, "second lookup comes from the cache")
+            want = os.path.join(local, "WinRemoteHost", "alerts", "inbox")
+            self.assertEqual(cr.alert_inbox(), want)
+            self.assertEqual(cr.alert_inbox(), want)
+            self.assertFalse(os.path.exists(cmd_calls), "no Windows command may run")
             self.assertEqual(cr.main(["cwb-remote", "alert", "--kind", "pc", "--title", "t", "--body", "b"]), 0)
-            self.assertEqual(len(os.listdir(os.path.join(win_local, "WinRemoteHost", "alerts", "inbox"))), 1)
+            self.assertEqual(len(os.listdir(want)), 1)
         finally:
-            os.unlink(os.path.join(PC_BIN, "cmd.exe"))
-            os.unlink(os.path.join(PC_BIN, "wslpath"))
+            cr.WIN_USERS = saved
+            for exe in ("cmd.exe", "powershell.exe", "wslvar"):
+                os.unlink(os.path.join(PC_BIN, exe))
+
+    def test_no_host_folder_refuses(self):
+        os.environ.pop("CWB_REMOTE_ALERT_DIR", None)
+        empty = tempfile.mkdtemp(dir=TMP)
+        saved, savedpath = cr.WIN_USERS, os.environ.get("PATH", "")
+        cache = cr.expand(cr.ALERT_DIR_CACHE)
+        if os.path.exists(cache):
+            os.unlink(cache)
+        cr.WIN_USERS = empty
+        os.environ["PATH"] = "/usr/bin:/bin"   # no wslvar
+        try:
+            with self.assertRaises(cr.Refused):
+                cr.alert_inbox()
+        finally:
+            cr.WIN_USERS = saved
+            os.environ["PATH"] = savedpath
 
     def test_cli_subprocess(self):
         r = subprocess.run([sys.executable, "-I", os.path.join(WSL, "cwb-remote"), "alert", "--kind", "disk",
