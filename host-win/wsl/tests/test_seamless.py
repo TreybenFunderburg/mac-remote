@@ -1,6 +1,6 @@
 """Wave 3: seamless account switching. Fake sessions only; no real Claude.
 
-Covers: the picker (most room, drag order), pre-arm before the cutover,
+Covers: the picker (soonest weekly reset, room floor, pin, drag order), pre-arm before the cutover,
 waiting for idle (never cutting a turn, moving the rest, retrying the busy
 one), verifying each session is back (process, transcript, Remote Control),
 undo, the log, Remote Control links, sign-in detected by itself, login
@@ -51,7 +51,7 @@ class PrearmTests(Env):
         self.assertIn("refresh token invalid", job.prearm["error"])
 
     def test_auto_target_skips_a_failing_login_for_the_next_with_room(self):
-        # claude-2 has the most room but its login fails; claude-3 is next.
+        # Same reset everywhere: claude-2 (most room) would win, but its login fails; claude-3 is next.
         open(os.path.join(self.d3, "fake-login"), "w").close()
         with open(os.path.join(self.d3, "fake-email"), "w") as f:
             f.write("pool-c@example.invalid")
@@ -189,16 +189,51 @@ class UndoOrderLogTests(Env):
         self.assertTrue(r["ok"], r)
         self.assertEqual(json.load(open(self.cfg_path))["switch"]["idleWaitMinutes"], 15)
         self.assertFalse(svc.handle({"op": "setAutoSwitch", "provider": "claude", "idleWaitMinutes": 0})["ok"])
-        # The order breaks near-ties: claude-1 (50% week) vs claude-2 (30%) are not near; equalize them.
+        # Same reset and same room: the drag order is the last tie-break.
         self.set_pool({"pool-a": [window("5h", 0), window("week", 20)],
-                       "pool-b": [window("5h", 0), window("week", 22)],
-                       "pool-c": [window("5h", 0), window("week", 21)],
+                       "pool-b": [window("5h", 0), window("week", 20)],
+                       "pool-c": [window("5h", 0), window("week", 20)],
                        "pool-d": [window("5h", 0), window("week", 20)]})
         open(os.path.join(self.d3, "fake-login"), "w").close()
         with open(os.path.join(self.d3, "fake-email"), "w") as f:
             f.write("pool-c@example.invalid")
         svc.refresh(force=True)
         self.assertEqual(svc.snapshot()["claude"]["next"], "claude-3")
+
+    def test_next_is_the_soonest_weekly_reset_and_says_why(self):
+        open(os.path.join(self.d3, "fake-login"), "w").close()
+        with open(os.path.join(self.d3, "fake-email"), "w") as f:
+            f.write("pool-c@example.invalid")
+        # claude-2 has more room, claude-3's week resets first: claude-3.
+        # claude-4 (pool only, not signed in on the PC) resets soonest but is skipped.
+        self.set_pool({"pool-a": [window("5h", 0), window("week", 50, 90)],
+                       "pool-b": [window("5h", 0), window("week", 10, 120)],
+                       "pool-c": [window("5h", 0), window("week", 60, 30)],
+                       "pool-d": [window("5h", 0), window("week", 0, 2)]})
+        svc = self.service()
+        svc.refresh(force=True)
+        snap = svc.snapshot()["claude"]
+        self.assertEqual(snap["next"], "claude-3")
+        why = snap["nextReason"]
+        self.assertEqual((why["account"], why["why"], why["left"]), ("claude-3", "soonestReset", 40.0))
+        self.assertAlmostEqual(util.parse_iso(why["resetsAt"]), time.time() + 30 * 3600, delta=60)
+        self.assertEqual(snap["roomFloor"], 10)
+        # Raise the floor above claude-3's 40% left: claude-2 is next.
+        r = svc.handle({"op": "setAutoSwitch", "provider": "claude", "roomFloor": 45})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(svc.snapshot()["claude"]["next"], "claude-2")
+        self.assertEqual(json.load(open(self.cfg_path))["claude"]["roomFloor"], 45)
+        self.assertFalse(svc.handle({"op": "setAutoSwitch", "provider": "claude", "roomFloor": 80})["ok"])
+        svc.handle({"op": "setAutoSwitch", "provider": "claude", "roomFloor": 10})
+        # A pin wins while it has room.
+        r = svc.handle({"op": "setAutoSwitch", "provider": "claude", "pin": "claude-2"})
+        self.assertTrue(r["ok"], r)
+        snap = svc.snapshot()["claude"]
+        self.assertEqual((snap["next"], snap["nextReason"]["why"], snap["pin"]), ("claude-2", "pinned", "claude-2"))
+        self.assertFalse(svc.handle({"op": "setAutoSwitch", "provider": "claude", "pin": "claude-9"})["ok"])
+        svc.handle({"op": "setAutoSwitch", "provider": "claude", "pin": None})
+        self.assertEqual(svc.snapshot()["claude"]["next"], "claude-3")
+        self.assertIsNone(json.load(open(self.cfg_path))["claude"]["pin"])
 
     def test_log_has_every_switch_and_move(self):
         self.start_claude(self.d1, "Alpha", "idle")

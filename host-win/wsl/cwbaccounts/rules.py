@@ -2,12 +2,15 @@
 
 Plan section 4.2:
 - Eligible: signed in (or a ready pool token), no blocking window at or over
-  the threshold, nobody else using it, not excluded, at least 10 points of
-  headroom.
-- Best: the MOST room (100 minus the fuller of the 5-hour and weekly
-  windows). Accounts within 5 points of the top count as equal; among those
-  the person's drag order wins, then the soonest weekly reset (that room
-  expires first), then the most recently used (warm caches).
+  the threshold (a maxed 5-hour window counts), nobody else using it, not
+  excluded, at least the room floor left (roomFloor, default 10 points).
+- A window whose reset time has passed counts as empty (full room) until the
+  next reading.
+- Best (the person's rule, 2026-12-23): among eligible accounts signed in on
+  the PC, the one whose WEEKLY window resets SOONEST, because its unused
+  allowance expires first. Ties: more room left, then the drag order, then
+  the most recently used. A pinned account (section "pin") wins whenever it
+  is eligible. Pool-only accounts (no dir on the PC) are never picked.
 - Has room: eligible (the phone's "has room" badge).
 - Login warning: a native login that ends within 10 days.
 """
@@ -18,8 +21,8 @@ from dataclasses import dataclass, field
 
 from . import util
 
-MIN_HEADROOM = 10
-NEAR_TOP = 5
+MIN_HEADROOM = 10   # default room floor (section "roomFloor")
+WINDOW_PERIOD_S = {"5h": 5 * 3600, "week": 7 * 86400}
 LOGIN_WARN_DAYS = 10
 
 
@@ -85,7 +88,24 @@ def login_warn(expires: float | None, now: float | None = None) -> bool:
     return expires - (now if now is not None else util.now()) <= LOGIN_WARN_DAYS * 86400
 
 
-def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window_s: float) -> AccountView:
+def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window_s: float,
+             room_floor: float = MIN_HEADROOM) -> AccountView:
+    now = util.now()
+    fresh = []
+    for w in v.windows:
+        r = util.parse_iso(w.get("resetsAt"))
+        if r is not None and r <= now:
+            # That window has reset since it was read: full room again. Its
+            # next reset is one period after the one that passed.
+            period = WINDOW_PERIOD_S.get(w.get("key"))
+            nxt = None
+            if period:
+                nxt = r
+                while nxt <= now:
+                    nxt += period
+            w = {**w, "pct": 0.0, "resetsAt": util.iso(nxt) if nxt else None, "resetPassed": True}
+        fresh.append(w)
+    v.windows = fresh
     blocking_windows = [w for w in v.windows if w.get("key") in blocking]
     pcts = [float(w.get("pct") or 0) for w in blocking_windows]
     v.blocking_pct = max(pcts) if pcts else None
@@ -94,7 +114,9 @@ def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window
         if w.get("key") == "week":
             v.resets_week = util.parse_iso(w.get("resetsAt"))
     recent_signal = v.limit_signal_at is not None and util.now() - v.limit_signal_at < limit_window_s
-    over = [w for w in blocking_windows if float(w.get("pct") or 0) >= threshold]
+    # A maxed 5-hour window always blocks, even if it is not listed as blocking.
+    over = [w for w in v.windows if (w in blocking_windows or w.get("key") == "5h")
+            and float(w.get("pct") or 0) >= threshold]
     v.maxed = bool(over) or recent_signal
     if over:
         resets = [util.parse_iso(w.get("resetsAt")) for w in over]
@@ -118,8 +140,8 @@ def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window
         v.reason, v.chip = "maxed", "maxed"
     elif v.others_using:
         v.reason, v.chip = "in use by someone else", "inUse"
-    elif v.headroom is not None and v.headroom < MIN_HEADROOM:
-        v.reason, v.chip = f"under {MIN_HEADROOM}% left", "low"
+    elif v.headroom is not None and v.headroom < room_floor:
+        v.reason, v.chip = f"under {room_floor:g}% left", "low"
     else:
         v.chip = "stale" if v.status == "stale" else "free"
     v.eligible = v.reason is None
@@ -127,22 +149,33 @@ def evaluate(v: AccountView, blocking: list[str], threshold: float, limit_window
 
 
 def pick_best(views: list[AccountView], last_used: dict, exclude_id: str | None = None,
-              skip: set | None = None) -> AccountView | None:
-    """The eligible account with the most room (see the module notes).
-    `skip`: ids that failed their pre-arm check a moment ago."""
-    cands = [v for v in views if v.eligible and v.id != exclude_id and v.id not in (skip or ())]
+              skip: set | None = None, pin: str | None = None) -> AccountView | None:
+    """The eligible account whose week resets soonest (see the module notes).
+    `skip`: ids that failed their pre-arm check a moment ago. `pin`: an
+    account the person pinned; it wins whenever it is eligible."""
+    cands = [v for v in views if v.eligible and v.kind != "pool" and v.id != exclude_id
+             and v.id not in (skip or ())]
     if not cands:
         return None
-    known = [v for v in cands if v.headroom is not None]
-    if not known:
-        # No usage data at all: the person's order, then the most recently used.
-        return min(cands, key=lambda v: (v.rank, -last_used.get(v.id, 0)))
-    top = max(v.headroom for v in known)
-    near = [v for v in known if v.headroom >= top - NEAR_TOP]
+    if pin:
+        pinned = next((v for v in cands if v.id == pin), None)
+        if pinned is not None:
+            return pinned
     far_future = float("inf")
-    near.sort(key=lambda v: (v.rank, v.resets_week if v.resets_week else far_future,
-                             -last_used.get(v.id, 0), -v.headroom))
-    return near[0]
+    return min(cands, key=lambda v: (v.resets_week if v.resets_week else far_future,
+                                     -(v.headroom if v.headroom is not None else 0),
+                                     v.rank, -last_used.get(v.id, 0)))
+
+
+def next_reason(v: AccountView | None, pin: str | None) -> dict | None:
+    """Why the picker chose `v`, for the phone: "Next: Claude 4 (resets Fri
+    6 PM, 100% left)"."""
+    if v is None:
+        return None
+    return {"account": v.id, "label": v.label,
+            "why": "pinned" if pin and v.id == pin else "soonestReset",
+            "resetsAt": util.iso(v.resets_week) if v.resets_week else None,
+            "left": None if v.headroom is None else round(max(0.0, v.headroom), 1)}
 
 
 def next_back(views: list[AccountView]) -> dict | None:

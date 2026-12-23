@@ -36,6 +36,11 @@ DEFAULTS = {
         # Auto-switch preference, best first (account ids). Accounts not
         # listed follow in config order. Set by dragging rows on the phone.
         "order": [],
+        # The picker skips an account with less than this much room left
+        # (percent). It picks the one whose week resets soonest.
+        "roomFloor": 10,
+        # An account id that always wins while it has room (null = none).
+        "pin": None,
     },
     "codex": {
         "accounts": [],
@@ -45,6 +50,8 @@ DEFAULTS = {
         "preArm": 95,
         "exclude": [],
         "order": [],
+        "roomFloor": 10,
+        "pin": None,
     },
     "switch": {
         # How long a busy session gets to finish its turn before the switch
@@ -210,6 +217,12 @@ class Config:
                     raise ConfigError(f"{p}.{key} must be a number from {lo} to {hi}")
             if sec["preArm"] > sec["threshold"]:
                 raise ConfigError(f"{p}.preArm must not be above {p}.threshold")
+            rf = sec.get("roomFloor", 10)
+            if not isinstance(rf, (int, float)) or isinstance(rf, bool) or not 0 <= rf <= 50:
+                raise ConfigError(f"{p}.roomFloor must be a number from 0 to 50")
+            pin = sec.get("pin")
+            if pin is not None and not (isinstance(pin, str) and ID_RE.match(pin)):
+                raise ConfigError(f"{p}.pin must be an account id or null")
             order = sec.get("order") or []
             if not isinstance(order, list) or not all(isinstance(x, str) and ID_RE.match(x) for x in order):
                 raise ConfigError(f"{p}.order must be a list of account ids")
@@ -245,8 +258,8 @@ class Config:
         raw = util.read_json(self.path, {}) or {}
         for p in PROVIDERS:
             raw.setdefault(p, {})
-            for key in ("autoSwitch", "threshold", "preArm", "order"):
-                raw[p][key] = self.data[p][key]
+            for key in ("autoSwitch", "threshold", "preArm", "order", "roomFloor", "pin"):
+                raw[p][key] = self.data[p].get(key)
             raw[p]["accounts"] = self.data[p]["accounts"]
         raw.setdefault("switch", {})
         raw["switch"]["idleWaitMinutes"] = self.data["switch"]["idleWaitMinutes"]

@@ -148,11 +148,16 @@ The helper checks usage every 60 seconds and live sessions every 5 seconds.
     Yes.
   - `auto`: it starts at once.
   - `off`: notify only.
-- **Best account:** signed in, not maxed, nobody else on it, at least 10%
-  left, and its pre-arm did not just fail. The one with the most room
-  (100 minus the fuller of its 5-hour and weekly windows) wins. Among
-  accounts within 5 points of that, the order you dragged on the phone
-  decides, then the soonest weekly reset.
+- **Best account** (the picker): signed in on the PC (pool-only accounts are
+  never picked), 5-hour window not maxed, nobody else on it, at least
+  `roomFloor` left (default 10%, 0-50), and its pre-arm did not just fail.
+  Among those, the one whose **weekly window resets soonest** wins, because
+  its unused allowance expires first. Ties: more room left (100 minus the
+  fuller of its 5-hour and weekly windows), then the order you dragged on
+  the phone. A **pinned** account (`pin`) wins whenever it qualifies. When a
+  window's reset time passes it counts as empty again (full room) until the
+  next reading. The phone shows the pick and why: "Next: Claude 4 (resets
+  Fri 6 PM, 100% left)". `setAutoSwitch` takes `roomFloor` and `pin`.
 - After a switch it waits 5 minutes before it checks again.
 
 ## Usage read on the PC (when the tracker is stale)

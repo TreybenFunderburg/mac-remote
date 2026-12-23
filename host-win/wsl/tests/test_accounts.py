@@ -406,30 +406,69 @@ class ParsingTests(Env):
 
 
 class RuleTests(unittest.TestCase):
-    def v(self, id_, week, h5=0, reset_h=24, **kw):
+    def v(self, id_, week, h5=0, reset_h=24, floor=10, **kw):
         v = rules.AccountView(id=id_, label=id_, provider="claude", kind="native", signed_in=True, status="ok",
                               windows=[window("5h", h5), window("week", week, reset_h)], **kw)
-        return rules.evaluate(v, ["5h", "week"], 100, 900)
+        return rules.evaluate(v, ["5h", "week"], 100, 900, room_floor=floor)
 
-    def test_best_is_the_most_room(self):
-        views = [self.v("a", 20, reset_h=100), self.v("b", 30, reset_h=10), self.v("c", 60, reset_h=1)]
-        # a has 80 points of room, b 70, c 40: the most room wins.
+    def test_best_is_the_soonest_weekly_reset(self):
+        # Unused allowance expires at reset: the week that resets first wins,
+        # even with less room left.
+        views = [self.v("a", 20, reset_h=100), self.v("b", 30, reset_h=10), self.v("c", 60, reset_h=50)]
+        self.assertEqual(rules.pick_best(views, {}).id, "b")
+        # A maxed 5-hour window takes it out, whatever its week.
+        views = [self.v("a", 20, reset_h=100), self.v("b", 30, h5=100, reset_h=10)]
         self.assertEqual(rules.pick_best(views, {}).id, "a")
-        # The 5-hour window counts too: a's 5-hour at 90% leaves it 10 points.
-        views = [self.v("a", 20, h5=90), self.v("b", 30)]
+        self.assertEqual(views[1].chip, "maxed")
+
+    def test_room_floor_skips_nearly_full_accounts(self):
+        views = [self.v("a", 20, reset_h=100), self.v("b", 95, reset_h=1)]
+        # b resets first but has only 5% left: under the default 10% floor.
+        self.assertEqual(rules.pick_best(views, {}).id, "a")
+        self.assertEqual(views[1].chip, "low")
+        # The floor is configurable: at 3% b is allowed and resets first.
+        views = [self.v("a", 20, reset_h=100, floor=3), self.v("b", 95, reset_h=1, floor=3)]
         self.assertEqual(rules.pick_best(views, {}).id, "b")
 
-    def test_near_ties_follow_the_drag_order_then_soonest_reset(self):
-        views = [self.v("a", 20, reset_h=100, rank=2), self.v("b", 23, reset_h=50, rank=0),
-                 self.v("c", 22, reset_h=1, rank=1)]
-        # All within 5 points of the top: the person's order decides.
+    def test_ties_go_to_more_room_then_the_drag_order(self):
+        views = [self.v("a", 40, reset_h=24, rank=0), self.v("b", 10, reset_h=24, rank=1),
+                 self.v("c", 10, reset_h=24, rank=2)]
+        # Same reset: more room wins (b and c have 90% left).
+        # b and c tie on room: the drag order decides.
         self.assertEqual(rules.pick_best(views, {}).id, "b")
-        for v in views:
-            v.rank = 0
-        # Same rank: the soonest weekly reset (its room expires first).
+        views[1].rank, views[2].rank = 2, 1
         self.assertEqual(rules.pick_best(views, {}).id, "c")
+        # The drag order never beats an earlier reset.
+        views = [self.v("a", 10, reset_h=48, rank=0), self.v("b", 50, reset_h=12, rank=5)]
+        self.assertEqual(rules.pick_best(views, {}).id, "b")
         # Skipped ids (a failed pre-arm) are never picked.
-        self.assertEqual(rules.pick_best(views, {}, skip={"c"}).id, "b")
+        self.assertEqual(rules.pick_best(views, {}, skip={"b"}).id, "a")
+
+    def test_a_pin_wins_while_it_has_room(self):
+        views = [self.v("a", 10, reset_h=100), self.v("b", 10, reset_h=1)]
+        self.assertEqual(rules.pick_best(views, {}, pin="a").id, "a")
+        views = [self.v("a", 100, reset_h=100), self.v("b", 10, reset_h=1)]
+        self.assertEqual(rules.pick_best(views, {}, pin="a").id, "b", "a maxed pin falls back to the rule")
+        r = rules.next_reason(views[1], "a")
+        self.assertEqual((r["account"], r["why"], r["left"]), ("b", "soonestReset", 90.0))
+        self.assertIsNotNone(r["resetsAt"])
+        self.assertEqual(rules.next_reason(views[1], "b")["why"], "pinned")
+
+    def test_a_passed_reset_means_full_room_again(self):
+        # Read at 100% with a reset an hour ago: eligible again, with full room,
+        # and its next reset a week after the one that passed.
+        v = self.v("a", 100, reset_h=-1)
+        self.assertTrue(v.eligible, v.reason)
+        self.assertEqual(v.headroom, 100.0)
+        self.assertAlmostEqual(v.resets_week, time.time() - 3600 + 7 * 86400, delta=5)
+        self.assertEqual(rules.pick_best([v, self.v("b", 10, reset_h=200)], {}).id, "a")
+
+    def test_pool_only_accounts_are_never_picked(self):
+        v = rules.AccountView(id="p", label="p", provider="claude", kind="pool", signed_in=None, status="ok",
+                              windows=[window("5h", 0), window("week", 0, 1)])
+        rules.evaluate(v, ["5h", "week"], 100, 900)
+        self.assertIsNone(rules.pick_best([v], {}), "not signed in on the PC")
+        self.assertEqual(rules.pick_best([v, self.v("b", 50, reset_h=100)], {}).id, "b")
 
     def test_has_room_badge_and_login_warning(self):
         v = self.v("a", 20)

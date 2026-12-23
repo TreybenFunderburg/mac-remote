@@ -282,7 +282,8 @@ class Service:
             v.sessions = counts.get(a.id, 0)
             v.limit_signal_at = self.limit_signals.get(f"{provider}:{a.id}")
             rules.evaluate(v, sec.get("blockingWindows") or ["5h", "week"], float(sec["threshold"]),
-                           float(self.cfg.switch["limitSignalMinutes"]) * 60)
+                           float(self.cfg.switch["limitSignalMinutes"]) * 60,
+                           room_floor=float(sec.get("roomFloor", rules.MIN_HEADROOM)))
             out.append(v)
         return out
 
@@ -292,7 +293,8 @@ class Service:
         st = self.state.read()
         active = st[provider]["active"] if exclude_active else None
         return rules.pick_best(views, st[provider]["lastUsed"], exclude_id=active,
-                               skip=(skip or set()) | self.prearm_failed_ids(provider))
+                               skip=(skip or set()) | self.prearm_failed_ids(provider),
+                               pin=self.cfg.section(provider).get("pin"))
 
     # ---- pre-arm: prove a login works before a switch lands on it ----
     PREARM_FAIL_HOLD = 30 * 60
@@ -464,14 +466,18 @@ class Service:
             sec = self.cfg.section(p)
             views = self.views(p)
             active = st[p]["active"]
-            best_all = rules.pick_best(views, st[p]["lastUsed"])
-            best_other = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active)
+            best_all = rules.pick_best(views, st[p]["lastUsed"], pin=sec.get("pin"))
+            best_other = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active, pin=sec.get("pin"),
+                                         skip=self.prearm_failed_ids(p))
             act = next((v for v in views if v.id == active), None)
             prov = {
                 "active": active, "activeLabel": act.label if act else None,
                 "autoSwitch": sec["autoSwitch"], "threshold": sec["threshold"], "preArm": sec["preArm"],
                 "best": best_all.id if best_all else None,
                 "next": best_other.id if best_other else None,
+                "nextReason": rules.next_reason(best_other, sec.get("pin")),
+                "roomFloor": sec.get("roomFloor", rules.MIN_HEADROOM),
+                "pin": sec.get("pin"),
                 "nextBack": rules.next_back(views),
                 "accounts": [v.public(active, best_all.id if best_all else None) for v in views],
                 "attention": sum(1 for v in views if v.chip in ("needsSignIn", "stale", "maxed")),
@@ -536,7 +542,7 @@ class Service:
                     continue
                 if util.now() - self.last_job_end.get(p, 0) < float(self.cfg.switch["cooldownMinutes"]) * 60:
                     continue
-                target = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active)
+                target = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active, pin=sec.get("pin"))
                 reason = "limit" if (act.limit_signal_at or (act.blocking_pct or 0) >= 100) else "threshold"
                 if not target:
                     self.alert(p, "noTarget", f"{act.label} is maxed and no other {p.title()} account is free.",
@@ -571,7 +577,7 @@ class Service:
                     self.suggestions[p] = None
                 if act.blocking_pct is not None and act.blocking_pct >= float(sec["preArm"]):
                     nxt = rules.pick_best(views, st[p]["lastUsed"], exclude_id=active,
-                                          skip=self.prearm_failed_ids(p))
+                                          skip=self.prearm_failed_ids(p), pin=sec.get("pin"))
                     if nxt and mode != "off" and p not in self.jobs:
                         acct_n = self.cfg.account(p, nxt.id)
                         if acct_n:
@@ -631,7 +637,8 @@ class Service:
             auto_target = target_id is None
             if target_id is None:
                 t = rules.pick_best(views, st[provider]["lastUsed"], exclude_id=st[provider]["active"],
-                                    skip=self.prearm_failed_ids(provider))
+                                    skip=self.prearm_failed_ids(provider),
+                                    pin=self.cfg.section(provider).get("pin"))
                 if not t:
                     raise OpError(f"no other {provider} account is free")
                 target_id = t.id
@@ -793,18 +800,30 @@ class Service:
                     new[key] = v
             if new["preArm"] > new["threshold"]:
                 raise OpError("preArm must not be above threshold")
+            if "roomFloor" in req:
+                rf = req["roomFloor"]
+                if not isinstance(rf, (int, float)) or isinstance(rf, bool) or not 0 <= rf <= 50:
+                    raise OpError("roomFloor must be 0-50")
+                new["roomFloor"] = rf
+            if "pin" in req:
+                pin = req["pin"]
+                if pin is not None and pin not in [a.id for a in self.cfg.accounts[p]]:
+                    raise OpError("pin must be one of this tool's account ids, or null")
+                new["pin"] = pin
             if "idleWaitMinutes" in req:
                 iw = req["idleWaitMinutes"]
                 if not isinstance(iw, int) or isinstance(iw, bool) or not 1 <= iw <= 60:
                     raise OpError("idleWaitMinutes must be 1-60")
                 self.cfg.switch["idleWaitMinutes"] = iw
-            for key in ("autoSwitch", "threshold", "preArm"):
-                sec[key] = new[key]
+            for key in ("autoSwitch", "threshold", "preArm", "roomFloor", "pin"):
+                if key in new:
+                    sec[key] = new[key]
             self.cfg.save()
             self.log(f"auto-switch {p}: {sec['autoSwitch']}, threshold {sec['threshold']}, pre-arm {sec['preArm']},"
+                     f" room floor {sec.get('roomFloor', rules.MIN_HEADROOM)}%, pin {sec.get('pin') or 'none'},"
                      f" idle wait {self.cfg.switch['idleWaitMinutes']} min")
             self.emit_snapshot()
-            out = {k: sec[k] for k in ("autoSwitch", "threshold", "preArm")}
+            out = {k: sec.get(k) for k in ("autoSwitch", "threshold", "preArm", "roomFloor", "pin")}
             out["idleWaitMinutes"] = self.cfg.switch["idleWaitMinutes"]
             return out
         if op == "setOrder":
