@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- The WinRemoteSecure Windows service (LocalSystem). install.ps1 puts it in
+         %ProgramFiles%\WinRemoteHost\secure with a copy of WinRemoteHost.exe. -->
+    <OutputType>Exe</OutputType>
+    <RootNamespace>WinRemoteSvc</RootNamespace>
+    <ApplicationIcon>..\Assets\app.ico</ApplicationIcon>
+    <!-- RID-specific so publish puts the Windows builds of ServiceController and
+         EventLog next to the exe (no runtimes\ folder for install.ps1 to miss). -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\Protocol.cs" Link="Shared\Protocol.cs" />
+    <Compile Include="..\Shared\SecureProtocol.cs" Link="Shared\SecureProtocol.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <RuntimeHostConfigurationOption Include="System.GC.HeapHardLimit" Value="33554432" />
+  </ItemGroup>
+</Project>
