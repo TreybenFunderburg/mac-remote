@@ -77,6 +77,12 @@ final class MockPitWallSource: PitWallSource {
             onEvent?(.actionResult(ActionResult(actionId: p.title, requestId: p.requestId, state: "done", message: "Done")))
         case .requestLog:
             onEvent?(.accountsLog(Self.log(now: now)))
+        case .setPin(.claude, let account):
+            claudePin = account
+            onEvent?(.accountsMeta(.claude, claudeMeta()))
+        case .setRoomFloor(.claude, let percent):
+            claudeFloor = Double(min(max(percent, 0), 50))
+            onEvent?(.accountsMeta(.claude, claudeMeta()))
         case .awaySubscribe(let on):
             if on { onEvent?(.away(away)) }
         case .awaySettings(let settings):
@@ -131,20 +137,37 @@ final class MockPitWallSource: PitWallSource {
         )
     }()
 
+    /// The pin and room floor set on the phone (mock only keeps them in memory).
+    private var claudePin: String?
+    private var claudeFloor: Double = 10
+
+    /// Claude's meta, with `next` and its reason worked out by the same rule
+    /// as the PC helper.
+    private func claudeMeta() -> AccountsMeta {
+        let list = Self.accounts(now: now).filter { $0.tool == .claude }
+        let next = NextPick.best(list, roomFloor: claudeFloor, pin: claudePin, now: now)
+        let iso = ISO8601DateFormatter()
+        let reason = next.map {
+            AccountsNextReason(account: $0.id, label: $0.label ?? "Claude \($0.index)",
+                               why: claudePin == $0.id ? "pinned" : "soonestReset",
+                               resetsAt: NextPick.weekReset($0, now: now).map(iso.string(from:)),
+                               left: NextPick.room($0, now: now))
+        }
+        return AccountsMeta(autoSwitch: .ask, threshold: 100, preArm: 95, next: next?.id,
+                            usageAt: now.addingTimeInterval(-120),
+                            order: ["c6", "c2", "c3", "c9", "c11", "c1"], idleWaitMinutes: 10,
+                            prearm: AccountsPrearm(account: "c6", ok: true,
+                                                   at: iso.string(from: now.addingTimeInterval(-240)), method: "message"),
+                            lastSwitch: AccountsLastSwitch(from: "c1", to: "c2", moved: 4, state: "done", canUndo: true,
+                                                           undoUntil: iso.string(from: now.addingTimeInterval(5400))),
+                            loginWarnings: 1, nextReason: reason, roomFloor: claudeFloor, pin: claudePin)
+    }
+
     private func publishAll() {
         onEvent?(.pc(Self.pc))
         onEvent?(.sessions(sessions))
         onEvent?(.accounts(Self.accounts(now: now)))
-        onEvent?(.accountsMeta(.claude, AccountsMeta(autoSwitch: .ask, threshold: 100, preArm: 95, next: "c6",
-                                                     usageAt: now.addingTimeInterval(-120),
-                                                     order: ["c6", "c2", "c3", "c9", "c11", "c1"], idleWaitMinutes: 10,
-                                                     prearm: AccountsPrearm(account: "c6", ok: true,
-                                                                            at: ISO8601DateFormatter().string(from: now.addingTimeInterval(-240)),
-                                                                            method: "message"),
-                                                     lastSwitch: AccountsLastSwitch(from: "c1", to: "c2", moved: 4, state: "done",
-                                                                                    canUndo: true,
-                                                                                    undoUntil: ISO8601DateFormatter().string(from: now.addingTimeInterval(5400))),
-                                                     loginWarnings: 1)))
+        onEvent?(.accountsMeta(.claude, claudeMeta()))
         onEvent?(.accountsMeta(.codex, AccountsMeta(autoSwitch: .ask, threshold: 95, preArm: 90, next: "x3",
                                                     usageAt: now.addingTimeInterval(-60))))
         onEvent?(.remoteLinks(sessions.filter { $0.tool == .claude }.enumerated().map { i, s in

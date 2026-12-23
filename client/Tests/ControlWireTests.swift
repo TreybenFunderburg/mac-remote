@@ -391,6 +391,37 @@ final class ControlWireTests: XCTestCase {
         XCTAssertEqual(a?.week?.pct, 62)
     }
 
+    func testPinAndRoomFloorRequests() {
+        source.send(.setPin(tool: .claude, accountId: "claude-4"))
+        XCTAssertEqual(sent.last?.1["op"] as? String, "setAutoSwitch")
+        XCTAssertEqual(sent.last?.1["pin"] as? String, "claude-4")
+        source.send(.setPin(tool: .claude, accountId: nil))
+        XCTAssertEqual(sent.last?.1["pin"] as? String, "", "an empty pin clears it (nil would be left out)")
+        source.send(.setRoomFloor(tool: .claude, percent: 80))
+        XCTAssertEqual(sent.last?.1["roomFloor"] as? Int, 50, "clamped to 0-50")
+        XCTAssertNil(sent.last?.1["pin"])
+        XCTAssertFalse(AccountsRequest.setPin("claude", "claude-4").needsProof)
+    }
+
+    func testNextReasonRoomFloorAndPinDecode() {
+        ingest(.accountsSnapshot, #"{"type":"snapshot","v":1,"claude":{"active":"claude-1","next":"claude-4","roomFloor":15,"pin":"claude-4","nextReason":{"account":"claude-4","label":"Claude 4","why":"pinned","resetsAt":"2026-12-25T18:00:00Z","left":100},"accounts":[{"id":"claude-1","signedIn":true,"status":"ok"},{"id":"claude-4","signedIn":true,"status":"ok"}]}}"#)
+        var meta: AccountsMeta?
+        for e in events { if case .accountsMeta(.claude, let m) = e { meta = m } }
+        XCTAssertEqual(meta?.next, "claude-4")
+        XCTAssertEqual(meta?.roomFloor, 15)
+        XCTAssertEqual(meta?.pin, "claude-4")
+        XCTAssertEqual(meta?.nextReason?.why, "pinned")
+        XCTAssertEqual(meta?.nextReason?.left, 100)
+        XCTAssertEqual(meta?.nextReason?.resetsAt, "2026-12-25T18:00:00Z")
+        // An older helper sends none of these: the defaults hold.
+        events.removeAll()
+        ingest(.accountsSnapshot, #"{"type":"snapshot","v":1,"claude":{"accounts":[]}}"#)
+        for e in events { if case .accountsMeta(.claude, let m) = e { meta = m } }
+        XCTAssertNil(meta?.nextReason)
+        XCTAssertEqual(meta?.roomFloor, 10)
+        XCTAssertNil(meta?.pin)
+    }
+
     func testReplyResultField() {
         let r = AccountsWire.decode(AccountsReply.self, Data(#"{"id":"1","op":"moves","ok":true,"result":{"moves":[1,2]}}"#.utf8))
         XCTAssertEqual(r?.result?["moves"]?.array?.count, 2)

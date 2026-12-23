@@ -203,7 +203,7 @@ enum ControlCoding {
                      next: p.next, nextBack: p.nextBack.map { ($0.account, $0.label, date(iso: $0.at)) },
                      usageError: p.usageSource?.error, usageAt: date(iso: p.usageSource?.fetchedAt), attention: p.attention,
                      order: p.order, idleWaitMinutes: p.idleWaitMinutes, prearm: p.prearm, lastSwitch: p.lastSwitch,
-                     loginWarnings: p.loginWarnings)
+                     loginWarnings: p.loginWarnings, nextReason: p.nextReason, roomFloor: p.roomFloor, pin: p.pin)
     }
 
     static func plan(_ s: AccountsSwitch) -> SwitchPlan? {
@@ -493,6 +493,10 @@ final class LiveControlSource: PitWallSource {
             accounts(.setOrder(tool.rawValue, order))
         case .setIdleWait(let tool, let minutes):
             accounts(.setIdleWait(tool.rawValue, minutes: min(max(minutes, 1), 60)))
+        case .setRoomFloor(let tool, let percent):
+            accounts(.setRoomFloor(tool.rawValue, percent: min(max(percent, 0), 50)))
+        case .setPin(let tool, let account):
+            accounts(.setPin(tool.rawValue, account))
         case .prearm(let tool, let account):
             accounts(.prearm(tool.rawValue, account))
         case .requestLog:

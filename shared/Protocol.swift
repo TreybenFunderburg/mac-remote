@@ -800,6 +800,28 @@ public struct AccountsNextBack: Codable, Hashable {
     public var at: String?
 }
 
+/// Why the helper picked the next account: "Next: Claude 4 (resets Fri
+/// 6 PM, 100% left)". `why` is soonestReset or pinned (or a newer value).
+public struct AccountsNextReason: Codable, Hashable {
+    public var account: String
+    public var label: String
+    public var why: String
+    /// When its weekly window resets.
+    public var resetsAt: String?
+    /// Percent left (100 minus its highest blocking window).
+    public var left: Double?
+    public init(account: String, label: String, why: String = "soonestReset", resetsAt: String? = nil, left: Double? = nil) {
+        self.account = account; self.label = label; self.why = why; self.resetsAt = resetsAt; self.left = left
+    }
+    enum CodingKeys: String, CodingKey { case account, label, why, resetsAt, left }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        account = try c.decode(String.self, forKey: .account)
+        label = c.soft(.label, account); why = c.soft(.why, "soonestReset"); resetsAt = c.soft(.resetsAt)
+        left = c.softDouble(.left)
+    }
+}
+
 public struct AccountsUsageSource: Codable, Hashable {
     public var name: String
     public var error: String?
@@ -871,21 +893,28 @@ public struct ProviderAccounts: Codable {
     public var prearm: AccountsPrearm?
     public var lastSwitch: AccountsLastSwitch?
     public var loginWarnings: Int
+    /// Why `next` was picked (soonest weekly reset, or pinned).
+    public var nextReason: AccountsNextReason?
+    /// Accounts with less than this percent left are skipped (0-50).
+    public var roomFloor: Double
+    /// The pinned account: picked whenever it qualifies.
+    public var pin: String?
 
     public init(active: String? = nil, activeLabel: String? = nil, autoSwitch: String = "ask", threshold: Double = 100,
                 preArm: Double = 95, best: String? = nil, next: String? = nil, nextBack: AccountsNextBack? = nil,
                 accounts: [AccountCard] = [], attention: Int = 0, sessions: Int = 0, usageSource: AccountsUsageSource? = nil,
                 order: [String] = [], idleWaitMinutes: Double = 10, prearm: AccountsPrearm? = nil,
-                lastSwitch: AccountsLastSwitch? = nil, loginWarnings: Int = 0) {
+                lastSwitch: AccountsLastSwitch? = nil, loginWarnings: Int = 0, nextReason: AccountsNextReason? = nil,
+                roomFloor: Double = 10, pin: String? = nil) {
         self.order = order; self.idleWaitMinutes = idleWaitMinutes; self.prearm = prearm; self.lastSwitch = lastSwitch
-        self.loginWarnings = loginWarnings
+        self.loginWarnings = loginWarnings; self.nextReason = nextReason; self.roomFloor = roomFloor; self.pin = pin
         self.active = active; self.activeLabel = activeLabel; self.autoSwitch = autoSwitch; self.threshold = threshold
         self.preArm = preArm; self.best = best; self.next = next; self.nextBack = nextBack; self.accounts = accounts
         self.attention = attention; self.sessions = sessions; self.usageSource = usageSource
     }
     enum CodingKeys: String, CodingKey {
         case active, activeLabel, autoSwitch, threshold, preArm, best, next, nextBack, accounts, attention, sessions, usageSource
-        case order, idleWaitMinutes, prearm, lastSwitch, loginWarnings
+        case order, idleWaitMinutes, prearm, lastSwitch, loginWarnings, nextReason, roomFloor, pin
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -895,6 +924,7 @@ public struct ProviderAccounts: Codable {
         attention = c.soft(.attention, 0); sessions = c.soft(.sessions, 0); usageSource = c.soft(.usageSource)
         order = c.soft(.order, []); idleWaitMinutes = c.softDouble(.idleWaitMinutes) ?? 10; prearm = c.soft(.prearm)
         lastSwitch = c.soft(.lastSwitch); loginWarnings = c.soft(.loginWarnings, 0)
+        nextReason = c.soft(.nextReason); roomFloor = c.softDouble(.roomFloor) ?? 10; pin = c.soft(.pin)
     }
 }
 
@@ -1234,6 +1264,10 @@ public struct AccountsRequest: Encodable, Equatable {
     public var n: Int?
     public var order: [String]?
     public var idleWaitMinutes: Int?
+    /// setAutoSwitch: skip accounts under this percent left (0-50).
+    public var roomFloor: Int?
+    /// setAutoSwitch: the pinned account id; "" clears the pin.
+    public var pin: String?
     /// Ops that need Face ID: the host's nonce and the proof (hex).
     public var nonce: String?
     public var proof: String?
@@ -1298,6 +1332,14 @@ public struct AccountsRequest: Encodable, Equatable {
     }
     public static func setIdleWait(_ provider: String, minutes: Int) -> Self {
         .init(op: "setAutoSwitch", provider: provider, idleWaitMinutes: minutes)
+    }
+    /// Skip accounts with less than `percent` left (0-50).
+    public static func setRoomFloor(_ provider: String, percent: Int) -> Self {
+        .init(op: "setAutoSwitch", provider: provider, roomFloor: percent)
+    }
+    /// Pin an account (picked whenever it qualifies); nil clears the pin.
+    public static func setPin(_ provider: String, _ account: String?) -> Self {
+        .init(op: "setAutoSwitch", provider: provider, pin: account ?? "")
     }
     /// Check an account's sign-in now (one tiny prompt on the PC).
     public static func prearm(_ provider: String, _ account: String) -> Self {

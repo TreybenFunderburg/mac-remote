@@ -62,6 +62,8 @@ struct AccountsView: View {
                     try? await Task.sleep(for: .milliseconds(600))
                     proxy.scrollTo(tool, anchor: .top)
                 }
+                // `-pitPin c9`: pin an account first (mock), to show the pinned words.
+                if let pin = args["pitPin"] as? String { store.send(.setPin(tool: .claude, accountId: pin)) }
                 if args["pitOrder"] != nil || args["pitAutoSwitch"] != nil || args["pitLog"] != nil {
                     try? await Task.sleep(for: .milliseconds(800))   // presented once on screen
                 }
@@ -347,6 +349,36 @@ enum UsageText {
     }
 }
 
+/// Words for the next account, kept out of the views so they can be tested.
+enum SwitchText {
+    /// "Next: Claude 4 (resets Fri 6 PM, 100% left)"; "Next: Claude 4,
+    /// pinned (…)" when the person pinned it.
+    static func next(label: String, pinned: Bool, resetsAt: Date?, left: Double?, now: Date = Date(),
+                     locale: Locale = .autoupdatingCurrent, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        var parts: [String] = []
+        if let resetsAt { parts.append(UsageText.reset(resetsAt, now: now, locale: locale, timeZone: timeZone)) }
+        if let left { parts.append("\(Int(max(0, left).rounded()))% left") }
+        return "Next: \(label)\(pinned ? ", pinned" : "")" + (parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))")
+    }
+
+    /// The order sheet's line under each account: "62% left · resets Fri 6 PM".
+    static func orderRow(_ a: AgentAccount, now: Date = Date(), locale: Locale = .autoupdatingCurrent,
+                         timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        guard a.isSignedIn else { return "Not signed in" }
+        var parts: [String] = []
+        if let r = NextPick.room(a, now: now) { parts.append("\(Int(r.rounded()))% left") }
+        if let d = NextPick.weekReset(a, now: now) {
+            parts.append("week " + UsageText.reset(d, now: now, locale: locale, timeZone: timeZone))
+        }
+        return parts.isEmpty ? "No usage data yet" : parts.joined(separator: " · ")
+    }
+
+    static let autoMode = "Auto: moves without asking to the next account (the one whose week resets soonest, so its unused allowance isn't lost), after checking its sign-in. Busy sessions move after their turn."
+    static func orderFooter(roomFloor: Int) -> String {
+        "Auto-switch picks the signed-in account whose week resets soonest, so its unused allowance isn't lost. It skips accounts with under \(roomFloor)% left or a maxed 5-hour window. A pinned account wins whenever it qualifies. This order only breaks ties."
+    }
+}
+
 /// The helper's status for an account, in two words.
 struct StatusChip: View {
     let account: AgentAccount
@@ -387,55 +419,72 @@ struct AutoSwitchSheet: View {
     @State private var threshold = 100
     @State private var mode: AutoSwitchMode = .ask
     @State private var idleWait = 10
+    @State private var roomFloor = 10
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("\(tool.title) auto-switch").font(.pitHeadline).foregroundStyle(Pit.ink)
-            PitSegmented(options: AutoSwitchMode.allCases.map { ($0, $0.title) }, selection: $mode)
-            Text(modeText).font(.pitFootnote).foregroundStyle(Pit.ink2)
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Switch at").font(.pitTitle).foregroundStyle(Pit.ink)
-                    Spacer()
-                    Text("\(threshold)%").font(.pitMono).foregroundStyle(Pit.ink).contentTransition(.numericText())
-                }
-                Slider(value: Binding(get: { Double(threshold) }, set: { threshold = Int(($0 / 5).rounded() * 5) }), in: 50...100, step: 5)
-                    .tint(Pit.red)
-                    .accessibilityValue("\(threshold) percent")
-                Text("When the active account's 5-hour or week window reaches this, \(mode == .auto ? "every session moves to the best free account" : "the phone asks you first").")
-                    .font(.pitFootnote).foregroundStyle(Pit.ink2)
-                Text("The warning shows from \(preArm)%.").font(.pitFootnote).foregroundStyle(Pit.ink3)
-            }
-            .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
-            VStack(alignment: .leading, spacing: 6) {
-                Stepper(value: $idleWait, in: 1...60) {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("\(tool.title) auto-switch").font(.pitHeadline).foregroundStyle(Pit.ink)
+                PitSegmented(options: AutoSwitchMode.allCases.map { ($0, $0.title) }, selection: $mode)
+                Text(modeText).font(.pitFootnote).foregroundStyle(Pit.ink2)
+                VStack(alignment: .leading, spacing: 8) {
                     HStack {
-                        Text("Wait for busy sessions").font(.pitTitle).foregroundStyle(Pit.ink)
+                        Text("Switch at").font(.pitTitle).foregroundStyle(Pit.ink)
                         Spacer()
-                        Text("\(idleWait) min").font(.pitMono).foregroundStyle(Pit.ink).contentTransition(.numericText())
+                        Text("\(threshold)%").font(.pitMono).foregroundStyle(Pit.ink).contentTransition(.numericText())
                     }
+                    Slider(value: Binding(get: { Double(threshold) }, set: { threshold = Int(($0 / 5).rounded() * 5) }), in: 50...100, step: 5)
+                        .tint(Pit.red)
+                        .accessibilityValue("\(threshold) percent")
+                    Text("When the active account's 5-hour or week window reaches this, \(mode == .auto ? "every session moves to the best free account" : "the phone asks you first").")
+                        .font(.pitFootnote).foregroundStyle(Pit.ink2)
+                    Text("The warning shows from \(preArm)%.").font(.pitFootnote).foregroundStyle(Pit.ink3)
                 }
-                Text("A switch never cuts a turn. After this long, the other sessions move and busy ones follow as soon as their turn ends.")
-                    .font(.pitFootnote).foregroundStyle(Pit.ink2)
+                .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
+                VStack(alignment: .leading, spacing: 6) {
+                    Stepper(value: $idleWait, in: 1...60) {
+                        HStack {
+                            Text("Wait for busy sessions").font(.pitTitle).foregroundStyle(Pit.ink)
+                            Spacer()
+                            Text("\(idleWait) min").font(.pitMono).foregroundStyle(Pit.ink).contentTransition(.numericText())
+                        }
+                    }
+                    Text("A switch never cuts a turn. After this long, the other sessions move and busy ones follow as soon as their turn ends.")
+                        .font(.pitFootnote).foregroundStyle(Pit.ink2)
+                }
+                .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
+                VStack(alignment: .leading, spacing: 6) {
+                    Stepper(value: $roomFloor, in: 0...50, step: 5) {
+                        HStack {
+                            Text("Skip accounts under").font(.pitTitle).foregroundStyle(Pit.ink)
+                            Spacer()
+                            Text("\(roomFloor)% left").font(.pitMono).foregroundStyle(Pit.ink).contentTransition(.numericText())
+                        }
+                    }
+                    .accessibilityValue("\(roomFloor) percent left")
+                    Text("The next account is the one whose week resets soonest. Accounts with less than this left are passed over.")
+                        .font(.pitFootnote).foregroundStyle(Pit.ink2)
+                }
+                .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
+                Button {
+                    store.send(.setAutoSwitch(tool: tool, mode: mode))
+                    store.send(.setThreshold(tool: tool, threshold: threshold, preArm: preArm))
+                    if idleWait != Int(store.meta[tool]?.idleWaitMinutes ?? 10) { store.send(.setIdleWait(tool: tool, minutes: idleWait)) }
+                    if roomFloor != Int((store.meta[tool]?.roomFloor ?? 10).rounded()) { store.send(.setRoomFloor(tool: tool, percent: roomFloor)) }
+                    Haptics.success()
+                    dismiss()
+                } label: { Text("Save").frame(maxWidth: .infinity, minHeight: 52) }
+                .buttonStyle(RedButtonStyle())
             }
-            .padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 16))
-            Button {
-                store.send(.setAutoSwitch(tool: tool, mode: mode))
-                store.send(.setThreshold(tool: tool, threshold: threshold, preArm: preArm))
-                if idleWait != Int(store.meta[tool]?.idleWaitMinutes ?? 10) { store.send(.setIdleWait(tool: tool, minutes: idleWait)) }
-                Haptics.success()
-                dismiss()
-            } label: { Text("Save").frame(maxWidth: .infinity, minHeight: 52) }
-            .buttonStyle(RedButtonStyle())
-            Spacer()
+            .padding(20)
         }
-        .padding(20)
         .presentationDetents([.large])
         .presentationBackground(Pit.surface1)
         .onAppear {
             threshold = Int(store.meta[tool]?.threshold ?? 100)
             mode = store.autoSwitch[tool] ?? .ask
             idleWait = max(1, Int((store.meta[tool]?.idleWaitMinutes ?? 10).rounded()))
+            roomFloor = min(50, max(0, Int((store.meta[tool]?.roomFloor ?? 10).rounded())))
         }
     }
 
@@ -447,7 +496,7 @@ struct AutoSwitchSheet: View {
     private var modeText: String {
         switch mode {
         case .ask: return "Ask: a banner here and a notification; one tap moves everything."
-        case .auto: return "Auto: moves without asking, to the signed-in account with the most room, after checking its sign-in. Busy sessions move after their turn."
+        case .auto: return SwitchText.autoMode
         case .off: return "Off: nothing moves by itself."
         }
     }
@@ -822,7 +871,7 @@ struct RenameSheet: View {
 
 // MARK: - Seamless switching (wave 3)
 
-/// One tap moves every session to the signed-in account with the most room.
+/// One tap moves every session to the next account (soonest weekly reset).
 /// Shows the pre-arm check, Undo for a recent switch, and the order and log.
 struct SwitchAllCard: View {
     @EnvironmentObject var store: PitWallStore
@@ -866,8 +915,8 @@ struct SwitchAllCard: View {
                     Image(systemName: "arrow.left.arrow.right").font(.headline)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Switch all \(tool.title) sessions").font(.pitTitle)
-                        Text(best.map { "to \(store.label($0)) · \(Int(max(0, 100 - $0.peakPct)))% room" } ?? "No signed-in account has room")
-                            .font(.pitFootnote).opacity(0.85).lineLimit(1).truncationMode(.middle)
+                        Text(store.nextLine(tool) ?? "No signed-in account has room")
+                            .font(.pitFootnote).opacity(0.85).lineLimit(2).truncationMode(.middle)
                     }
                     Spacer(minLength: 4)
                     Image(systemName: "faceid").accessibilityHidden(true)
@@ -991,13 +1040,14 @@ struct RemoteLinksSection: View {
     }
 }
 
-/// Drag to set which account auto-switch prefers when several have about
-/// the same room (the one with the most room still wins).
+/// Pin the account auto-switch should always pick while it qualifies, and
+/// drag the order that breaks ties (the soonest weekly reset wins first).
 struct OrderSheet: View {
     @EnvironmentObject var store: PitWallStore
     @Environment(\.dismiss) private var dismiss
     let tool: AgentTool
     @State private var ids: [String] = []
+    @State private var pin: String?
 
     var body: some View {
         NavigationStack {
@@ -1012,16 +1062,29 @@ struct OrderSheet: View {
                                 Text(a.map(store.label) ?? id).font(.pitSubhead).foregroundStyle(Pit.ink)
                                     .lineLimit(2).truncationMode(.middle)
                                 if let a {
-                                    Text(a.isSignedIn ? "\(Int(max(0, 100 - a.peakPct)))% room" : "Not signed in")
-                                        .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                                    Text(SwitchText.orderRow(a)).font(.pitFootnote).foregroundStyle(Pit.ink3)
                                 }
                             }
+                            Spacer(minLength: 6)
+                            Button {
+                                pin = pin == id ? nil : id
+                                Haptics.selection()
+                            } label: {
+                                Image(systemName: pin == id ? "pin.fill" : "pin")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(pin == id ? Pit.redInk : Pit.ink3)
+                                    .frame(width: 44, height: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel(pin == id ? "Unpin \(a.map(store.label) ?? id)" : "Pin \(a.map(store.label) ?? id)")
+                            .accessibilityHint("A pinned account is picked whenever it qualifies")
                         }
                         .listRowBackground(Pit.surface2)
                     }
                     .onMove { ids.move(fromOffsets: $0, toOffset: $1) }
                 } footer: {
-                    Text("Auto-switch moves to the signed-in account with the most room. When several are within 5 points of each other, the one higher here wins.")
+                    Text(SwitchText.orderFooter(roomFloor: Int((store.meta[tool]?.roomFloor ?? 10).rounded())))
                         .font(.pitFootnote).foregroundStyle(Pit.ink3)
                 }
             }
@@ -1035,6 +1098,7 @@ struct OrderSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         store.send(.setOrder(tool: tool, order: ids))
+                        if pin != store.meta[tool]?.pin { store.send(.setPin(tool: tool, accountId: pin)) }
                         Haptics.success()
                         dismiss()
                     }
@@ -1043,7 +1107,10 @@ struct OrderSheet: View {
         }
         .presentationDetents([.large])
         .presentationBackground(Pit.surface1)
-        .onAppear { ids = store.ordered(tool).map(\.id) }
+        .onAppear {
+            ids = store.ordered(tool).map(\.id)
+            pin = store.meta[tool]?.pin
+        }
     }
 }
 

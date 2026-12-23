@@ -290,24 +290,106 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(mock.sent.contains { if case .undoSwitch(_, .claude) = $0 { return true }; return false })
     }
 
-    func testBestAccountUsesTheOrderForNearTies() {
+    private func pickAcct(_ id: String, week: Double, five: Double = 0, resetsIn days: Double?, rank: Int = 0,
+                          now: Date) -> AgentAccount {
+        var w = [UsageWindow(key: "week", label: "Week", pct: week, resetsAt: days.map { now.addingTimeInterval($0 * 86400) }),
+                 UsageWindow(key: "5h", label: "5 hours", pct: five, resetsAt: now.addingTimeInterval(3600))]
+        if days == nil { w[0].resetsAt = nil }
+        var a = AgentAccount(id: id, tool: .claude, index: Int(id.dropFirst()) ?? 0, label: nil, state: .ok, plan: nil,
+                             windows: w, sessionCount: 0, waitingCount: nil, active: false, inUseByOther: false, checkedAt: now)
+        a.rank = rank
+        return a
+    }
+
+    func testNextPickSoonestWeeklyResetWins() {
+        let now = Date()
+        var active = pickAcct("c1", week: 99, resetsIn: 0.5, now: now)
+        active.active = true
+        let list = [active, pickAcct("c2", week: 10, resetsIn: 5, now: now), pickAcct("c3", week: 70, resetsIn: 2, now: now),
+                    pickAcct("c4", week: 0, resetsIn: 3, now: now)]
+        XCTAssertEqual(NextPick.best(list, roomFloor: 10, pin: nil, now: now)?.id, "c3",
+                       "the week that resets soonest wins even with less room")
+        XCTAssertEqual(NextPick.best(list, roomFloor: 40, pin: nil, now: now)?.id, "c4", "under the room floor: skipped")
+        XCTAssertEqual(NextPick.best(list, roomFloor: 10, pin: "c2", now: now)?.id, "c2", "a pin wins while it qualifies")
+        XCTAssertEqual(NextPick.best(list, roomFloor: 95, pin: "c2", now: now)?.id, "c4", "a pin under the floor does not")
+        var five = list
+        five[2].windows[1].pct = 100
+        XCTAssertEqual(NextPick.best(five, roomFloor: 10, pin: nil, now: now)?.id, "c4", "a maxed 5-hour window: skipped")
+        var pool = list
+        pool[2].kind = "pool"
+        XCTAssertEqual(NextPick.best(pool, roomFloor: 10, pin: nil, now: now)?.id, "c4", "pool-only accounts are never picked")
+        var signedOut = list
+        signedOut[2].state = .signedOut
+        XCTAssertEqual(NextPick.best(signedOut, roomFloor: 10, pin: nil, now: now)?.id, "c4")
+    }
+
+    func testNextPickTiesAndPassedResets() {
+        let now = Date()
+        // Same reset: more room wins, then the drag order.
+        let tie = [pickAcct("c2", week: 30, resetsIn: 2, rank: 0, now: now), pickAcct("c3", week: 20, resetsIn: 2, rank: 1, now: now)]
+        XCTAssertEqual(NextPick.best(tie, roomFloor: 10, pin: nil, now: now)?.id, "c3")
+        let even = [pickAcct("c2", week: 20, resetsIn: 2, rank: 1, now: now), pickAcct("c3", week: 20, resetsIn: 2, rank: 0, now: now)]
+        XCTAssertEqual(NextPick.best(even, roomFloor: 10, pin: nil, now: now)?.id, "c3")
+        // A week whose reset has passed counts as empty, resetting a week later.
+        let passed = pickAcct("c5", week: 97, resetsIn: -0.25, now: now)
+        XCTAssertEqual(NextPick.room(passed, now: now), 100)
+        XCTAssertEqual(NextPick.weekReset(passed, now: now)!.timeIntervalSince(now), 6.75 * 86400, accuracy: 1)
+        XCTAssertTrue(NextPick.qualifies(passed, roomFloor: 10, now: now))
+        // No usage numbers yet: allowed, but after any account with a known reset.
+        let unknown = pickAcct("c6", week: 0, resetsIn: nil, now: now)
+        XCTAssertEqual(NextPick.best([unknown, pickAcct("c7", week: 50, resetsIn: 6, now: now)], roomFloor: 10, pin: nil, now: now)?.id, "c7")
+    }
+
+    func testBestAccountUsesTheHostsPickThenTheSameRule() {
         let store = PitWallStore(queueStore: defaults)
         let now = Date()
-        func acct(_ id: String, _ pct: Double, rank: Int) -> AgentAccount {
-            var a = AgentAccount(id: id, tool: .claude, index: Int(id.dropFirst()) ?? 0, label: nil, state: .ok, plan: nil,
-                                 windows: [UsageWindow(key: "week", label: "Week", pct: pct, resetsAt: now.addingTimeInterval(86400))],
-                                 sessionCount: 0, waitingCount: nil, active: false, inUseByOther: false, checkedAt: now)
-            a.rank = rank
-            return a
-        }
-        var active = acct("c1", 99, rank: 0)
+        var active = pickAcct("c1", week: 99, resetsIn: 1, now: now)
         active.active = true
-        store.apply(.accounts([active, acct("c2", 20, rank: 3), acct("c3", 23, rank: 1), acct("c4", 50, rank: 0)]))
-        // c2 has the most room; c3 is within 5 points and higher in the order.
-        XCTAssertEqual(store.bestAccount(.claude)?.id, "c3")
-        XCTAssertEqual(store.ordered(.claude).map(\.id), ["c1", "c4", "c3", "c2"])
-        store.apply(.accounts([active, acct("c2", 10, rank: 3), acct("c3", 23, rank: 1)]))
-        XCTAssertEqual(store.bestAccount(.claude)?.id, "c2", "more than 5 points ahead: most room wins")
+        store.apply(.accounts([active, pickAcct("c2", week: 10, resetsIn: 5, rank: 0, now: now),
+                               pickAcct("c3", week: 60, resetsIn: 2, rank: 3, now: now)]))
+        XCTAssertEqual(store.bestAccount(.claude)?.id, "c3", "no host pick: soonest weekly reset")
+        XCTAssertEqual(store.ordered(.claude).map(\.id), ["c1", "c2", "c3"])
+        store.apply(.accountsMeta(.claude, AccountsMeta(next: "c2")))
+        XCTAssertEqual(store.bestAccount(.claude)?.id, "c2", "the host's pick wins")
+        store.apply(.accountsMeta(.claude, AccountsMeta(roomFloor: 50)))
+        XCTAssertEqual(store.bestAccount(.claude)?.id, "c2", "c3 has 40% left: under a 50% floor")
+    }
+
+    func testNextLineWords() {
+        let utc = TimeZone(identifier: "UTC")!, en = Locale(identifier: "en_US")
+        let now = ISO8601DateFormatter().date(from: "2026-12-23T12:00:00Z")!
+        let fri = ISO8601DateFormatter().date(from: "2026-12-25T18:00:00Z")!
+        XCTAssertEqual(SwitchText.next(label: "Claude 4", pinned: false, resetsAt: fri, left: 100, now: now, locale: en, timeZone: utc),
+                       "Next: Claude 4 (resets Fri 6 PM, 100% left)")
+        XCTAssertEqual(SwitchText.next(label: "Claude 4", pinned: true, resetsAt: fri, left: 62.4, now: now, locale: en, timeZone: utc),
+                       "Next: Claude 4, pinned (resets Fri 6 PM, 62% left)")
+        XCTAssertEqual(SwitchText.next(label: "Claude 2", pinned: false, resetsAt: nil, left: nil, now: now), "Next: Claude 2")
+        // The store uses the host's reason when it names the same account.
+        let store = PitWallStore(queueStore: defaults)
+        var a = pickAcct("c4", week: 0, resetsIn: 2.25, now: now)
+        a.label = "Claude 4"
+        store.apply(.accounts([a]))
+        store.apply(.accountsMeta(.claude, AccountsMeta(next: "c4", nextReason: AccountsNextReason(
+            account: "c4", label: "Claude 4", why: "pinned", resetsAt: "2026-12-25T18:00:00Z", left: 100))))
+        let line = store.nextLine(.claude, now: now) ?? ""
+        XCTAssertTrue(line.hasPrefix("Next: Claude 4, pinned (resets "), line)
+        XCTAssertTrue(line.hasSuffix(", 100% left)"), line)
+        XCTAssertFalse(SwitchText.autoMode.contains("most room"))
+        XCTAssertFalse(SwitchText.orderFooter(roomFloor: 10).contains("most room"))
+        XCTAssertTrue(SwitchText.orderFooter(roomFloor: 15).contains("under 15% left"))
+    }
+
+    func testMockPinMovesTheNextLine() {
+        let store = PitWallStore(queueStore: defaults)
+        store.attach(MockPitWallSource())
+        XCTAssertEqual(store.meta[.claude]?.next, "c6")
+        XCTAssertEqual(store.meta[.claude]?.nextReason?.why, "soonestReset")
+        store.send(.setPin(tool: .claude, accountId: "c9"))
+        XCTAssertEqual(store.meta[.claude]?.next, "c9")
+        XCTAssertEqual(store.meta[.claude]?.pin, "c9")
+        XCTAssertTrue(store.nextLine(.claude)?.contains(", pinned (") == true, store.nextLine(.claude) ?? "nil")
+        store.send(.setPin(tool: .claude, accountId: nil))
+        XCTAssertEqual(store.meta[.claude]?.next, "c6")
     }
 
     func testLoginWarningWords() {

@@ -73,6 +73,10 @@ enum PitWallRequest: Equatable {
     /// Auto-switch preference order (account ids, first choice first).
     case setOrder(tool: AgentTool, order: [String])
     case setIdleWait(tool: AgentTool, minutes: Int)
+    /// Skip accounts with less than this percent left (0-50).
+    case setRoomFloor(tool: AgentTool, percent: Int)
+    /// Pin an account (picked whenever it qualifies); nil clears it.
+    case setPin(tool: AgentTool, accountId: String?)
     /// Check an account's sign-in now.
     case prearm(tool: AgentTool, accountId: String)
     /// Ask for the switch log (arrives as `.accountsLog`).
@@ -238,17 +242,23 @@ final class PitWallStore: ObservableObject {
         labelsVersion += 1
     }
 
-    /// The best other account to move to: the most room; among those within
-    /// 5 points of the top, the dragged order, then the soonest weekly reset.
-    /// The host decides for real (and checks the sign-in first); this is for
-    /// the button text.
+    /// The account a switch moves to: the host's `next` when it sent one,
+    /// else the same rule worked out here (see `NextPick`). The host decides
+    /// for real (and checks the sign-in first); this is for the words.
     func bestAccount(_ tool: AgentTool) -> AgentAccount? {
         if let next = meta[tool]?.next, let a = account(next) { return a }
-        let eligible = accounts(tool).filter { !$0.active && $0.isSignedIn && !$0.isMaxed && $0.inUseByOther != true }
-            .filter { 100 - $0.peakPct >= 10 }
-        guard let top = eligible.map({ 100 - $0.peakPct }).max() else { return nil }
-        return eligible.filter { 100 - $0.peakPct >= top - 5 }
-            .min { ($0.rank, $0.week?.resetsAt ?? .distantFuture) < ($1.rank, $1.week?.resetsAt ?? .distantFuture) }
+        return NextPick.best(accounts(tool), roomFloor: meta[tool]?.roomFloor ?? 10, pin: meta[tool]?.pin)
+    }
+
+    /// "Next: Claude 4 (resets Fri 6 PM, 100% left)", or nil when no account qualifies.
+    func nextLine(_ tool: AgentTool, now: Date = Date()) -> String? {
+        guard let a = bestAccount(tool) else { return nil }
+        let m = meta[tool]
+        let reason = m?.nextReason?.account == a.id ? m?.nextReason : nil
+        let pinned = reason.map { $0.why == "pinned" } ?? (m?.pin == a.id)
+        let resets = reason.map { ControlCoding.date(iso: $0.resetsAt) } ?? NextPick.weekReset(a, now: now)
+        let left = reason?.left ?? NextPick.room(a, now: now)
+        return SwitchText.next(label: label(a), pinned: pinned, resetsAt: resets, left: left, now: now)
     }
 
     /// Accounts in the auto-switch order (the host's order, then the rest).

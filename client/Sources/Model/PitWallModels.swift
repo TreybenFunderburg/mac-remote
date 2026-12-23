@@ -212,6 +212,68 @@ struct AgentAccount: Codable, Identifiable, Hashable {
     var isSignedIn: Bool { state == .ok || state == .stale || state == .limit }
 }
 
+/// Which account a switch moves to, by the person's rule (the same as the
+/// PC helper's picker): among signed-in accounts on the PC that are not
+/// active, not maxed (a maxed 5-hour window counts) and have at least the
+/// room floor left, the one whose WEEKLY window resets soonest, because
+/// its unused allowance runs out first. Ties: more room left, then the
+/// drag order. A pinned account wins whenever it qualifies. A window whose
+/// reset time has passed counts as empty until the next reading.
+enum NextPick {
+    static let blocking: Set<String> = ["5h", "week"]
+    static let period: [String: TimeInterval] = ["5h": 5 * 3600, "week": 7 * 86400]
+
+    /// The windows as of `now`: a passed reset means 0% used, and the next
+    /// reset one period later.
+    static func windows(_ a: AgentAccount, now: Date) -> [UsageWindow] {
+        a.windows.map { w in
+            guard let r = w.resetsAt, r <= now else { return w }
+            var w = w
+            w.pct = 0
+            if let p = period[w.key] {
+                var n = r
+                while n <= now { n += p }
+                w.resetsAt = n
+            } else {
+                w.resetsAt = nil
+            }
+            return w
+        }
+    }
+
+    /// Percent left: 100 minus the highest 5-hour or week window; nil when
+    /// there are no numbers.
+    static func room(_ a: AgentAccount, now: Date = Date()) -> Double? {
+        let pcts = windows(a, now: now).filter { blocking.contains($0.key) }.map(\.pct)
+        guard let top = pcts.max() else { return nil }
+        return max(0, 100 - top)
+    }
+
+    static func weekReset(_ a: AgentAccount, now: Date = Date()) -> Date? {
+        windows(a, now: now).first { $0.key == "week" }?.resetsAt
+    }
+
+    static func qualifies(_ a: AgentAccount, roomFloor: Double, now: Date = Date()) -> Bool {
+        guard !a.active, a.isSignedIn, a.state != .limit, a.kind != "pool", a.inUseByOther != true,
+              !["excluded", "needsSignIn", "maxed"].contains(a.chip ?? "") else { return false }
+        if windows(a, now: now).contains(where: { blocking.contains($0.key) && $0.pct >= 100 }) { return false }
+        if let r = room(a, now: now), r < roomFloor { return false }
+        return true
+    }
+
+    static func best(_ list: [AgentAccount], roomFloor: Double, pin: String?, now: Date = Date()) -> AgentAccount? {
+        let cands = list.filter { qualifies($0, roomFloor: roomFloor, now: now) }
+        if let pin, let p = cands.first(where: { $0.id == pin }) { return p }
+        return cands.min { a, b in
+            let ra = weekReset(a, now: now) ?? .distantFuture, rb = weekReset(b, now: now) ?? .distantFuture
+            if ra != rb { return ra < rb }
+            let la = room(a, now: now) ?? 0, lb = room(b, now: now) ?? 0
+            if la != lb { return la > lb }
+            return (a.rank, a.index) < (b.rank, b.index)
+        }
+    }
+}
+
 enum AutoSwitchMode: String, Codable, CaseIterable, Identifiable {
     case ask, auto, off
     var id: String { rawValue }
@@ -317,12 +379,19 @@ struct AccountsMeta: Hashable {
     /// The last finished switch (Undo).
     var lastSwitch: AccountsLastSwitch?
     var loginWarnings: Int = 0
+    /// Why the helper picked `next` (soonest weekly reset, or pinned).
+    var nextReason: AccountsNextReason?
+    /// Accounts with less than this percent left are skipped.
+    var roomFloor: Double = 10
+    /// The pinned account (picked whenever it qualifies).
+    var pin: String?
 
     static func == (a: Self, b: Self) -> Bool {
         a.autoSwitch == b.autoSwitch && a.threshold == b.threshold && a.preArm == b.preArm && a.next == b.next
             && a.nextBack?.account == b.nextBack?.account && a.usageError == b.usageError && a.attention == b.attention
             && a.order == b.order && a.idleWaitMinutes == b.idleWaitMinutes && a.prearm == b.prearm
-            && a.lastSwitch == b.lastSwitch && a.loginWarnings == b.loginWarnings
+            && a.lastSwitch == b.lastSwitch && a.loginWarnings == b.loginWarnings && a.nextReason == b.nextReason
+            && a.roomFloor == b.roomFloor && a.pin == b.pin
     }
     func hash(into h: inout Hasher) { h.combine(threshold); h.combine(next) }
 }
