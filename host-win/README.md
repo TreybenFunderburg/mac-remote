@@ -2,7 +2,8 @@
 
 C#/.NET 10 host for the MacRemote iOS client. See `../PLAN-windows-ipad-iphone.md`.
 
-Status: **M2** (picture, input, cursor, focus). Desktop Duplication of the primary monitor →
+Status: **M3** (picture, input, cursor, focus, adaptive bitrate, reconnect,
+QR pairing, clipboard). Desktop Duplication of the primary monitor →
 D3D11 video processor (BGRA → NV12 on the GPU) → Media Foundation hardware
 H.264 (NVIDIA's NVENC MFT) → AVCC `videoFrame`s, SPS/PPS as `videoConfig`,
 exactly as `shared/Protocol.swift` defines them. Transport is protocol v2:
@@ -39,6 +40,8 @@ device. The identity is stored with DPAPI in `%LOCALAPPDATA%\WinRemoteHost`.
 
 Options: `--fps 30`, `--mbps 6`, `--max-width 1920`, `--port 7788`,
 `--loopback-only`, `--pair-host <name>` (host name written into the link),
+`--write-pairing-qr <file.png>` (the same link as a QR code for the
+iPhone/iPad's **Scan pairing QR**; it contains the key too),
 `--constant-rate` (diagnostic: encode every interval even on an idle desktop),
 `--dry-input` (log the `SendInput` records instead of injecting them),
 `--input-log` (log each injected event; typed text is never logged),
@@ -50,12 +53,42 @@ The first time it listens on the Tailscale address, Windows Firewall asks
 whether to allow it. Allow **private networks only** (Tailscale is a private
 network on this PC), or let `install.ps1` (M5) create the tailnet-only rule.
 
+## Network behavior (M3)
+
+- **Heartbeat:** the host pings every second (`[u64 µs][u32 RTT µs][u32
+  bitrate]`); the client answers with `pong`. A client silent for 10 s is
+  dropped and its keys and buttons are released. The client reconnects after
+  4 s without data (1.5 s right after it changed networks) with backoff
+  0.5, 1, 2, 4, 8 s for up to 2 minutes, keeping the last frame on screen.
+  A new connection displaces the old session.
+- **Adaptive bitrate:** every 500 ms the host compares its send queue and RTT
+  with the current bitrate. More than 150 ms queued, or RTT 250 ms above its
+  30 s floor: ×0.7 and half the capture rate. More than 1 s queued: queued
+  video is dropped, ×0.5, and a new keyframe follows. After 3 clean seconds:
+  ×1.1 per second up to the ceiling. Below 1.5 and 0.6 Mbit/s the picture steps
+  down to 1280 and 960 wide (back up above 2.0 and 0.9). The socket send buffer
+  follows the bitrate (about 150 ms of video) so the kernel can't hide lag.
+- **Ceilings** come from the client (`setQuality2`): Wi-Fi 12 Mbit/s, 60 fps,
+  1920 wide (iPad 2560); cellular 4 / 30 / 1600; Low Data Mode or Data saver
+  1.5 / 24 / 1280. The fixed presets (`setQuality`) turn adaptation off.
+- **Clipboard:** text only, on request: `clipboardRequest` (0x23) answers with
+  the PC's clipboard text (0x24); the client sends 0x24 to set it. Contents are
+  never logged.
+- **Pointer:** `cursorPos` (0x0A) reports where the pointer is, so the client's
+  trackpad-overlay mode can pan to follow it.
+
 ## Probe
 
 ```powershell
 .\Probe\bin\Release\net10.0-windows\Probe.exe 127.0.0.1 --pair pairing.txt --frames 60 --dump out.h264 --frame key.h264
 .\Probe\...\Probe.exe 127.0.0.1 --pair pairing.txt --wrong-key     # expect helloFail and no video bytes
 ```
+
+`--throttle-kbps 1500 --throttle-after 12 --throttle-for 30` reads slowly for a
+while to watch the host adapt (run the host with `--test-all-keyframes` so a
+still desktop still makes a full-bitrate stream). `--clipboard-get` prints the
+size of the PC's clipboard text. The host's `--test-stall 45,6` pauses one
+session for 6 s at 45 s, like a dead network path, to test reconnects.
 
 An idle desktop sends frames only when something changes; use `--seconds 10`
 to report what arrives, or run the host with `--constant-rate` to measure

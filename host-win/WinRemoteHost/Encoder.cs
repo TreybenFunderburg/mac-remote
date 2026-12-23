@@ -39,8 +39,10 @@ sealed class Encoder : IDisposable
     readonly Action<string> _log;
     volatile int _pendingBitrate;
 
-    /// The bitrate the encoder is running at (changes with SetBitrate).
-    public int Bitrate { get; private set; }
+    /// The target bitrate: the last one set, even if no frame has been
+    /// submitted since (a still desktop sends nothing).
+    public int Bitrate { get { int p = _pendingBitrate; return p != 0 ? p : _appliedBitrate; } private set => _appliedBitrate = value; }
+    int _appliedBitrate;
 
     /// Changes the CBR target; applied before the next frame is submitted.
     public void SetBitrate(int bps) => _pendingBitrate = bps;
