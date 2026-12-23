@@ -212,6 +212,18 @@ Console.WriteLine("Accounts requests (host is the gatekeeper)");
     Check("idle wait 10 accepted, 0 and 61 refused", V("""{"op":"setAutoSwitch","provider":"claude","idleWaitMinutes":10}""").ok &&
         !V("""{"op":"setAutoSwitch","provider":"claude","idleWaitMinutes":0}""").ok &&
         !V("""{"op":"setAutoSwitch","provider":"claude","idleWaitMinutes":61}""").ok);
+    var rf = V("""{"op":"setAutoSwitch","provider":"claude","roomFloor":15}""");
+    Check("room floor 15 accepted, -1, 51 and 7.5 refused", rf.ok && rf.line.Contains("\"roomFloor\":15") &&
+        !V("""{"op":"setAutoSwitch","provider":"claude","roomFloor":-1}""").ok &&
+        !V("""{"op":"setAutoSwitch","provider":"claude","roomFloor":51}""").ok &&
+        !V("""{"op":"setAutoSwitch","provider":"claude","roomFloor":7.5}""").ok, rf.line + rf.err);
+    var pinOn = V("""{"op":"setAutoSwitch","provider":"claude","pin":"claude-4"}""");
+    var pinOff = V("""{"op":"setAutoSwitch","provider":"claude","pin":""}""");
+    Check("pin an account id accepted; empty pin becomes null", pinOn.ok && pinOn.line.Contains("\"pin\":\"claude-4\"") &&
+        pinOff.ok && pinOff.line.Contains("\"pin\":null"), pinOn.line + " " + pinOff.line);
+    Check("pin with a path or a number refused", !V("""{"op":"setAutoSwitch","provider":"claude","pin":"../x"}""").ok &&
+        !V("""{"op":"setAutoSwitch","provider":"claude","pin":4}""").ok);
+    Check("pin and room floor need no Face ID", !AccountsBridge.NeedsProof("setAutoSwitch", """{"pin":"claude-4"}"""));
     var undo = V("""{"op":"undoSwitch","provider":"claude"}""");
     Check("undoSwitch accepted with initiator phone", undo.ok && undo.line.Contains("\"initiator\":\"phone\""), undo.line);
     Check("log and prearm accepted", V("""{"op":"log","n":100}""").ok && V("""{"op":"prearm","provider":"claude","account":"claude-2"}""").ok);

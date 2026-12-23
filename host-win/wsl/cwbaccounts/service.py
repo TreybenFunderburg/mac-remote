@@ -806,7 +806,7 @@ class Service:
                     raise OpError("roomFloor must be 0-50")
                 new["roomFloor"] = rf
             if "pin" in req:
-                pin = req["pin"]
+                pin = req["pin"] or None   # "" clears it, like null
                 if pin is not None and pin not in [a.id for a in self.cfg.accounts[p]]:
                     raise OpError("pin must be one of this tool's account ids, or null")
                 new["pin"] = pin

@@ -157,7 +157,10 @@ The helper checks usage every 60 seconds and live sessions every 5 seconds.
   the phone. A **pinned** account (`pin`) wins whenever it qualifies. When a
   window's reset time passes it counts as empty again (full room) until the
   next reading. The phone shows the pick and why: "Next: Claude 4 (resets
-  Fri 6 PM, 100% left)". `setAutoSwitch` takes `roomFloor` and `pin`.
+  Fri 6 PM, 100% left)". `setAutoSwitch` takes `roomFloor` (whole number
+  0-50) and `pin` (an account id; `""` or null clears it). On the phone: the
+  pin button on each row of the order sheet, and "Skip accounts under" in
+  the auto-switch settings.
 - After a switch it waits 5 minutes before it checks again.
 
 ## Usage read on the PC (when the tracker is stale)

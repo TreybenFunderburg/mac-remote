@@ -396,7 +396,7 @@ sealed partial class AccountsBridge : IDisposable
     [GeneratedRegex("^[0-9a-f]{1,32}$")] private static partial Regex SignInId();
     [GeneratedRegex("^[0-9a-f]{64}$")] private static partial Regex Hex32();
 
-    enum F { Provider, Account, Target, Accept, SessionId, Mode, Threshold, PreArm, Label, SignInId, N, Nonce, Proof, IdleWait, Order }
+    enum F { Provider, Account, Target, Accept, SessionId, Mode, Threshold, PreArm, Label, SignInId, N, Nonce, Proof, IdleWait, Order, RoomFloor, Pin }
 
     static readonly Dictionary<string, (F[] required, F[] optional)> Ops = new()
     {
@@ -408,7 +408,7 @@ sealed partial class AccountsBridge : IDisposable
         ["cancelSwitch"] = ([F.Provider], []),
         ["forceMove"] = ([F.Provider, F.SessionId], [F.Nonce, F.Proof]),
         ["undoSwitch"] = ([F.Provider], [F.Nonce, F.Proof]),
-        ["setAutoSwitch"] = ([F.Provider], [F.Mode, F.Threshold, F.PreArm, F.IdleWait]),
+        ["setAutoSwitch"] = ([F.Provider], [F.Mode, F.Threshold, F.PreArm, F.IdleWait, F.RoomFloor, F.Pin]),
         ["setOrder"] = ([F.Provider, F.Order], []),
         ["prearm"] = ([F.Provider, F.Account], []),
         ["rename"] = ([F.Provider, F.Account, F.Label], []),
@@ -423,7 +423,7 @@ sealed partial class AccountsBridge : IDisposable
         F.Provider => "provider", F.Account => "account", F.Target => "target", F.Accept => "accept",
         F.SessionId => "sessionId", F.Mode => "mode", F.Threshold => "threshold", F.PreArm => "preArm",
         F.Label => "label", F.SignInId => "signInId", F.N => "n", F.Nonce => "nonce", F.Proof => "proof",
-        F.IdleWait => "idleWaitMinutes", F.Order => "order", _ => throw new ArgumentOutOfRangeException(nameof(f)),
+        F.IdleWait => "idleWaitMinutes", F.Order => "order", F.RoomFloor => "roomFloor", F.Pin => "pin", _ => throw new ArgumentOutOfRangeException(nameof(f)),
     };
 
     static bool Str(JsonNode? n, out string s)
@@ -480,6 +480,13 @@ sealed partial class AccountsBridge : IDisposable
             case F.IdleWait:
                 if (!Int(n, 1, 60, out var w)) return "idleWaitMinutes must be a whole number from 1 to 60";
                 outObj[key] = w; return null;
+            case F.RoomFloor:
+                if (!Int(n, 0, 50, out var rf)) return "roomFloor must be a whole number from 0 to 50";
+                outObj[key] = rf; return null;
+            case F.Pin:
+                // "" clears the pin (the helper takes null).
+                if (!Str(n, out var pin) || (pin.Length > 0 && !AccountId().IsMatch(pin))) return "pin is not an account id";
+                outObj[key] = pin.Length == 0 ? null : pin; return null;
             case F.Order:
                 if (n is not JsonArray arr || arr.Count is 0 or > 32) return "order must list 1-32 account ids";
                 var ids = new JsonArray();

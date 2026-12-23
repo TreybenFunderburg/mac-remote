@@ -234,6 +234,10 @@ class UndoOrderLogTests(Env):
         svc.handle({"op": "setAutoSwitch", "provider": "claude", "pin": None})
         self.assertEqual(svc.snapshot()["claude"]["next"], "claude-3")
         self.assertIsNone(json.load(open(self.cfg_path))["claude"]["pin"])
+        # The phone clears a pin with "" (its encoder leaves nil out).
+        svc.handle({"op": "setAutoSwitch", "provider": "claude", "pin": "claude-2"})
+        self.assertTrue(svc.handle({"op": "setAutoSwitch", "provider": "claude", "pin": ""})["ok"])
+        self.assertIsNone(json.load(open(self.cfg_path))["claude"]["pin"])
 
     def test_log_has_every_switch_and_move(self):
         self.start_claude(self.d1, "Alpha", "idle")
