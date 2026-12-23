@@ -380,6 +380,17 @@ final class ControlWireTests: XCTestCase {
         XCTAssertEqual(plan.prearmOk, true)
     }
 
+    func testUsageSourcePerWindowDecodes() {
+        ingest(.accountsSnapshot, #"{"type":"snapshot","v":1,"claude":{"accounts":[{"id":"claude-1","label":"Claude 1","signedIn":true,"status":"ok","usageFrom":"mixed","windows":[{"key":"5h","label":"5-hour","pct":10,"resetsAt":null,"from":"tracker","at":"2026-12-21T10:00:00Z"},{"key":"week","label":"Weekly","pct":62,"resetsAt":"2026-12-26T23:00:00Z","from":"pc","at":"2026-12-23T19:00:00Z"}]}]}}"#)
+        var accounts: [AgentAccount] = []
+        for e in events { if case .accounts(let l) = e { accounts = l } }
+        let a = accounts.first
+        XCTAssertEqual(a?.usageFrom, "mixed")
+        XCTAssertEqual(a?.windows.map { $0.from ?? "-" }, ["tracker", "pc"])
+        XCTAssertNotNil(a?.windows.last?.at)
+        XCTAssertEqual(a?.week?.pct, 62)
+    }
+
     func testReplyResultField() {
         let r = AccountsWire.decode(AccountsReply.self, Data(#"{"id":"1","op":"moves","ok":true,"result":{"moves":[1,2]}}"#.utf8))
         XCTAssertEqual(r?.result?["moves"]?.array?.count, 2)

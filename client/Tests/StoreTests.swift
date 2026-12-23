@@ -323,6 +323,24 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(UsageText.loginWarning(a, now: now), "Sign-in has ended")
     }
 
+    func testUsageSourceWords() {
+        let now = Date()
+        var a = AgentAccount(id: "c1", tool: .claude, index: 1, label: nil, state: .ok, plan: nil,
+                             windows: [UsageWindow(key: "week", label: "Week", pct: 40, resetsAt: nil),
+                                       UsageWindow(key: "5h", label: "5 hours", pct: 10, resetsAt: nil)],
+                             sessionCount: 0, waitingCount: nil, active: false, inUseByOther: false, checkedAt: now)
+        XCTAssertNil(UsageText.source(a, now: now), "an older host says nothing about the source")
+        a.windows[0].from = "pc"; a.windows[0].at = now.addingTimeInterval(-180)
+        a.windows[1].from = "pc"; a.windows[1].at = now.addingTimeInterval(-180)
+        XCTAssertEqual(UsageText.source(a, now: now), "From the PC · \(now.addingTimeInterval(-180).shortAge(now: now)) ago")
+        XCTAssertFalse(UsageText.sourceIsOld(a, now: now))
+        a.windows[1].from = "tracker"; a.windows[1].at = now.addingTimeInterval(-2 * 86400)
+        let mixed = UsageText.source(a, now: now) ?? ""
+        XCTAssertTrue(mixed.hasPrefix("5 h from the tracker"), mixed)
+        XCTAssertTrue(mixed.contains("Week from the PC"), mixed)
+        XCTAssertTrue(UsageText.sourceIsOld(a, now: now), "a two-day-old tracker number is flagged")
+    }
+
     func testMockShowsRemoteLinksAndTheLog() {
         let store = PitWallStore(queueStore: defaults)
         let mock = MockPitWallSource()

@@ -187,14 +187,14 @@ enum ControlCoding {
         (p?.accounts ?? []).enumerated().map { i, c in
             let windows = c.windows.enumerated().map { j, w in
                 UsageWindow(key: w.key ?? w.label ?? "w\(j)", label: w.label ?? w.key ?? "Usage", pct: w.pct,
-                            resetsAt: date(iso: w.resetsAt))
+                            resetsAt: date(iso: w.resetsAt), from: w.from, at: date(iso: w.at))
             }
             return AgentAccount(id: c.id, tool: tool, index: i + 1, label: c.label, state: accountState(c), plan: c.plan,
                                 windows: windows, sessionCount: c.sessions, waitingCount: nil, active: c.active,
                                 inUseByOther: c.chip == "inUse", checkedAt: date(iso: c.checkedAt), chip: c.chip,
                                 reason: c.reason, best: c.best, backAt: date(iso: c.backAt), kind: c.kind,
                                 loginExpiresAt: date(iso: c.loginExpiresAt), loginWarn: c.loginWarn, hasRoom: c.hasRoom,
-                                rank: c.rank)
+                                rank: c.rank, usageFrom: c.usageFrom)
         }
     }
 

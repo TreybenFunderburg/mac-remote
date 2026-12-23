@@ -182,8 +182,14 @@ final class MockPitWallSource: PitWallSource {
         for (i, c) in claude.enumerated() {
             list.append(AgentAccount(
                 id: "c\(i + 1)", tool: .claude, index: i + 1, label: nil, state: c.4, plan: "Max 20x",
-                windows: [UsageWindow(key: "week", label: "Week", pct: c.0, resetsAt: days(Double(i % 5) + 1)),
-                          UsageWindow(key: "5h", label: "5 hours", pct: c.1, resetsAt: now.addingTimeInterval(7200))],
+                // Where the numbers came from: mostly read on the PC; account 3's
+                // tracker reading is two days old; account 4 is mixed.
+                windows: [UsageWindow(key: "week", label: "Week", pct: c.0, resetsAt: days(Double(i % 5) + 1),
+                                      from: i == 2 ? "tracker" : "pc",
+                                      at: now.addingTimeInterval(i == 2 ? -2 * 86400 : -240)),
+                          UsageWindow(key: "5h", label: "5 hours", pct: c.1, resetsAt: now.addingTimeInterval(7200),
+                                      from: i == 2 || i == 3 ? "tracker" : "pc",
+                                      at: now.addingTimeInterval(i == 2 ? -2 * 86400 : (i == 3 ? -3 * 3600 : -240)))],
                 sessionCount: c.2, waitingCount: i == 0 ? 0 : (i == 1 ? 2 : 0), active: c.3,
                 inUseByOther: i == 3, checkedAt: now.addingTimeInterval(-180)))
         }

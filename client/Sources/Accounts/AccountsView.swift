@@ -62,6 +62,9 @@ struct AccountsView: View {
                     try? await Task.sleep(for: .milliseconds(600))
                     proxy.scrollTo(tool, anchor: .top)
                 }
+                if args["pitOrder"] != nil || args["pitAutoSwitch"] != nil || args["pitLog"] != nil {
+                    try? await Task.sleep(for: .milliseconds(800))   // presented once on screen
+                }
                 if args["pitOrder"] != nil { orderFor = .claude }
                 if args["pitAutoSwitch"] != nil { settingsFor = .claude }
                 if args["pitLog"] != nil { showLog = true }
@@ -80,11 +83,14 @@ struct AccountsView: View {
         .sheet(item: $settingsFor) { AutoSwitchSheet(tool: $0) }
         .sheet(item: $orderFor) { OrderSheet(tool: $0) }
         .sheet(isPresented: $showLog) { SwitchLogSheet() }
-        .onAppear {
-            if let f = store.signIn, f.isOpen, signInFor == nil { signInFor = store.account(f.accountId) }
-        }
-        .onChange(of: store.signIn?.signInId) { _, _ in
-            if let f = store.signIn, f.isOpen, signInFor == nil { signInFor = store.account(f.accountId) }
+        // A sign-in can start before the accounts list arrives (a fresh
+        // connection): keep looking for its account for a few seconds.
+        .task(id: store.signIn?.signInId) {
+            for _ in 0..<50 {
+                guard let f = store.signIn, f.isOpen, signInFor == nil else { return }
+                if let a = store.account(f.accountId) { signInFor = a; return }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
         }
     }
 
@@ -211,6 +217,9 @@ struct UsageRow: View {
                 if let r = a.reason, r != empty { Text(r).font(.pitFootnote).foregroundStyle(Pit.ink3) }
             } else {
                 ForEach(UsageText.windows(a)) { w in bar(w) }
+                if let src = UsageText.source(a) {
+                    Text(src).font(.pitCaption).foregroundStyle(UsageText.sourceIsOld(a) ? Pit.amberInk : Pit.ink3)
+                }
             }
             if a.hasRoom && !a.active && a.isSignedIn {
                 Label("Has room", systemImage: "checkmark.seal.fill").font(.pitCaption).foregroundStyle(Pit.goInk)
@@ -273,6 +282,26 @@ enum UsageText {
     static func windows(_ a: AgentAccount) -> [UsageWindow] {
         func rank(_ w: UsageWindow) -> Int { w.key == "5h" ? 0 : (w.key == "week" ? 1 : 2) }
         return a.windows.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+    }
+
+    /// Where the numbers came from and how old they are: "From the PC · 3m
+    /// ago", "From the tracker · 2d ago", or per window when they differ.
+    /// Nil when the host does not say (older host, Codex).
+    static func source(_ a: AgentAccount, now: Date = Date()) -> String? {
+        let said = windows(a).filter { $0.from != nil }
+        guard !said.isEmpty else { return nil }
+        func name(_ f: String?) -> String { f == "pc" ? "the PC" : "the tracker" }
+        func age(_ d: Date?) -> String { d.map { " · \($0.shortAge(now: now)) ago" } ?? "" }
+        if Set(said.map(\.from)).count == 1 {
+            let oldest = said.compactMap(\.at).min()
+            return "From \(name(said[0].from))\(age(oldest))"
+        }
+        return said.map { "\(title($0)) from \(name($0.from))\(age($0.at))" }.joined(separator: " · ")
+    }
+
+    /// A tracker number older than a day: shown in amber.
+    static func sourceIsOld(_ a: AgentAccount, now: Date = Date()) -> Bool {
+        a.windows.contains { $0.from == "tracker" && ($0.at.map { now.timeIntervalSince($0) > 86400 } ?? false) }
     }
 
     /// "Sign-in ends in 6 days" when the login ends within 10 days.
@@ -465,9 +494,15 @@ struct AccountCardView: View {
             }
             if !a.active {
                 HStack {
-                    if let reset = a.week?.resetsAt {
-                        Text("Resets \(reset.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
-                            .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let reset = a.week?.resetsAt {
+                            Text("Resets \(reset.formatted(.dateTime.weekday(.abbreviated).hour().minute()))")
+                                .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                        }
+                        if let src = UsageText.source(a) {
+                            Text(src).font(.pitCaption)
+                                .foregroundStyle(UsageText.sourceIsOld(a) ? Pit.amberInk : Pit.ink3)
+                        }
                     }
                     Spacer()
                     if a.isSignedIn {

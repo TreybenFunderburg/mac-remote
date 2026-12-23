@@ -713,13 +713,19 @@ public struct AccountWindow: Codable, Hashable {
     public var label: String?
     public var pct: Double
     public var resetsAt: String?
-    public init(key: String?, label: String?, pct: Double, resetsAt: String?) {
-        self.key = key; self.label = label; self.pct = pct; self.resetsAt = resetsAt
+    /// Where this number came from: "pc" (read on the PC under the account's
+    /// own sign-in) or "tracker" (the shared usage tracker); nil = not said.
+    public var from: String?
+    /// When that source read it (ISO 8601).
+    public var at: String?
+    public init(key: String?, label: String?, pct: Double, resetsAt: String?, from: String? = nil, at: String? = nil) {
+        self.key = key; self.label = label; self.pct = pct; self.resetsAt = resetsAt; self.from = from; self.at = at
     }
-    enum CodingKeys: String, CodingKey { case key, label, pct, resetsAt }
+    enum CodingKeys: String, CodingKey { case key, label, pct, resetsAt, from, at }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         key = c.soft(.key); label = c.soft(.label); pct = c.softDouble(.pct) ?? 0; resetsAt = c.soft(.resetsAt)
+        from = c.soft(.from); at = c.soft(.at)
     }
 }
 
@@ -752,13 +758,16 @@ public struct AccountCard: Codable, Hashable, Identifiable {
     public var hasRoom: Bool
     /// Place in the order dragged on the phone (0 = first choice).
     public var rank: Int
+    /// pc, tracker or mixed: where this row's usage numbers came from.
+    public var usageFrom: String?
 
     public init(id: String, label: String, kind: String = "native", signedIn: Bool? = true, status: String = "ok",
                 plan: String? = nil, windows: [AccountWindow] = [], checkedAt: String? = nil, sessions: Int = 0,
                 headroom: Double? = nil, maxed: Bool = false, eligible: Bool = true, reason: String? = nil,
                 chip: String = "free", active: Bool = false, best: Bool = false, backAt: String? = nil,
                 loginExpiresAt: String? = nil, remoteControl: Bool = false, loginWarn: Bool = false,
-                hasRoom: Bool? = nil, rank: Int = 0) {
+                hasRoom: Bool? = nil, rank: Int = 0, usageFrom: String? = nil) {
+        self.usageFrom = usageFrom
         self.loginWarn = loginWarn; self.hasRoom = hasRoom ?? eligible; self.rank = rank
         self.id = id; self.label = label; self.kind = kind; self.signedIn = signedIn; self.status = status
         self.plan = plan; self.windows = windows; self.checkedAt = checkedAt; self.sessions = sessions
@@ -769,7 +778,7 @@ public struct AccountCard: Codable, Hashable, Identifiable {
 
     enum CodingKeys: String, CodingKey {
         case id, label, kind, signedIn, status, plan, windows, checkedAt, sessions, headroom, maxed, eligible, reason,
-             chip, active, best, backAt, loginExpiresAt, remoteControl, loginWarn, hasRoom, rank
+             chip, active, best, backAt, loginExpiresAt, remoteControl, loginWarn, hasRoom, rank, usageFrom
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -781,6 +790,7 @@ public struct AccountCard: Codable, Hashable, Identifiable {
         chip = c.soft(.chip, "unknown"); active = c.soft(.active, false); best = c.soft(.best, false)
         backAt = c.soft(.backAt); loginExpiresAt = c.soft(.loginExpiresAt); remoteControl = c.soft(.remoteControl, false)
         loginWarn = c.soft(.loginWarn, false); hasRoom = c.soft(.hasRoom, eligible); rank = c.soft(.rank, 0)
+        usageFrom = c.soft(.usageFrom)
     }
 }
 

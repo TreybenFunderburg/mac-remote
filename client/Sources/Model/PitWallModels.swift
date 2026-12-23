@@ -157,6 +157,10 @@ struct UsageWindow: Codable, Hashable, Identifiable {
     /// 0...100 (can exceed 100 when maxed).
     var pct: Double
     var resetsAt: Date?
+    /// "pc" (read on the PC) or "tracker" (the shared tracker); nil = not said.
+    var from: String? = nil
+    /// When that source read it.
+    var at: Date? = nil
     var id: String { key }
 }
 
@@ -197,6 +201,8 @@ struct AgentAccount: Codable, Identifiable, Hashable {
     var hasRoom: Bool = false
     /// Place in the auto-switch order (0 = first choice).
     var rank: Int = 0
+    /// pc, tracker or mixed: where the usage numbers came from.
+    var usageFrom: String? = nil
 
     var week: UsageWindow? { windows.first { $0.key == "week" } }
     var fiveHour: UsageWindow? { windows.first { $0.key == "5h" } }
