@@ -12,7 +12,7 @@ settings:
     DEVELOPMENT_TEAM: FYNU3A59XZ
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "2"
 
 targets:
   MacRemote:
@@ -33,6 +33,10 @@ targets:
       path: Info.plist
       properties:
         CFBundleDisplayName: CWB Remote
+        # From MARKETING_VERSION and CURRENT_PROJECT_VERSION above, so the
+        # build number lives in one place (bump it for every upload).
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         CFBundleIconName: AppIcon
         UILaunchScreen: {}
         UIStatusBarHidden: true
