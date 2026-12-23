@@ -232,7 +232,7 @@ class ConfigTests(Env):
         self.assertFalse(cfg.account("claude", "claude-4").native)
 
     def test_rejects_secrets_and_bad_values(self):
-        for bad in ({"email": "a@b.c"}, {"token": "x"}, {"label": "me@example.invalid"}):
+        for bad in ({"email": "a@b.c"}, {"token": "x"}, {"label": "x" * 65}):
             data = json.loads(json.dumps(self.cfg_data))
             data["claude"]["accounts"][0].update(bad)
             with self.assertRaises(config.ConfigError):
