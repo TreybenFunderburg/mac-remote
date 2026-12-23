@@ -92,7 +92,7 @@ class Env(unittest.TestCase):
             "bins": {"claude": os.path.join(FAKES, "fake_claude.py"), "codex": os.path.join(FAKES, "fake_codex.py"),
                      "ccpool": os.path.join(FAKES, "fake_ccpool.py")},
             "codexProcessNames": ["fake_codex.py"],
-            "pollSeconds": 0, "authCheckSeconds": 0,
+            "pollSeconds": 0, "authCheckSeconds": 0, "pcUsageMinutes": 0,
         }
         with open(os.path.join(h, ".claude.json"), "w") as f:
             json.dump({"hasCompletedOnboarding": True, "oauthAccount": {"emailAddress": "someone@example.invalid"},

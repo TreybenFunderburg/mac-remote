@@ -57,6 +57,18 @@ if "-p" in args:
     if os.environ.get("FAKE_PROBE_FAIL_DIR") and os.path.realpath(cfg) == os.path.realpath(os.environ["FAKE_PROBE_FAIL_DIR"]):
         print("OAuth error: refresh token invalid", file=sys.stderr)
         sys.exit(1)
+    if "stream-json" in args:
+        # Like the real CLI: init, then a rate_limit_event (from
+        # <config dir>/fake-rl.json, the unifiedWindows map), then the result.
+        print(json.dumps({"type": "system", "subtype": "init", "session_id": "fake"}))
+        rl = os.path.join(cfg, "fake-rl.json")
+        if os.path.exists(rl):
+            with open(rl) as f:
+                windows = json.load(f)
+            print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed_warning" if windows else "allowed", "unifiedWindows": windows}}))
+        print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK"}))
+        sys.exit(0)
     print("OK")
     sys.exit(0)
 

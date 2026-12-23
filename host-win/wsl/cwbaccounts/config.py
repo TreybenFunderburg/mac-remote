@@ -98,6 +98,9 @@ DEFAULTS = {
     "path": None,
     "pollSeconds": 60,
     "authCheckSeconds": 600,
+    # Usage read on the PC (a tiny probe per signed-in Claude account) when the
+    # tracker is older than this; 0 turns it off. Each probe is ~700 tokens.
+    "pcUsageMinutes": 20,
     "stateDir": "~/.local/state/cwb-remote",
 }
 

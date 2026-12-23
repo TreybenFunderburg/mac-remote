@@ -5,6 +5,10 @@
   person ids are kept; the email and label in that JSON are dropped at once.
 - Claude sign-in per native config dir: `claude auth status --json`, keeping
   only loggedIn, authMethod, subscriptionType and loginExpiresAt.
+- Claude usage from the PC (fallback for a stale tracker): the
+  `rate_limit_event` that `claude -p --output-format stream-json` prints for
+  a tiny probe run under the account's own config dir (see
+  `parse_probe_stream`). Only utilization, reset time and status are kept.
 - Codex sign-in: the exit code of `codex login status` (its output is ignored).
 - Codex usage: the newest `token_count` event in the shared rollout files,
   attributed to an account by the session's `creator_account_id`.
@@ -228,3 +232,71 @@ def codex_usage(cfg: Config, state: dict, live=(), days: int = 7, max_files: int
             out[acct] = {"windows": _codex_windows(rl), "at": ts,
                          "limitReached": bool(rl.get("rate_limit_reached_type"))}
     return out
+
+
+# `rate_limit_event.rate_limit_info.unifiedWindows` keys -> our window keys.
+# Only windows at or past a warning level are listed there; a window that is
+# missing is under its warning level (no number).
+PC_WINDOW_KEYS = {"five_hour": "5h", "seven_day": "week"}
+PC_WINDOW_LABELS = {"5h": "5-hour", "week": "Weekly"}
+
+
+def parse_probe_stream(text: str) -> dict:
+    """From the stream-json output of a probe: {"ok": bool, "rate": {...} or
+    None}. rate = {"windows": [{key, label, pct, resetsAt}], "status": str,
+    "under": [keys reported as under their warning level]}. Nothing else
+    from the stream is kept."""
+    ok = False
+    rate = None
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if d.get("type") == "result":
+            ok = d.get("subtype") == "success" and not d.get("is_error")
+        elif d.get("type") == "rate_limit_event" and isinstance(d.get("rate_limit_info"), dict):
+            info = d["rate_limit_info"]
+            uw = info.get("unifiedWindows") if isinstance(info.get("unifiedWindows"), dict) else {}
+            windows = []
+            for name, key in PC_WINDOW_KEYS.items():
+                w = uw.get(name)
+                if not isinstance(w, dict) or not isinstance(w.get("utilization"), (int, float)):
+                    continue
+                reset = w.get("resetsAt")
+                windows.append({"key": key, "label": PC_WINDOW_LABELS[key],
+                                "pct": round(max(0.0, min(100.0, float(w["utilization"]) * 100)), 1),
+                                "resetsAt": util.iso(float(reset)) if isinstance(reset, (int, float)) else
+                                util.iso(util.parse_iso(reset))})
+            status = info.get("status") if isinstance(info.get("status"), str) else None
+            rate = {"windows": windows, "status": status,
+                    "under": [k for k in PC_WINDOW_KEYS.values() if k not in {w["key"] for w in windows}]}
+    return {"ok": ok, "rate": rate}
+
+
+def merge_windows(tracker: list, tracker_at: float | None, pc: dict | None) -> tuple[list, str | None, float | None]:
+    """Per window, the fresher reading wins. Returns (windows, usageFrom,
+    usageAt): each window carries "from" (pc | tracker) and "at"; usageFrom
+    is pc, tracker or mixed. A PC reading that has no number for a window
+    (under its warning level) keeps the tracker's number for it."""
+    by_key: dict = {}
+    for w in tracker or []:
+        by_key[w.get("key")] = {**w, "from": "tracker", "at": tracker_at}
+    pc_at = pc.get("at") if pc else None
+    for w in (pc or {}).get("windows") or []:
+        old = by_key.get(w.get("key"))
+        if old is None or (pc_at or 0) >= (old.get("at") or 0):
+            by_key[w.get("key")] = {**w, "from": "pc", "at": pc_at}
+    order = {"5h": 0, "day": 1, "week": 2}
+    out = sorted(by_key.values(), key=lambda w: order.get(w.get("key"), 9))
+    froms = {w["from"] for w in out}
+    if not out:
+        return [], ("pc" if pc_at else None), pc_at
+    src = froms.pop() if len(froms) == 1 else "mixed"
+    ats = [w["at"] for w in out if w.get("at")]
+    return out, src, (min(ats) if ats else None)

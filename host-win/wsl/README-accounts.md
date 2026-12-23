@@ -155,6 +155,36 @@ The helper checks usage every 60 seconds and live sessions every 5 seconds.
   decides, then the soonest weekly reset.
 - After a switch it waits 5 minutes before it checks again.
 
+## Usage read on the PC (when the tracker is stale)
+
+The shared tracker (`ccpool list --json`) is read-only to us and its login
+for an account can go stale ("Needs sign-in", numbers days old). So for every
+Claude account signed in on the PC, the helper also reads usage itself when
+the freshest number it has is older than `pcUsageMinutes` (default 20; 0 =
+off), and at every pre-arm check:
+
+- It runs one tiny prompt under that account's own config dir:
+  `claude -p --model haiku --tools "" --system-prompt ... --setting-sources
+  project --strict-mcp-config --no-session-persistence --output-format
+  stream-json`, from an empty folder. No user hooks, MCP servers or tools
+  run and nothing is saved. Each probe is about 700 tokens.
+- The CLI's own `rate_limit_event` gives utilization and reset time for the
+  windows at or past a warning level (the 5-hour and weekly windows). A window
+  it leaves out is under its warning level and keeps the tracker's number.
+  Only those numbers are kept; no token is read or printed, and the CLI
+  refreshes its login in its own dir (never a second copy of a token).
+- For each window the fresher reading wins. Every window carries `from`
+  (`pc` or `tracker`) and `at`; the account carries `usageFrom` (`pc`,
+  `tracker` or `mixed`) and `checkedAt` (the oldest reading on the row). The
+  phone shows "From the PC · 3m ago", "From the tracker · 2d ago" or both,
+  in amber when a tracker number is over a day old.
+- A fresh PC reading also clears the tracker's "Needs sign-in" for that row:
+  the login on the PC works.
+
+`claude -p "/usage"` gives the same weekly numbers without a model call, but
+it also scans every local transcript (about 100 s of CPU for a big history),
+so it is not used.
+
 ## Codex
 
 - One `CODEX_HOME` per account. Each home links `sessions/` to the shared

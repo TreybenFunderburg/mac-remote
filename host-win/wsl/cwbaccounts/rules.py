@@ -43,6 +43,7 @@ class AccountView:
     remote_control: bool = False
     wrong_account: bool = False     # the dir is signed in to another account than its usage row
     rank: int = 0                   # place in the person's auto-switch order (0 = first)
+    usage_from: str | None = None   # pc | tracker | mixed (Claude); where the numbers came from
     # computed
     blocking_pct: float | None = None
     headroom: float | None = None
@@ -58,8 +59,10 @@ class AccountView:
             "id": self.id, "label": self.label, "kind": self.kind,
             "signedIn": self.signed_in, "status": self.status, "plan": self.plan,
             "windows": [{"key": w.get("key"), "label": w.get("label") or w.get("key"),
-                         "pct": round(float(w.get("pct") or 0), 1), "resetsAt": w.get("resetsAt")}
+                         "pct": round(float(w.get("pct") or 0), 1), "resetsAt": w.get("resetsAt"),
+                         **({"from": w["from"], "at": util.iso(w.get("at"))} if w.get("from") else {})}
                         for w in self.windows],
+            "usageFrom": self.usage_from,
             "checkedAt": util.iso(self.checked_at),
             "sessions": self.sessions,
             "headroom": None if self.headroom is None else round(self.headroom, 1),

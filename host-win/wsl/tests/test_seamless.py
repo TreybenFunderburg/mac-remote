@@ -464,3 +464,127 @@ class SameTabTests(Env):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PcUsageTests(Env):
+    """Usage read on the PC when the tracker (ccpool) is stale: the probe's
+    rate_limit_event, under the account's own config dir."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg_data["pcUsageMinutes"] = 20
+        self.write_cfg()
+
+    def age_pool(self, seconds: float, status: dict | None = None):
+        with open(self.pool_json) as f:
+            snap = json.load(f)
+        for a in snap["accounts"]:
+            a["checkedAt"] = util.iso(time.time() - seconds)
+            if status and a["id"] in status:
+                a["status"] = status[a["id"]]
+        with open(self.pool_json, "w") as f:
+            json.dump(snap, f)
+
+    def write_rl(self, d, windows: dict):
+        with open(os.path.join(d, "fake-rl.json"), "w") as f:
+            json.dump(windows, f)
+
+    def view(self, svc, acct_id):
+        v = next(v for v in svc.views("claude") if v.id == acct_id)
+        return v.public(None, None)
+
+    def probes(self):
+        if not os.path.exists(self.fake_log):
+            return []
+        with open(self.fake_log) as f:
+            return [json.loads(x) for x in f if json.loads(x).get("probe")]
+
+    def test_a_stale_tracker_falls_back_to_usage_read_on_the_pc(self):
+        reset = time.time() + 3 * 86400
+        self.write_rl(self.d1, {"seven_day": {"utilization": 0.62, "resetsAt": reset},
+                                "five_hour": {"utilization": 0.3, "resetsAt": reset - 86400}})
+        self.age_pool(2 * 86400, status={"pool-a": "reauth"})   # "Needs sign-in", 2 days old
+        svc = self.service()
+        svc.refresh(force=True)
+        svc._pc_usage_thread.join(30)
+        pub = self.view(svc, "claude-1")
+        self.assertEqual(pub["usageFrom"], "pc")
+        by = {w["key"]: w for w in pub["windows"]}
+        self.assertEqual(by["week"]["pct"], 62.0)
+        self.assertEqual(by["5h"]["pct"], 30.0)
+        self.assertEqual(by["week"]["from"], "pc")
+        self.assertAlmostEqual(util.parse_iso(by["week"]["resetsAt"]), reset, delta=1)
+        self.assertNotEqual(pub["chip"], "needsSignIn", "a working PC login beats the tracker's stale sign-in state")
+        self.assertLess(time.time() - util.parse_iso(pub["checkedAt"]), 60, "the age shown is the PC reading's")
+        # The probe ran under that account's own dir, with nothing saved and no tools.
+        # claude-1 is the default dir (~/.claude): CLAUDE_CONFIG_DIR is left unset for it.
+        p = [x for x in self.probes()
+             if os.path.realpath(x["configDir"] or os.path.expanduser("~/.claude")) == os.path.realpath(self.d1)]
+        self.assertTrue(p)
+        argv = p[-1]["argv"]
+        for flag in ("--no-session-persistence", "--strict-mcp-config", "stream-json"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--tools") + 1], "")
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project", "no user hooks run for a probe")
+
+    def test_a_fresh_tracker_is_not_probed(self):
+        self.write_rl(self.d1, {"seven_day": {"utilization": 0.9, "resetsAt": time.time() + 3600}})
+        svc = self.service()
+        svc.refresh(force=True)
+        self.assertEqual(svc.pc_usage_due(), [], "all trackers are fresh")
+        if svc._pc_usage_thread:
+            svc._pc_usage_thread.join(30)
+        self.assertEqual(self.probes(), [])
+        pub = self.view(svc, "claude-1")
+        self.assertEqual(pub["usageFrom"], "tracker")
+        self.assertEqual({w["key"]: w["pct"] for w in pub["windows"]}, {"5h": 20, "week": 50})
+
+    def test_a_window_under_its_warning_level_keeps_the_trackers_number(self):
+        # The PC reports only windows at a warning level: no 5-hour number.
+        self.write_rl(self.d2, {"seven_day": {"utilization": 0.8, "resetsAt": time.time() + 3600}})
+        self.age_pool(3 * 3600)
+        svc = self.service()
+        svc.refresh(force=True)
+        svc._pc_usage_thread.join(30)
+        pub = self.view(svc, "claude-2")
+        by = {w["key"]: w for w in pub["windows"]}
+        self.assertEqual((by["week"]["from"], by["week"]["pct"]), ("pc", 80.0))
+        self.assertEqual((by["5h"]["from"], by["5h"]["pct"]), ("tracker", 10))
+        self.assertEqual(pub["usageFrom"], "mixed")
+        self.assertGreater(time.time() - util.parse_iso(pub["checkedAt"]), 3 * 3600 - 60,
+                           "the age shown is the oldest reading on the row")
+
+    def test_pre_arm_reads_usage_too_and_a_signed_out_dir_is_never_probed(self):
+        self.write_rl(self.d2, {"seven_day": {"utilization": 0.4, "resetsAt": time.time() + 3600}})
+        svc = self.service()
+        svc.refresh(force=True)
+        acct = svc.cfg.account("claude", "claude-2")
+        res = svc.prearm_check("claude", acct, force=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(svc.pc_usage["claude-2"]["windows"][0]["pct"], 40.0)
+        # claude-3's dir is signed out: never probed, even when its tracker is stale.
+        self.age_pool(2 * 86400)
+        self.assertNotIn("claude-3", [a.id for a in svc.pc_usage_due()])
+        self.assertNotIn("claude-4", [a.id for a in svc.pc_usage_due()], "pool-only accounts have no dir to read")
+
+    def test_the_stream_parser_keeps_only_usage(self):
+        from cwbaccounts import usage
+        stream = "\n".join([
+            json.dumps({"type": "system", "subtype": "init", "session_id": "s", "apiKeySource": "none"}),
+            "not json",
+            json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed_warning", "resetsAt": 1798326000, "utilization": 0.95,
+                "unifiedWindows": {"seven_day": {"utilization": 0.95, "resetsAt": 1798326000},
+                                   "seven_day_extra": {"utilization": 0.1}},
+                "usageScopes": {"others": {"abc": {"utilization": 0}}}}, "session_id": "s"}),
+            json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": "OK"}),
+        ])
+        got = usage.parse_probe_stream(stream)
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["rate"]["windows"], [{"key": "week", "label": "Weekly", "pct": 95.0,
+                                                   "resetsAt": "2026-12-26T23:00:00Z"}])
+        self.assertEqual(got["rate"]["under"], ["5h"])
+        self.assertNotIn("usageScopes", json.dumps(got))
+        self.assertFalse(usage.parse_probe_stream(json.dumps({"type": "result", "subtype": "error_during_execution",
+                                                               "is_error": True}))["ok"])
+        self.assertIsNone(usage.parse_probe_stream("")["rate"])

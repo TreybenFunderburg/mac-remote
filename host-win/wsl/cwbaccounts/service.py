@@ -68,6 +68,9 @@ class Service:
         # as switch targets for a while).
         self.prearm_cache: dict[str, dict] = {}
         self._prearm_mu = threading.Lock()
+        self.pc_usage: dict = {}          # claude account id -> {windows, under, status, at}
+        self.pc_usage_at = 0.0
+        self._pc_usage_thread = None
         self._prearm_running: set[str] = set()
         self._last_links = None
         # One refresh at a time: a second caller waits for the running one
@@ -146,6 +149,7 @@ class Service:
                 self.auth[f"codex:{a.id}"] = usage.codex_login_status(self.cfg, a)
             self.auth_at = now
         self.scan_sessions()
+        self.poll_pc_usage()
         if getattr(self, "_codex_usage_due", True):
             # After the scan, so each usage line goes to the account running
             # its thread now (or when it was written).
@@ -244,12 +248,20 @@ class Service:
             if provider == "claude":
                 kind = "native" if a.native else "pool"
                 p = self.pool.get(a.pool_id or "", {}) if a.pool_id else {}
+                pc = self.pc_usage.get(a.id) if a.native else None
+                windows, usage_from, usage_at = usage.merge_windows(p.get("windows", []), p.get("checkedAt"), pc)
+                pc_fresh = bool(pc and pc.get("at") and util.now() - pc["at"]
+                                < 3 * max(float(self.cfg.data.get("pcUsageMinutes") or 20), 1) * 60)
                 v = rules.AccountView(
                     id=a.id, label=a.label, provider=provider, kind=kind,
                     signed_in=auth.get("signedIn") if a.native else (p.get("status") == "ok" or p.get("setupTokenReady")),
-                    status=p.get("status", "unknown") if a.pool_id else ("ok" if auth.get("signedIn") else "unknown"),
+                    # A fresh reading on the PC beats the tracker's stale or
+                    # "needs sign-in" state: the PC login demonstrably works.
+                    status=("ok" if pc_fresh and auth.get("signedIn") else p.get("status", "unknown")) if a.pool_id
+                    else ("ok" if auth.get("signedIn") else "unknown"),
                     plan=p.get("plan") or auth.get("subscription"),
-                    windows=p.get("windows", []), checked_at=p.get("checkedAt"),
+                    windows=windows, checked_at=usage_at,
+                    usage_from=usage_from,
                     others_using=p.get("othersUsing", 0), setup_token_ready=p.get("setupTokenReady", False),
                     login_expires_at=auth.get("loginExpiresAt"),
                     remote_control=a.native and bool(sec.get("remoteControl", True)),
@@ -344,6 +356,15 @@ class Service:
                 return {"ok": False, "method": "status", "error": "signed in to a different account"}
         if probe != "message":
             return {"ok": True, "method": "status"}
+        return self.probe_claude(acct)
+
+    def probe_claude(self, acct: Account) -> dict:
+        """One tiny prompt on the cheapest model under the account's own
+        config dir (no tools, no MCP servers, no user hooks, nothing saved):
+        proves the login works and, from its rate_limit_event, reads the
+        account's usage on the PC. {ok, method, error}; the usage goes to
+        pc_usage. No token is read or printed; the CLI refreshes its own
+        login in its own dir."""
         from .signin import no_open_env
         env = no_open_env(self.cfg, os.environ.copy())
         for k in TOKEN_VARS:
@@ -353,21 +374,71 @@ class Service:
                 env.pop(k, None)
             else:
                 env[k] = v
-        argv = [self.cfg.bin("claude"), "-p", "--no-session-persistence", "--strict-mcp-config", "--tools", "",
-                "--model", "haiku", "Reply with the single word OK."]
+        argv = [self.cfg.bin("claude"), "-p", "--no-session-persistence", "--setting-sources", "project",
+                "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--tools", "",
+                "--system-prompt", "Reply with OK.", "--model", "haiku",
+                "--output-format", "stream-json", "--verbose", "Reply with the single word OK."]
+        empty = os.path.join(self.cfg.state_dir, "probe-cwd")   # no project settings or CLAUDE.md
+        os.makedirs(empty, mode=0o700, exist_ok=True)
         try:
-            r = subprocess.run(argv, env=env, cwd="/", capture_output=True, text=True, stdin=subprocess.DEVNULL,
+            r = subprocess.run(argv, env=env, cwd=empty, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                timeout=float(self.cfg.switch.get("prearmTimeoutSeconds", 90)))
         except subprocess.TimeoutExpired:
             return {"ok": False, "method": "message", "error": "no answer within the time limit"}
         except OSError as e:
             return {"ok": False, "method": "message", "error": type(e).__name__}
-        if r.returncode == 0 and (r.stdout or "").strip():
+        parsed = usage.parse_probe_stream(r.stdout)
+        if parsed["rate"] is not None:
+            self.pc_usage[acct.id] = {**parsed["rate"], "at": util.now()}
+        if r.returncode == 0 and parsed["ok"]:
             return {"ok": True, "method": "message"}
         # Only a short, token-free reason (the CLI's first line) is kept.
-        first = ((r.stderr or r.stdout or "").strip().splitlines() or [""])[0][:120]
+        lines = [ln for ln in (r.stderr or "").strip().splitlines() if ln and not ln.startswith("{")]
+        first = (lines or [""])[0][:120]
         first = re.sub(r"[A-Za-z0-9_\-.~+/=]{24,}", "…", first)   # never anything token-shaped
         return {"ok": False, "method": "message", "error": f"exit {r.returncode}" + (f": {first}" if first else "")}
+
+    def pc_usage_due(self) -> list:
+        """Signed-in native Claude accounts whose freshest usage (tracker or
+        PC) is older than pcUsageMinutes."""
+        minutes = float(self.cfg.data.get("pcUsageMinutes") or 0)
+        if minutes <= 0:
+            return []
+        now, due = util.now(), []
+        for a in self.cfg.accounts["claude"]:
+            if not a.native or not (self.auth.get(f"claude:{a.id}") or {}).get("signedIn"):
+                continue
+            tracker_at = (self.pool.get(a.pool_id or "", {}) or {}).get("checkedAt") if a.pool_id else None
+            pc_at = (self.pc_usage.get(a.id) or {}).get("at")
+            newest = max([t for t in (tracker_at, pc_at) if t] or [0])
+            if now - newest >= minutes * 60:
+                due.append(a)
+        return due
+
+    def poll_pc_usage(self, accounts=None, wait: bool = False):
+        """Probe the due accounts one after another, in the background."""
+        if self._pc_usage_thread is not None and self._pc_usage_thread.is_alive():
+            return
+        accts = list(accounts if accounts is not None else self.pc_usage_due())
+        if not accts:
+            return
+
+        def run():
+            for a in accts:
+                if self.stop_event.is_set():
+                    return
+                res = self.probe_claude(a)
+                if not res.get("ok"):
+                    self.log(f"usage on the PC: {a.id} probe failed ({res.get('error')})")
+            self.pc_usage_at = util.now()
+            try:
+                self.emit_snapshot()
+            except Exception:   # the snapshot goes out on the next tick anyway
+                pass
+        self._pc_usage_thread = threading.Thread(target=run, name="pc-usage", daemon=True)
+        self._pc_usage_thread.start()
+        if wait:
+            self._pc_usage_thread.join()
 
     def prearm_async(self, provider: str, acct: Account):
         """Check ahead of time (at the pre-arm line), in the background."""
