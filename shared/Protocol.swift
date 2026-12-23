@@ -1314,3 +1314,255 @@ public enum AccountsWire {
         try? JSONDecoder().decode(T.self, from: payload)
     }
 }
+
+// MARK: - Away-ready (0x70-0x77)
+//
+// Push alerts, health, before-trip checklist (host-win/README-away.md).
+// Field names are the wire names; every field decodes leniently.
+
+/// 0x70 pushRegister: this phone's APNs device token.
+public struct PushRegisterWire: Codable, Hashable {
+    /// The device token in lowercase hex.
+    public var token: String
+    /// "production" (TestFlight, App Store) or "sandbox" (Xcode debug builds).
+    public var env: String
+    /// The bundle id (APNs topic).
+    public var topic: String
+    public var teamId: String
+    /// "iPhone" or "iPad".
+    public var device: String
+    public init(token: String, env: String, topic: String, teamId: String, device: String) {
+        self.token = token; self.env = env; self.topic = topic; self.teamId = teamId; self.device = device
+    }
+}
+
+public struct AwayQuietHours: Codable, Hashable {
+    public var on: Bool
+    /// "HH:mm" in `AwaySettings.tz`.
+    public var start: String
+    public var end: String
+    public init(on: Bool = false, start: String = "22:00", end: String = "07:00") { self.on = on; self.start = start; self.end = end }
+    enum CodingKeys: String, CodingKey { case on, start, end }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        on = c.soft(.on, false); start = c.soft(.start, "22:00"); end = c.soft(.end, "07:00")
+    }
+}
+
+/// 0x72 awaySettings, and `settings` in the snapshot.
+public struct AwaySettings: Codable, Hashable {
+    /// Push kinds, in the order the phone lists them.
+    public static let kindOrder = ["claude", "pc", "disk", "account", "health", "work"]
+    public var quietHours: AwayQuietHours
+    public var urgentInQuiet: Bool
+    /// claude, pc, disk, account, health, work -> on. A missing kind is on.
+    public var kinds: [String: Bool]
+    /// The phone's IANA time zone.
+    public var tz: String
+    public init(quietHours: AwayQuietHours = AwayQuietHours(), urgentInQuiet: Bool = true,
+                kinds: [String: Bool] = Dictionary(uniqueKeysWithValues: AwaySettings.kindOrder.map { ($0, true) }),
+                tz: String = TimeZone.current.identifier) {
+        self.quietHours = quietHours; self.urgentInQuiet = urgentInQuiet; self.kinds = kinds; self.tz = tz
+    }
+    public func isOn(_ kind: String) -> Bool { kinds[kind] ?? true }
+    enum CodingKeys: String, CodingKey { case quietHours, urgentInQuiet, kinds, tz }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        quietHours = c.soft(.quietHours, AwayQuietHours()); urgentInQuiet = c.soft(.urgentInQuiet, true)
+        kinds = c.soft(.kinds, [:]); tz = c.soft(.tz, TimeZone.current.identifier)
+    }
+}
+
+public struct AwayHealthItem: Decodable, Hashable, Identifiable {
+    /// host, wsl, tailscale, disk.<drive>, disk.linux, ram, sessions, watchdog
+    public var id: String
+    public var label: String
+    /// ok, warn, bad, unknown
+    public var state: String
+    public var value: String?
+    public var detail: String?
+    public init(id: String, label: String, state: String, value: String? = nil, detail: String? = nil) {
+        self.id = id; self.label = label; self.state = state; self.value = value; self.detail = detail
+    }
+    enum CodingKeys: String, CodingKey { case id, label, state, value, detail }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.soft(.label, id); state = c.soft(.state, "unknown"); value = c.soft(.value); detail = c.soft(.detail)
+    }
+}
+
+public struct AwayHealth: Decodable, Hashable {
+    public var checkedAt: Int64?
+    /// ok, warn, bad, unknown
+    public var worst: String
+    public var items: [AwayHealthItem]
+    public init(checkedAt: Int64? = nil, worst: String, items: [AwayHealthItem]) {
+        self.checkedAt = checkedAt; self.worst = worst; self.items = items
+    }
+    enum CodingKeys: String, CodingKey { case checkedAt, worst, items }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        checkedAt = c.soft(.checkedAt); worst = c.soft(.worst, "unknown"); items = c.lossy(.items)
+    }
+}
+
+/// A one-tap fix: a catalog action with fixed params.
+public struct AwayFix: Decodable, Hashable {
+    public var action: String
+    public var label: String
+    public var params: [String: JSONValue]
+    /// low, medium, high
+    public var risk: String
+    public init(action: String, label: String, params: [String: JSONValue] = [:], risk: String) {
+        self.action = action; self.label = label; self.params = params; self.risk = risk
+    }
+    enum CodingKeys: String, CodingKey { case action, label, params, risk }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        action = try c.decode(String.self, forKey: .action)
+        label = c.soft(.label, action); params = c.soft(.params, [:]); risk = c.soft(.risk, "high")
+    }
+}
+
+public struct AwayCheckItem: Decodable, Hashable, Identifiable {
+    /// wu, tailscale.pc, tailscale.mac, rdp, power, wol, accounts, disk, push, watchdog, update, bios
+    public var id: String
+    public var label: String
+    /// ok, warn, bad, unknown, manual
+    public var state: String
+    public var value: String?
+    public var detail: String?
+    public var fix: AwayFix?
+    /// A one-time step for a person.
+    public var manual: String?
+    public init(id: String, label: String, state: String, value: String? = nil, detail: String? = nil,
+                fix: AwayFix? = nil, manual: String? = nil) {
+        self.id = id; self.label = label; self.state = state; self.value = value; self.detail = detail
+        self.fix = fix; self.manual = manual
+    }
+    enum CodingKeys: String, CodingKey { case id, label, state, value, detail, fix, manual }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.soft(.label, id); state = c.soft(.state, "unknown"); value = c.soft(.value)
+        detail = c.soft(.detail); fix = c.soft(.fix); manual = c.soft(.manual)
+    }
+}
+
+public struct AwayPush: Decodable, Hashable {
+    public var keyPresent: Bool
+    public var keyId: String?
+    public var devices: Int
+    public var lastSentAt: Int64?
+    public var lastError: String?
+    public init(keyPresent: Bool, keyId: String? = nil, devices: Int, lastSentAt: Int64? = nil, lastError: String? = nil) {
+        self.keyPresent = keyPresent; self.keyId = keyId; self.devices = devices; self.lastSentAt = lastSentAt; self.lastError = lastError
+    }
+    enum CodingKeys: String, CodingKey { case keyPresent, keyId, devices, lastSentAt, lastError }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        keyPresent = c.soft(.keyPresent, false); keyId = c.soft(.keyId); devices = c.soft(.devices, 0)
+        lastSentAt = c.soft(.lastSentAt); lastError = c.soft(.lastError)
+    }
+}
+
+public struct AwayWatchdog: Decodable, Hashable {
+    /// The Mac's Tailscale address, or nil until the first sync.
+    public var host: String?
+    public var port: Int
+    public var installed: Bool
+    public var lastSyncAt: Int64?
+    /// The Mac's Tailscale key expiry (ISO 8601), or nil.
+    public var keyExpiry: String?
+    public init(host: String? = nil, port: Int = 7789, installed: Bool = false, lastSyncAt: Int64? = nil, keyExpiry: String? = nil) {
+        self.host = host; self.port = port; self.installed = installed; self.lastSyncAt = lastSyncAt; self.keyExpiry = keyExpiry
+    }
+    enum CodingKeys: String, CodingKey { case host, port, installed, lastSyncAt, keyExpiry }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        host = c.soft(.host); port = c.soft(.port, 7789); installed = c.soft(.installed, false)
+        lastSyncAt = c.soft(.lastSyncAt); keyExpiry = c.soft(.keyExpiry)
+    }
+}
+
+public struct AwayUpdate: Decodable, Hashable {
+    public struct Last: Decodable, Hashable {
+        public var at: Int64?
+        /// applied, rolledBack, failed, refused
+        public var result: String
+        public var detail: String?
+        public init(at: Int64? = nil, result: String, detail: String? = nil) { self.at = at; self.result = result; self.detail = detail }
+        enum CodingKeys: String, CodingKey { case at, result, detail }
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            at = c.soft(.at); result = c.soft(.result, "failed"); detail = c.soft(.detail)
+        }
+    }
+    public var available: Bool
+    public var installed: String?
+    public var staged: String?
+    public var last: Last?
+    public init(available: Bool, installed: String? = nil, staged: String? = nil, last: Last? = nil) {
+        self.available = available; self.installed = installed; self.staged = staged; self.last = last
+    }
+    enum CodingKeys: String, CodingKey { case available, installed, staged, last }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        available = c.soft(.available, false); installed = c.soft(.installed); staged = c.soft(.staged); last = c.soft(.last)
+    }
+}
+
+/// 0x74 awaySnapshot. Every part is optional: a partial snapshot still renders.
+public struct AwaySnapshotWire: Decodable, Hashable {
+    public var at: Int64?
+    public var health: AwayHealth?
+    public var checklist: [AwayCheckItem]
+    public var push: AwayPush?
+    public var settings: AwaySettings?
+    public var watchdog: AwayWatchdog?
+    public var update: AwayUpdate?
+    public init(at: Int64? = nil, health: AwayHealth? = nil, checklist: [AwayCheckItem] = [], push: AwayPush? = nil,
+                settings: AwaySettings? = nil, watchdog: AwayWatchdog? = nil, update: AwayUpdate? = nil) {
+        self.at = at; self.health = health; self.checklist = checklist; self.push = push
+        self.settings = settings; self.watchdog = watchdog; self.update = update
+    }
+    enum CodingKeys: String, CodingKey { case at, health, checklist, push, settings, watchdog, update }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        at = c.soft(.at); health = c.soft(.health); checklist = c.lossy(.checklist); push = c.soft(.push)
+        settings = c.soft(.settings); watchdog = c.soft(.watchdog); update = c.soft(.update)
+    }
+}
+
+/// 0x75 awayAlert.
+public struct AwayAlertWire: Decodable, Hashable {
+    public var kind: String
+    public var title: String
+    public var body: String
+    public var at: Int64?
+    enum CodingKeys: String, CodingKey { case kind, title, body, at }
+    public init(kind: String, title: String, body: String, at: Int64? = nil) { self.kind = kind; self.title = title; self.body = body; self.at = at }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = c.soft(.kind, "work"); title = c.soft(.title, ""); body = c.soft(.body, ""); at = c.soft(.at)
+    }
+}
+
+/// 0x71 awaySubscribe.
+public struct AwaySubscribeWire: Codable, Hashable {
+    public var on: Bool
+    public init(on: Bool) { self.on = on }
+}
+
+public enum AwayWire {
+    private static let encoder: JSONEncoder = {
+        let e = JSONEncoder()
+        e.outputFormatting = [.sortedKeys]
+        return e
+    }()
+    public static func register(_ r: PushRegisterWire) -> Data { Framing.encode(.pushRegister, (try? encoder.encode(r)) ?? Data()) }
+    public static func subscribe(_ on: Bool) -> Data { Framing.encode(.awaySubscribe, (try? encoder.encode(AwaySubscribeWire(on: on))) ?? Data()) }
+    public static func settings(_ s: AwaySettings) -> Data { Framing.encode(.awaySettings, (try? encoder.encode(s)) ?? Data()) }
+    public static func decode<T: Decodable>(_ type: T.Type, _ payload: Data) -> T? { try? JSONDecoder().decode(T.self, from: payload) }
+}
