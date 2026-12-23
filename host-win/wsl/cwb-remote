@@ -69,6 +69,8 @@ CONFIG = {
     "wslModeScript": "~/.local/bin/wsl-mode",
     "storageCheck": "~/.local/bin/cwb-storage-check",
     "worktreeRoots": ["~/Developer/_cwb-worktrees"],
+    # The WSL restart's reopen lists (read by cwb-restart-prep).
+    "reopenDir": "~/.cwb",
 }
 
 
@@ -729,6 +731,8 @@ def v_configure(args):
         CONFIG["poolLabels"] = {str(k): str(v)[:40] for k, v in args["poolLabels"].items()}
     if isinstance(args.get("dirRoots"), list):
         CONFIG["dirRoots"] = [str(r) for r in args["dirRoots"][:32]]
+    if isinstance(args.get("reopenDir"), str) and under(expand(args["reopenDir"]), [HOME]):
+        CONFIG["reopenDir"] = args["reopenDir"]
     if isinstance(args.get("worktreeRoots"), list):
         CONFIG["worktreeRoots"] = [str(r) for r in args["worktreeRoots"][:8]]
     # An ssh alias, never an ssh option ("-o..."): no leading "-".
@@ -738,7 +742,10 @@ def v_configure(args):
 
 
 def v_sessions_list(args):
+    skip = reopen_ids(reopen_paths()[0])
     claude = [session_view(lab, root, rec) for lab, root, rec in live_records()]
+    for v in claude:
+        v["reopen"] = str(v.get("sessionId") or "") not in skip
     claude.sort(key=lambda s: (s["status"] != "waiting", str(s.get("name") or "").lower()))
     return {"claude": claude, "codex": codex_sessions(), "at": int(time.time() * 1000)}
 
@@ -1379,6 +1386,79 @@ def v_storage_report(args):
     return {"lines": lines, "summary": "Report only: nothing was deleted. Merged worktrees are removed by hand (git worktree remove)."}
 
 
+# ---------------------------------------------------------------- reopen after restart
+# The phone's "Reopen after restart" switch. cwb-restart-prep reopens every
+# live session, plus reopen-extra.tsv (name<TAB>cwd<TAB>sessionId: sessions
+# not running), minus the ids in reopen-skip.tsv.
+
+def reopen_paths():
+    d = expand(CONFIG.get("reopenDir") or "~/.cwb")
+    return os.path.join(d, "reopen-skip.tsv"), os.path.join(d, "reopen-extra.tsv")
+
+
+def reopen_lines(path):
+    try:
+        with open(path) as f:
+            return f.read().splitlines()
+    except OSError:
+        return []
+
+
+def reopen_ids(path):
+    return {ln.split("\t")[0].strip() for ln in reopen_lines(path) if ln.strip() and not ln.startswith("#")}
+
+
+def write_lines(path, lines):
+    """Atomic rewrite, user-only, never through a symlink."""
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    if os.path.islink(path):
+        raise Refused("the reopen list is a link; not touching it")
+    tmp = os.path.join(d, f".{os.path.basename(path)}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write("".join(ln + "\n" for ln in lines))
+    os.replace(tmp, path)
+
+
+def v_reopen_set(args):
+    """Switch one session's reopen-after-restart on or off."""
+    sid = need_str(args, "sessionId", 36, UUID_RE.pattern)
+    on = args.get("on")
+    if not isinstance(on, bool):
+        raise Refused("on must be true or false")
+    skip_path, extra_path = reopen_paths()
+    live = {str(rec.get("sessionId")) for _, _, rec in live_records()}
+    skip = [ln for ln in reopen_lines(skip_path) if ln.split("\t")[0].strip() != sid]
+    extra = [ln for ln in reopen_lines(extra_path) if ln.startswith("#") or len(ln.split("\t")) < 3 or ln.split("\t")[2] != sid]
+    if sid in live:
+        if not on:
+            name = re.sub(r"[\t\r\n]", " ", str(args.get("name") or ""))[:80]
+            skip.append(f"{sid}\t{name}" if name else sid)
+    elif on:
+        # Not running: it comes back from the extras list.
+        name = need_str(args, "name", 80)
+        cwd = need_str(args, "cwd", 1024)
+        if any(ch in name + cwd for ch in "\t\r\n") or not cwd.startswith("/"):
+            raise Refused("name and cwd may not hold tabs or line breaks; cwd must be absolute")
+        if not os.path.isdir(cwd) or not under(expand(cwd), (CONFIG.get("dirRoots") or ["~"]) + ["/mnt"]):
+            raise Refused("that folder is not under the allowed roots")
+        extra.append(f"{name}\t{cwd}\t{sid}")
+    write_lines(skip_path, skip)
+    write_lines(extra_path, extra)
+    return {"sessionId": sid, "reopen": on, "live": sid in live}
+
+
+def v_reopen_state(args):
+    skip_path, extra_path = reopen_paths()
+    extras = []
+    for ln in reopen_lines(extra_path):
+        parts = ln.split("\t")
+        if len(parts) >= 3 and not ln.startswith("#"):
+            extras.append({"name": parts[0], "cwd": parts[1], "sessionId": parts[2]})
+    return {"skip": sorted(reopen_ids(skip_path)), "extra": extras}
+
+
 VERBS = {
     "ping": v_ping,
     "configure": v_configure,
@@ -1401,6 +1481,8 @@ VERBS = {
     "file.tail": v_file_tail,
     "storage.check": v_storage_check,
     "storage.report": v_storage_report,
+    "reopen.set": v_reopen_set,
+    "reopen.state": v_reopen_state,
 }
 
 

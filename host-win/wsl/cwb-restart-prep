@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Run by the Windows "restart WSL and reopen" task just before `wsl --shutdown`.
+
+1. Lists every live Claude Code session on this PC (~/.claude and ~/.claude-acct2)
+   plus the extras in ~/.cwb/reopen-extra.tsv (name<TAB>cwd<TAB>sessionId: sessions
+   that aren't running but should come back), leaving out every session id in
+   ~/.cwb/reopen-skip.tsv (the phone's "Reopen after restart" switch turned off).
+2. Copies account-2 transcripts into account 1 (~/.claude) so `claude --resume <id>`
+   finds them there.
+3. Writes the reopen list (name<TAB>cwd<TAB>sessionId<TAB>prompt) to
+   ~/.cwb/reopen-list.tsv, and to the Windows copy if one is configured.
+
+Settings (optional) in ~/.config/cwb-remote/reopen.json:
+  {"windowsList": "/mnt/c/.../reopen-list.tsv",
+   "prompts": [{"cwdPrefix": "/home/me/work", "text": "first prompt for these"}],
+   "defaultPrompt": "first prompt for the rest"}
+Read-only for everything except the transcript copies and the list files. Never deletes.
+"""
+import glob
+import json
+import os
+import shutil
+import sys
+
+DEFAULT_PROMPT = ("WSL was just restarted. If you had work or services running, check them and restart "
+                  "what you need, then carry on. If nothing was running, just reply 'back'.")
+
+
+def project_key(cwd):
+    return cwd.replace("/", "-").replace(".", "-")
+
+
+def read_proc(pid):
+    """(argv list as bytes, start time field) of a running process, or None."""
+    try:
+        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
+            cmd = f.read().split(b"\0")
+        with open(f"/proc/{int(pid)}/stat") as f:
+            start = f.read().split()[21]
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+    return cmd, start
+
+
+def read_ids(path):
+    """Session ids from the first column of a TSV; # lines and blanks skipped."""
+    out = set()
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("#") or not line.strip():
+                    continue
+                out.add(line.rstrip("\n").split("\t")[0].strip())
+    except OSError:
+        pass
+    return out
+
+
+def load_settings(home):
+    try:
+        with open(os.path.join(home, ".config", "cwb-remote", "reopen.json")) as f:
+            s = json.load(f)
+        return s if isinstance(s, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def prompt_for(cwd, settings):
+    for p in settings.get("prompts") or []:
+        if isinstance(p, dict) and isinstance(p.get("cwdPrefix"), str) and isinstance(p.get("text"), str) \
+                and cwd.startswith(p["cwdPrefix"]):
+            return p["text"]
+    text = settings.get("defaultPrompt")
+    return text if isinstance(text, str) and text else DEFAULT_PROMPT
+
+
+def collect(home, proc=read_proc, log=None):
+    """[(name, cwd, sessionId)] to reopen, in order: live sessions, then extras."""
+    log = log or sys.stderr
+    a1, a2 = os.path.join(home, ".claude"), os.path.join(home, ".claude-acct2")
+    skip = read_ids(os.path.join(home, ".cwb", "reopen-skip.tsv"))
+    rows, seen = [], set()
+    for cfg in (a1, a2):
+        for f in sorted(glob.glob(os.path.join(cfg, "sessions", "*.json"))):
+            try:
+                with open(f) as fh:
+                    j = json.load(fh)
+            except (OSError, ValueError):
+                continue
+            got = proc(j.get("pid"))
+            if not got:
+                continue
+            cmd, start = got
+            if not cmd or b"claude" not in os.path.basename(cmd[0]) or str(j.get("procStart")) != start:
+                continue
+            sid, cwd = j.get("sessionId"), j.get("cwd") or home
+            if not isinstance(sid, str):
+                continue
+            name = (j.get("name") or j.get("agentName") or sid[:8]).strip()
+            src = os.path.join(cfg, "projects", project_key(cwd), sid + ".jsonl")
+            if not os.path.exists(src):
+                # fall back to the id on the command line
+                for i in [x.decode() for x in cmd if len(x) == 36 and x.count(b"-") == 4]:
+                    s2 = os.path.join(cfg, "projects", project_key(cwd), i + ".jsonl")
+                    if os.path.exists(s2):
+                        sid, src = i, s2
+                        break
+            if sid in skip or j.get("sessionId") in skip:
+                print(f"skip {name} ({sid}): switched off on the phone", file=log)
+                seen.add(sid)
+                continue
+            if not os.path.exists(src):
+                print(f"WARN no transcript for {name} ({sid}) in {cfg}", file=log)
+                continue
+            same = os.path.realpath(os.path.join(a2, "projects", project_key(cwd))) == \
+                os.path.realpath(os.path.join(a1, "projects", project_key(cwd)))
+            if cfg == a2 and not same:  # copy into account 1 (newer wins; session dir too)
+                dst_dir = os.path.join(a1, "projects", project_key(cwd))
+                os.makedirs(dst_dir, exist_ok=True)
+                dst = os.path.join(dst_dir, sid + ".jsonl")
+                if not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst):
+                    shutil.copy2(src, dst)
+                sdir = os.path.join(cfg, "projects", project_key(cwd), sid)
+                if os.path.isdir(sdir):
+                    shutil.copytree(sdir, os.path.join(dst_dir, sid), dirs_exist_ok=True)
+            if sid in seen:
+                continue
+            seen.add(sid)
+            rows.append((name, cwd, sid))
+    extra = os.path.join(home, ".cwb", "reopen-extra.tsv")
+    try:
+        with open(extra) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) >= 3 and not line.startswith("#") and parts[2] not in seen and parts[2] not in skip:
+            seen.add(parts[2])
+            rows.append(tuple(parts[:3]))
+    return rows
+
+
+def main(argv=None, home=None, proc=read_proc):
+    home = home or os.path.expanduser("~")
+    settings = load_settings(home)
+    os.makedirs(os.path.join(home, ".cwb"), exist_ok=True)
+    rows = collect(home, proc)
+    out = os.path.join(home, ".cwb", "reopen-list.tsv")
+    with open(out, "w") as o:
+        for name, cwd, sid in rows:
+            o.write(f"{name}\t{cwd}\t{sid}\t{prompt_for(cwd, settings)}\n")
+    print(f"{len(rows)} sessions listed")
+    for name, cwd, sid in rows:
+        print(f"  {name} | {cwd} | {sid}")
+    win = settings.get("windowsList")
+    if isinstance(win, str) and win:
+        shutil.copyfile(out, win)
+        os.sync()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

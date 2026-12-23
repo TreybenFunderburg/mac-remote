@@ -52,6 +52,8 @@ static class Catalog
             [Session, new("text", "text", true, 4000, Secret: true), new("enter", "bool", false)], "wsl"),
         new("claude.tail", "Last lines", "sessions", Risk.Low, [Session, new("n", "int", false, Min: 1, Max: 40)], "wsl"),
         new("claude.stop", "Stop session", "sessions", Risk.Medium, [Session], "wsl"),
+        // The session's "Reopen after restart" switch (~/.cwb/reopen-skip.tsv).
+        new("session.reopen", "Reopen after restart", "sessions", Risk.Low, [Session, new("on", "bool", true)], "wsl"),
         new("term.open", "New WSL terminal", "sessions", Risk.Low, [Dir], "wsl"),
         new("upright.on", "Upright", "screen", Risk.Low, [new("session", "sessionRef", false)]),
         new("upright.off", "Restore window", "screen", Risk.Low, []),

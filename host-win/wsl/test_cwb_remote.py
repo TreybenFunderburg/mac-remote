@@ -738,6 +738,76 @@ class RoutineVerbTests(unittest.TestCase):
             self.assertIn(verb, cr.VERBS)
 
 
+class ReopenTests(Fixture):
+    """The phone's "Reopen after restart" switch (files read by cwb-restart-prep)."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="reopen-", dir=TMP)
+        cr.CONFIG["reopenDir"] = self.dir
+        self.skip = os.path.join(self.dir, "reopen-skip.tsv")
+        self.extra = os.path.join(self.dir, "reopen-extra.tsv")
+        self.sid = "abcdef01-2222-3333-4444-555555555555"
+        pid, start = self.live_proc()
+        write_json(os.path.join(self.root, "sessions", f"{pid}.json"),
+                   {"pid": pid, "procStart": start, "sessionId": self.sid, "name": "reopen-me", "status": "idle", "cwd": TMP})
+        self.rec = os.path.join(self.root, "sessions", f"{pid}.json")
+
+    def tearDown(self):
+        os.remove(self.rec)
+
+    def read(self, path):
+        with open(path) as f:
+            return f.read().splitlines()
+
+    def test_live_session_off_then_on(self):
+        with open(self.skip, "w") as f:
+            f.write("# kept comment\n" + SID2 + "\n")
+        r = cr.v_reopen_set({"sessionId": self.sid, "on": False, "name": "reopen-me"})
+        self.assertEqual(r, {"sessionId": self.sid, "reopen": False, "live": True})
+        self.assertEqual(self.read(self.skip), ["# kept comment", SID2, f"{self.sid}\treopen-me"])
+        me = next(s for s in cr.v_sessions_list({})["claude"] if s["sessionId"] == self.sid)
+        self.assertFalse(me["reopen"])
+        cr.v_reopen_set({"sessionId": self.sid, "on": True})
+        self.assertEqual(self.read(self.skip), ["# kept comment", SID2])
+        me = next(s for s in cr.v_sessions_list({})["claude"] if s["sessionId"] == self.sid)
+        self.assertTrue(me["reopen"])
+        self.assertEqual(os.stat(self.skip).st_mode & 0o777, 0o600)
+
+    def test_not_running_session_goes_to_extras(self):
+        other = "99999999-2222-3333-4444-555555555555"
+        r = cr.v_reopen_set({"sessionId": other, "on": True, "name": "notes", "cwd": TMP})
+        self.assertFalse(r["live"])
+        self.assertEqual(self.read(self.extra), [f"notes\t{TMP}\t{other}"])
+        self.assertEqual(cr.v_reopen_state({})["extra"], [{"name": "notes", "cwd": TMP, "sessionId": other}])
+        cr.v_reopen_set({"sessionId": other, "on": True, "name": "notes2", "cwd": TMP})
+        self.assertEqual(len(self.read(self.extra)), 1, "replaced, not doubled")
+        cr.v_reopen_set({"sessionId": other, "on": False})
+        self.assertEqual(self.read(self.extra), [])
+
+    def test_bad_input_refused(self):
+        for args in ({"sessionId": "not-a-uuid", "on": True}, {"sessionId": self.sid, "on": "yes"},
+                     {"sessionId": "99999999-2222-3333-4444-555555555555", "on": True, "name": "x", "cwd": "relative"},
+                     {"sessionId": "99999999-2222-3333-4444-555555555555", "on": True, "name": "a\tb", "cwd": TMP},
+                     {"sessionId": "99999999-2222-3333-4444-555555555555", "on": True, "name": "x", "cwd": "/etc"}):
+            with self.assertRaises(cr.Refused, msg=str(args)):
+                cr.v_reopen_set(args)
+        self.assertFalse(os.path.exists(self.extra))
+
+    def test_never_writes_through_a_link(self):
+        target = os.path.join(TMP, "elsewhere.tsv")
+        with open(target, "w") as f:
+            f.write("x\n")
+        os.symlink(target, self.skip)
+        with self.assertRaisesRegex(cr.Refused, "link"):
+            cr.v_reopen_set({"sessionId": self.sid, "on": False})
+        with open(target) as f:
+            self.assertEqual(f.read(), "x\n")
+
+    def test_verbs_listed(self):
+        self.assertIn("reopen.set", cr.VERBS)
+        self.assertIn("reopen.state", cr.VERBS)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

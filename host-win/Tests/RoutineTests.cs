@@ -92,9 +92,13 @@ static class RoutineTests
         Console.WriteLine("Routines: allow-list and routines.json checks");
         {
             var (defs, errors) = RoutineConfig.Parse(RoutineConfig.DefaultJson);
-            Check("built-in routines load with no errors", defs.Count == 6 && errors.Count == 0, string.Join(" | ", errors));
-            Check("built-ins are away, game, morning, restart-session, cleanup, wake",
-                defs.Select(d => d.Id).SequenceEqual(["away", "game", "morning", "restart-session", "cleanup", "wake"]));
+            Check("built-in routines load with no errors", defs.Count == 7 && errors.Count == 0, string.Join(" | ", errors));
+            Check("built-ins are away, game, morning, restart-session, restart-wsl, cleanup, wake",
+                defs.Select(d => d.Id).SequenceEqual(["away", "game", "morning", "restart-session", "restart-wsl", "cleanup", "wake"]));
+            Check("restart-wsl needs Face ID and ends with the restart task", defs.First(d => d.Id == "restart-wsl") is { Risk: Risk.High } rw
+                && rw.Steps[^1].Type == "wsl.restartReopen" && rw.ProofAction == "routine.restart-wsl");
+            Check("wsl.restartReopen is an allow-listed high-risk WSL step", StepTypes.All.Any(t => t.Type == "wsl.restartReopen" && t.Risk == Risk.High && t.Needs == "wsl"));
+            Check("session.reopen is a low-risk catalog action with a session and on", Catalog.Find("session.reopen") is { Risk: Risk.Low, Params: [{ Type: "sessionRef" }, { Name: "on", Type: "bool", Required: true }] });
             var away = defs.First(d => d.Id == "away");
             Check("away: night mode first, lock last, slide to confirm",
                 away.Steps[0].Type == "wsl.mode" && (string)away.Steps[0].Args["mode"] == "night" && away.Steps[^1].Type == "pc.lock" && away.Risk == Risk.Medium);
@@ -105,7 +109,7 @@ static class RoutineTests
             var example = FindUp("routines.example.json");
             var (ex, exErr) = example is null ? ([], ["missing"]) : RoutineConfig.Parse(File.ReadAllText(example));
             Check("routines.example.json loads with no errors and tails a file in Morning check",
-                ex.Count == 6 && exErr.Count == 0 && ex.First(d => d.Id == "morning").Steps.Any(s => s.Type == "file.tail"), string.Join(" | ", exErr));
+                ex.Count == 7 && exErr.Count == 0 && ex.First(d => d.Id == "morning").Steps.Any(s => s.Type == "file.tail"), string.Join(" | ", exErr));
 
             var mixed = """{"routines":[{"id":"ok","label":"OK","steps":[{"type":"pc.lock"}]},{"id":"sh","label":"Shell","steps":[{"type":"shell","args":{"cmd":"rm -rf /"}}]}]}""";
             var (m, me) = RoutineConfig.Parse(mixed);
@@ -134,7 +138,7 @@ static class RoutineTests
             Check("not JSON: error, nothing loaded", RoutineConfig.Parse("{nope") is { routines.Count: 0, errors.Count: 1 });
             Check("comments and trailing commas allowed", RoutineConfig.Parse("{\"routines\":[{\"id\":\"x\",\"label\":\"X\",\"steps\":[{\"type\":\"pc.lock\"},],},], // ok\n}").routines.Count == 1);
             Check("every allow-listed type has a label and a timeout", StepTypes.All.All(t => t.Label.Length > 0 && t.TimeoutSec > 0));
-            Check("only session.restart is high risk", StepTypes.All.Where(t => t.Risk == Risk.High).Select(t => t.Type).SequenceEqual(["session.restart"]));
+            Check("only the WSL restart and session restart are high risk", StepTypes.All.Where(t => t.Risk == Risk.High).Select(t => t.Type).SequenceEqual(["wsl.restartReopen", "session.restart"]));
         }
 
         Console.WriteLine("Routines: runner (progress, step failure, timeout, cancel)");
@@ -332,7 +336,7 @@ static class RoutineTests
             Thread.Sleep(100);
             var refusedCat = c.LastCatalog();
             Check("a routines.json others can write is refused: built-ins instead",
-                refusedCat.GetProperty("routines").GetArrayLength() == 6 && refusedCat.GetProperty("errors").EnumerateArray().Any(e => e.GetString()!.Contains("refused")));
+                refusedCat.GetProperty("routines").GetArrayLength() == 7 && refusedCat.GetProperty("errors").EnumerateArray().Any(e => e.GetString()!.Contains("refused")));
 
             pt.Detach(c);
             try { Directory.Delete(dir, true); } catch (IOException) { }

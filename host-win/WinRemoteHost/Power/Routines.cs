@@ -45,6 +45,8 @@ static class StepTypes
         new("file.tail", Risk.Low, "Last lines of a file", [new("path", "path", true), new("lines", "int", Min: 1, Max: 40)], 20, "wsl"),
         new("storage.check", Risk.Low, "Storage check", [], 60, "wsl"),
         new("storage.report", Risk.Low, "Storage report", [], 60, "wsl"),
+        // The Windows restart task: saves the session list, restarts WSL, reopens each session.
+        new("wsl.restartReopen", Risk.High, "Restart WSL and reopen sessions", [], 1000, "wsl"),
         new("session.restart", Risk.High, "Restart a session", [new("session", "param", true, ParamType: "sessionRef")], 180, "restartSession"),
     ];
 
@@ -103,6 +105,10 @@ static class RoutineConfig
           "summary": "Restarts one session with its conversation (--resume) and Remote Control.",
           "params": [ { "name": "session", "type": "sessionRef", "label": "Session" } ],
           "steps": [ { "type": "session.restart", "args": { "session": "$session" } } ] },
+        { "id": "restart-wsl", "label": "Restart WSL + reopen", "symbol": "arrow.triangle.2.circlepath", "risk": "high",
+          "summary": "Restarts WSL, then reopens every session whose Reopen switch is on.",
+          "steps": [ { "type": "report.sessions", "label": "Sessions before" }, { "type": "storage.check" },
+                     { "type": "wsl.restartReopen", "label": "Restart and reopen" } ] },
         { "id": "cleanup", "label": "Clean up", "symbol": "externaldrive.badge.checkmark", "risk": "low",
           "summary": "Runs the storage check and reports what takes room. Never deletes anything.",
           "steps": [ { "type": "storage.check" }, { "type": "report.disks" }, { "type": "storage.report" } ] },

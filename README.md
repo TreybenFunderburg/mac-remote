@@ -313,9 +313,31 @@ ends.
 The phone answers by meaning (yes / always / no) plus the time the prompt
 opened. The host finds the matching numbered option and refuses if the
 prompt has changed. Message IDs and shapes for sessions, status, actions
-(0x40-0x5F) and accounts (0x60-0x6F) are in `shared/Protocol.swift`, the one
+(0x40-0x5F), accounts (0x60-0x6F) and routines (0x80-0x87) are in `shared/Protocol.swift`, the one
 source for the Swift side; `client/Sources/Model/ControlWire.swift` maps them
 to the app's models. A list with one bad entry keeps the others.
+
+### Routines, widgets, controls and Siri
+
+The Actions tab starts with the PC's **routines** (Away mode, Game mode,
+Morning check, Restart stuck session, Clean up, Wake screen). A tap shows the
+steps first; the run then shows each step's progress and a summary. The PC
+decides the steps (host-win/README.md, Routines); the phone only names one.
+
+The **widget extension** (`client/Widgets`, bundle id = the app's +
+`.widgets`) adds Home Screen widgets (Waiting sessions, Account usage, PC),
+Lock Screen widgets (a usage gauge, "2 waiting"), two Control Center
+controls (Lock PC, Game mode) and a Live Activity while a routine or an
+account switch runs. The app writes a small snapshot into the App Group
+(`group.<app bundle id>`) whenever its numbers change; the widgets only read
+it, so they show what the app last saw and say how old it is. Tapping a
+widget opens the right tab (`cwbremote://tab/...`).
+
+**Shortcuts and Siri**: "Run Away mode", "Answer Claude yes", "Lock PC",
+"Wake PC" and "What's waiting" (plus "Run a routine"). Every one that
+changes the PC opens the app on a confirm sheet; nothing runs from a widget,
+control or Siri by itself. "What's waiting" answers from the snapshot.
+An Apple Watch app is not built; it could reuse the same snapshot later.
 
 Debug builds take `-pitwallMock YES` to run every tab on made-up data with no
 PC (see `MockPitWallSource.swift`). Other `-pit...` launch arguments for

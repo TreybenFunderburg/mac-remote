@@ -337,11 +337,22 @@ sealed partial class PowerTools
             "file.tail" => FileTail((string)args["path"], args.TryGetValue("lines", out var n) ? (long)n : 15),
             "storage.check" => StorageCheck(),
             "storage.report" => StorageReport(),
+            "wsl.restartReopen" => RestartReopen(ct),
             "session.restart" => Task.FromResult(StepOutcome.Fail("Restarting a session needs the accounts helper's restart, which this PC doesn't have yet.")),
             _ => Task.FromResult(StepOutcome.Fail($"step type {step.Type} is not allowed")),
         };
 
         WslHelper Helper => pt._helper ?? throw new InvalidOperationException("no WSL helper configured");
+
+        async Task<StepOutcome> RestartReopen(CancellationToken ct)
+        {
+            if (pt._opt.DryActions) return StepOutcome.Ok($"dry run: would start the task \"{pt._cfg.WslRestartTask}\"");
+            var (finished, seconds, tail) = await pt.RestartWslCore(_ => { }, ct);
+            var lines = tail.TakeLast(20).Select(l => Redact.Line(l)).ToArray();
+            if (pt._cfg.WslRestartLog.Length == 0) return StepOutcome.Ok("Restart task started; sessions reopen in a few minutes", lines);
+            return finished ? StepOutcome.Ok($"WSL restarted and sessions reopened in {seconds / 60} min {seconds % 60} s", lines)
+                            : StepOutcome.Warn("The restart task started but its log didn't say done within 15 minutes", lines);
+        }
 
         /// `wsl-mode <mode>` through the helper; an older helper without the
         /// routine verb gets the same systemctl call through wsl.mode.

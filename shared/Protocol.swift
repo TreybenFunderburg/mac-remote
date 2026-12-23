@@ -542,9 +542,12 @@ public struct WireClaudeSession: Decodable, Hashable {
     public var tmux: Bool
     public var lastLine: WireLastLine?
     public var pending: WirePending?
+    /// Reopened by the WSL restart (false = its id is in ~/.cwb/reopen-skip.tsv).
+    /// Nil from hosts that don't say.
+    public var reopen: Bool?
     enum CodingKeys: String, CodingKey {
         case ref, pid, procStart, sessionId, cwd, name, status, statusUpdatedAt, waitingFor, startedAt, account,
-             remoteControl, tmux, lastLine, pending
+             remoteControl, tmux, lastLine, pending, reopen
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -555,7 +558,7 @@ public struct WireClaudeSession: Decodable, Hashable {
         cwd = c.soft(.cwd); name = c.soft(.name, ""); status = c.soft(.status, "unknown")
         statusUpdatedAt = c.soft(.statusUpdatedAt); waitingFor = c.soft(.waitingFor); startedAt = c.soft(.startedAt)
         account = c.soft(.account); remoteControl = c.soft(.remoteControl, false); tmux = c.soft(.tmux, false)
-        lastLine = c.soft(.lastLine); pending = c.soft(.pending)
+        lastLine = c.soft(.lastLine); pending = c.soft(.pending); reopen = c.soft(.reopen)
     }
 }
 

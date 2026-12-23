@@ -392,6 +392,18 @@ Face ID proof (`action` = `routine.<id>`). `session.restart` waits for the
 accounts helper's restart path, so Restart stuck session is listed as
 unavailable until then. Every run is in the audit log as `routine.<id>`.
 
+**Restart WSL + reopen** (high risk, Face ID) runs the Windows scheduled
+task named by `wslRestartTask` (default `CWB WSL restart`), the same one as
+the Restart WSL action, and follows `wslRestartLog` until it says `done:`.
+That task calls `cwb-restart-prep` ([wsl/cwb-restart-prep](wsl/cwb-restart-prep))
+just before `wsl --shutdown` to write the list of sessions to reopen: every
+live Claude session, plus `~/.cwb/reopen-extra.tsv` (name, folder, session id:
+sessions that aren't running), minus the session ids in
+`~/.cwb/reopen-skip.tsv`. Each session's page in the app has a **Reopen after
+restart** switch (action `session.reopen`, helper verb `reopen.set`) that
+edits those two files. First prompts per folder and the Windows copy of the
+list are set in `~/.config/cwb-remote/reopen.json` (see the script's header).
+
 ## Network behavior (M3)
 
 - **Heartbeat:** the host pings every second (`[u64 µs][u32 RTT µs][u32

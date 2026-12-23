@@ -400,6 +400,11 @@ sealed partial class PowerTools : IDisposable
                     var s = await ResolveSession(x.Str("session")!);
                     return await Helper.CallAsync("session.tail", new { pid = s.GetProperty("pid").GetInt64(), procStart = s.GetProperty("procStart").GetString(), n = x.Int("n") ?? 20 });
                 }
+            case "session.reopen":
+                {
+                    var s = await ResolveSession(x.Str("session")!);
+                    return await Helper.CallAsync("reopen.set", new { sessionId = s.GetProperty("sessionId").GetString(), on = x.Bool("on"), name = s.TryGetProperty("name", out var nm) ? nm.GetString() : null });
+                }
             case "claude.stop":
                 {
                     var s = await ResolveSession(x.Str("session")!);
@@ -747,8 +752,19 @@ sealed partial class PowerTools : IDisposable
 
     async Task<object?> WslRestart(Ctx x, bool dry)
     {
-        long startLen = _cfg.WslRestartLog.Length > 0 && File.Exists(_cfg.WslRestartLog) ? new FileInfo(_cfg.WslRestartLog).Length : 0;
         if (dry) return DryRun($"schtasks /run /tn \"{_cfg.WslRestartTask}\"");
+        x.Progress("starting the restart task");
+        var (finished, seconds, _) = await RestartWslCore(lines => x.Progress(lines), CancellationToken.None);
+        return new { finished, seconds };
+    }
+
+    /// Runs the Windows restart task (it saves the session list, restarts WSL
+    /// and reopens each session) and follows its log until "done:" or 15
+    /// minutes. Shared by the wsl.restart action and the routine step.
+    internal async Task<(bool finished, int seconds, List<string> tail)> RestartWslCore(Action<string[]> progress, CancellationToken ct)
+    {
+        long startLen = _cfg.WslRestartLog.Length > 0 && File.Exists(_cfg.WslRestartLog) ? new FileInfo(_cfg.WslRestartLog).Length : 0;
+        var tail = new List<string>();
         _helper?.MarkRestarting(TimeSpan.FromMinutes(15));
         var psi = new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "schtasks.exe"))
         { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -758,15 +774,15 @@ sealed partial class PowerTools : IDisposable
             await p.WaitForExitAsync();
             if (p.ExitCode != 0) { _helper?.ClearRestarting(); throw new InvalidOperationException($"schtasks failed ({p.ExitCode}): {(await p.StandardError.ReadToEndAsync()).Trim()}"); }
         }
-        x.Progress("restart task started");
-        if (_cfg.WslRestartLog.Length == 0) { return new { started = true, log = false }; }
+        progress(["restart task started"]);
+        if (_cfg.WslRestartLog.Length == 0) { return (false, 0, tail); }
         // Stream new log lines until "done:" or 15 minutes.
         var sw = Stopwatch.StartNew();
         long pos = startLen;
         bool done = false;
-        while (!done && sw.Elapsed < TimeSpan.FromMinutes(15))
+        while (!done && sw.Elapsed < TimeSpan.FromMinutes(15) && !ct.IsCancellationRequested)
         {
-            await Task.Delay(1000);
+            try { await Task.Delay(1000, ct); } catch (OperationCanceledException) { break; }
             if (!File.Exists(_cfg.WslRestartLog)) continue;
             using var fs = new FileStream(_cfg.WslRestartLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             if (fs.Length < pos) pos = 0;
@@ -777,12 +793,14 @@ sealed partial class PowerTools : IDisposable
             if (cut < 0) continue;
             pos += Encoding.UTF8.GetByteCount(text[..(cut + 1)]);
             var lines = text[..cut].Split('\n').Select(l => l.TrimEnd('\r')).Where(l => l.Length > 0).ToArray();
-            if (lines.Length > 0) x.Progress(lines);
+            if (lines.Length > 0) progress(lines);
+            tail.AddRange(lines);
+            if (tail.Count > 40) tail.RemoveRange(0, tail.Count - 40);
             done = lines.Any(l => l.Contains(" done:"));
         }
         _helper?.ClearRestarting();
         _helper?.Start();
-        return new { finished = done, seconds = (int)sw.Elapsed.TotalSeconds };
+        return (done, (int)sw.Elapsed.TotalSeconds, tail);
     }
 
     public void Dispose()
