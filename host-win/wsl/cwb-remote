@@ -65,6 +65,10 @@ CONFIG = {
     "codexHomes": [{"label": "Codex 1", "dir": "~/.codex"}],
     "dirRoots": ["~"],
     "macHost": "",
+    # Routines (the host's routines.json): fixed programs, read-only reports.
+    "wslModeScript": "~/.local/bin/wsl-mode",
+    "storageCheck": "~/.local/bin/cwb-storage-check",
+    "worktreeRoots": ["~/Developer/_cwb-worktrees"],
 }
 
 
@@ -725,6 +729,8 @@ def v_configure(args):
         CONFIG["poolLabels"] = {str(k): str(v)[:40] for k, v in args["poolLabels"].items()}
     if isinstance(args.get("dirRoots"), list):
         CONFIG["dirRoots"] = [str(r) for r in args["dirRoots"][:32]]
+    if isinstance(args.get("worktreeRoots"), list):
+        CONFIG["worktreeRoots"] = [str(r) for r in args["worktreeRoots"][:8]]
     # An ssh alias, never an ssh option ("-o..."): no leading "-".
     if isinstance(args.get("macHost"), str) and re.match(r"^(?:[A-Za-z0-9._][A-Za-z0-9._-]{0,63})?$", args["macHost"]):
         CONFIG["macHost"] = args["macHost"]
@@ -1254,6 +1260,123 @@ def v_away_macsync(args):
             info = mac_probe(host)
     return {"ok": True, "watchdog": {"ip": info["ip"], "port": WATCHDOG_PORT, "installed": info["installed"],
                                      "state": info["state"], "keyExpiry": info["keyExpiry"]}}
+# ---------------------------------------------------------------- routines
+# Steps of the host's routines (Away mode, Morning check, Clean up). Fixed
+# programs with fixed argv, read-only reports; nothing here deletes anything.
+
+REDACTIONS = [
+    (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"), "[email]"),
+    (re.compile(r"\b(?:sk|pk|rk|xox[abpr]|gh[pousr])[-_][A-Za-z0-9_\-]{12,}\b"), "[key]"),
+    (re.compile(r"(?<!\w)\+\d{8,15}(?!\w)"), "[phone]"),
+    (re.compile(r"(?<![\w])(?:\+?1[\s.\-]?)?\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4}(?![\w])"), "[phone]"),
+    (re.compile(r"(?:\u2026|\.\.\.)\s?\d{4}(?!\d)"), "\u2026[phone]"),
+]
+# Never read, whatever the routine says.
+SECRET_NAMES = re.compile(r"^(?:\.credentials\.json|auth\.json|\.env.*|.*\.(?:key|pem|p8|p12))$", re.I)
+
+
+def redact(text):
+    for rx, sub in REDACTIONS:
+        text = rx.sub(sub, text)
+    return text
+
+
+def v_routine_wsl_mode(args):
+    """wsl-mode game|night (the machine's own script), else the same systemctl call."""
+    mode = need_str(args, "mode", 10, r"^(game|night)$")
+    script = expand(CONFIG.get("wslModeScript") or "~/.local/bin/wsl-mode")
+    if os.path.isfile(script) and os.access(script, os.X_OK):
+        env = dict(os.environ, XDG_RUNTIME_DIR=f"/run/user/{UID}")
+        r = subprocess.run([script, mode], capture_output=True, text=True, timeout=20, env=env)
+        if r.returncode != 0:
+            raise Refused(f"wsl-mode failed: {short((r.stderr or r.stdout).strip(), 200)}")
+        lines = r.stdout.strip().splitlines()
+        out, via = short(lines[-1], 200) if lines else "", "wsl-mode"
+    else:
+        v_wsl_mode({"mode": mode})
+        out, via = "", "systemctl"
+    try:
+        now = slice_mode()
+    except (OSError, subprocess.SubprocessError):
+        now = "unknown"
+    return {"mode": now, "output": out, "via": via}
+
+
+def v_file_tail(args):
+    """The last lines of one text file under the allowed roots, redacted."""
+    p = need_str(args, "path", 1024)
+    n = need_int(args, "lines", 1, 40) if "lines" in args else 15
+    if not (p.startswith("/") or p.startswith("~/")):
+        raise Refused("path must be absolute")
+    if ".." in p.split("/") or any(ord(ch) < 32 for ch in p):
+        raise Refused("path may not contain .. or control characters")
+    real = expand(p)  # symlinks resolved: a link out of the roots lands outside them
+    if not under(real, CONFIG.get("dirRoots") or ["~"]):
+        raise Refused("file is outside the allowed roots")
+    if SECRET_NAMES.match(os.path.basename(real)):
+        raise Refused("that file is never read")
+    if not os.path.isfile(real):
+        raise Refused("no such file")
+    fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if not (st.st_mode & 0o170000 == 0o100000):
+            raise Refused("not a regular file")
+        os.lseek(fd, max(0, st.st_size - TAIL_BYTES), os.SEEK_SET)
+        data = os.read(fd, TAIL_BYTES)
+    finally:
+        os.close(fd)
+    text = data.decode("utf-8", errors="replace")
+    lines = [ln.rstrip() for ln in text.splitlines()]
+    if st.st_size > TAIL_BYTES and lines:
+        lines = lines[1:]  # the first line is cut
+    lines = [short(redact(ln), 300) for ln in lines if ln.strip()][-n:]
+    return {"path": p, "lines": lines}
+
+
+def v_storage_check(args):
+    """The machine's own storage check (25 GiB on Linux and M:), as it is."""
+    script = expand(CONFIG.get("storageCheck") or "~/.local/bin/cwb-storage-check")
+    if not (os.path.isfile(script) and os.access(script, os.X_OK)):
+        raise Refused("cwb-storage-check is not installed")
+    r = subprocess.run([script], capture_output=True, text=True, timeout=45)
+    said = (r.stderr.strip() or r.stdout.strip()).splitlines()
+    first = said[0] if said else ""
+    if first.startswith("cwb-storage-check: "):
+        first = first[len("cwb-storage-check: "):]
+    return {"ok": r.returncode == 0, "code": r.returncode, "message": short(first, 300)}
+
+
+def v_storage_report(args):
+    """Free space and worktree folders by age. Report only: never deletes."""
+    gib = 1024 ** 3
+    lines = []
+    for label, path in (("Linux /", "/"), ("M: drive", "/mnt/m"), ("C: drive", "/mnt/c")):
+        if path != "/" and not os.path.ismount(path):
+            continue
+        try:
+            st = os.statvfs(path)
+        except OSError:
+            continue
+        lines.append(f"{label}: {st.f_bavail * st.f_frsize / gib:.0f} GiB free of {st.f_blocks * st.f_frsize / gib:.0f}")
+    now = time.time()
+    for root in CONFIG.get("worktreeRoots") or []:
+        r = expand(root)
+        if not os.path.isdir(r):
+            continue
+        entries = []
+        with os.scandir(r) as it:
+            for e in it:
+                if e.is_dir(follow_symlinks=False):
+                    try:
+                        entries.append((e.stat(follow_symlinks=False).st_mtime, e.name))
+                    except OSError:
+                        pass
+        old = sorted((m, name) for m, name in entries if now - m > 7 * 86400)
+        lines.append(f"{root}: {len(entries)} worktree folders, {len(old)} untouched for 7+ days")
+        for m, name in old[:10]:
+            lines.append(f"  {short(name, 60)} \u00b7 {int((now - m) // 86400)} days")
+    return {"lines": lines, "summary": "Report only: nothing was deleted. Merged worktrees are removed by hand (git worktree remove)."}
 
 
 VERBS = {
@@ -1274,6 +1397,10 @@ VERBS = {
     "proc.kill": v_proc_kill,
     "mac.check": v_mac_check,
     "away.macsync": v_away_macsync,
+    "routine.wslMode": v_routine_wsl_mode,
+    "file.tail": v_file_tail,
+    "storage.check": v_storage_check,
+    "storage.report": v_storage_report,
 }
 
 

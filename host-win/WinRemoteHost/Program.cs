@@ -241,6 +241,12 @@ if (power is not null && !noAway)
     power.Away = away;
 }
 using var awayScope = away;
+if (power is not null)
+{
+    // Routines live next to power-tools.json; the accounts steps read the accounts helper's last snapshot.
+    power.RoutinesFile = WinRemote.Power.RoutineConfig.DefaultPath(powerToolsFile ?? WinRemote.Power.PowerConfig.DefaultPath);
+    power.AccountsSnapshot = () => accounts?.LastSnapshot;
+}
 var server = new Server(id, new Server.Options(port, fps, mbps * 1_000_000, maxWidth, loopbackOnly, 30, constantRate,
     dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure, Power = power, Accounts = accounts, Away = away, Files = files };
 try { await server.RunAsync(cts.Token); }

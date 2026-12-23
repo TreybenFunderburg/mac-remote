@@ -615,6 +615,129 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(lines[1], {"id": 2, "ok": False, "error": "unknown verb"})
 
 
+class RoutineVerbTests(unittest.TestCase):
+    """Steps of the host's routines: file tail, storage check/report, wsl-mode."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix="routines-", dir=TMP)
+        self.saved = dict(cr.CONFIG)
+        cr.CONFIG["dirRoots"] = [self.base]
+
+    def tearDown(self):
+        cr.CONFIG.clear()
+        cr.CONFIG.update(self.saved)
+
+    def write(self, rel, text, mode=0o644):
+        path = os.path.join(self.base, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def test_tail_last_lines_redacted(self):
+        body = "".join(f"line {i}\n" for i in range(1, 51))
+        body += "ask someone@example.com or 555-867-5309 (test to \u20261234)\n\n"
+        path = self.write("ops/handoff.md", body)
+        r = cr.v_file_tail({"path": path, "lines": 5})
+        self.assertEqual(len(r["lines"]), 5)
+        self.assertEqual(r["lines"][-1], "ask [email] or [phone] (test to \u2026[phone])")
+        self.assertEqual(r["lines"][0], "line 47")
+        self.assertNotIn("example.com", json.dumps(r))
+
+    def test_tail_default_and_cap(self):
+        path = self.write("a.md", "".join(f"{i}\n" for i in range(100)))
+        self.assertEqual(len(cr.v_file_tail({"path": path})["lines"]), 15)
+        with self.assertRaises(cr.Refused):
+            cr.v_file_tail({"path": path, "lines": 41})
+
+    def test_tail_big_file_reads_only_the_end(self):
+        path = self.write("big.log", "x" * (cr.TAIL_BYTES * 2) + "\nlast one\n")
+        self.assertEqual(cr.v_file_tail({"path": path, "lines": 3})["lines"], ["last one"])
+
+    def test_tail_refuses_outside_roots_and_dotdot(self):
+        outside = tempfile.mkdtemp(prefix="outside-", dir=TMP)
+        secret = os.path.join(outside, "notes.md")
+        with open(secret, "w") as f:
+            f.write("private\n")
+        with self.assertRaisesRegex(cr.Refused, "outside the allowed roots"):
+            cr.v_file_tail({"path": secret})
+        with self.assertRaisesRegex(cr.Refused, r"\.\."):
+            cr.v_file_tail({"path": os.path.join(self.base, "..", os.path.basename(outside), "notes.md")})
+        with self.assertRaises(cr.Refused):
+            cr.v_file_tail({"path": "notes.md"})
+
+    def test_tail_symlink_out_of_roots_refused(self):
+        outside = tempfile.mkdtemp(prefix="outside-", dir=TMP)
+        target = os.path.join(outside, "secret.md")
+        with open(target, "w") as f:
+            f.write("private\n")
+        link = os.path.join(self.base, "link.md")
+        os.symlink(target, link)
+        with self.assertRaisesRegex(cr.Refused, "outside the allowed roots"):
+            cr.v_file_tail({"path": link})
+
+    def test_tail_never_reads_credentials(self):
+        for name in (".credentials.json", "auth.json", ".env", "AuthKey_X.p8", "id.key"):
+            path = self.write(name, "token\n")
+            with self.assertRaisesRegex(cr.Refused, "never read", msg=name):
+                cr.v_file_tail({"path": path})
+
+    def test_tail_missing_file(self):
+        with self.assertRaisesRegex(cr.Refused, "no such file"):
+            cr.v_file_tail({"path": os.path.join(self.base, "none.md")})
+
+    def test_storage_check_reports_ok_and_stop(self):
+        ok = self.write("bin/check-ok", "#!/bin/sh\necho 'cwb-storage-check: host and guest have at least 25 GiB free' >&2\n", 0o755)
+        cr.CONFIG["storageCheck"] = ok
+        r = cr.v_storage_check({})
+        self.assertEqual(r, {"ok": True, "code": 0, "message": "host and guest have at least 25 GiB free"})
+        stop = self.write("bin/check-stop", "#!/bin/sh\necho 'cwb-storage-check: STOP: M: 12.0 GiB free' >&2\nexit 75\n", 0o755)
+        cr.CONFIG["storageCheck"] = stop
+        r = cr.v_storage_check({})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["code"], 75)
+        self.assertIn("STOP", r["message"])
+        cr.CONFIG["storageCheck"] = os.path.join(self.base, "missing")
+        with self.assertRaisesRegex(cr.Refused, "not installed"):
+            cr.v_storage_check({})
+
+    def test_storage_report_counts_and_deletes_nothing(self):
+        wt = os.path.join(self.base, "worktrees")
+        for name in ("fresh", "old-one", "old-two"):
+            os.makedirs(os.path.join(wt, name))
+        old = time.time() - 10 * 86400
+        for name in ("old-one", "old-two"):
+            os.utime(os.path.join(wt, name), (old, old))
+        cr.CONFIG["worktreeRoots"] = [wt]
+        r = cr.v_storage_report({})
+        self.assertIn(f"{wt}: 3 worktree folders, 2 untouched for 7+ days", r["lines"])
+        self.assertTrue(any(l.strip().startswith("old-one") for l in r["lines"]))
+        self.assertTrue(r["lines"][0].startswith("Linux /: "))
+        self.assertIn("nothing was deleted", r["summary"])
+        self.assertEqual(sorted(os.listdir(wt)), ["fresh", "old-one", "old-two"])
+
+    def test_wsl_mode_runs_the_script(self):
+        log = os.path.join(self.base, "mode.log")
+        script = self.write("bin/wsl-mode", f"#!/bin/sh\necho \"$1\" >> {log}\necho \"$1 mode: done\"\n", 0o755)
+        cr.CONFIG["wslModeScript"] = script
+        saved = cr.slice_mode
+        cr.slice_mode = lambda: "night"
+        try:
+            r = cr.v_routine_wsl_mode({"mode": "night"})
+        finally:
+            cr.slice_mode = saved
+        self.assertEqual(r, {"mode": "night", "output": "night mode: done", "via": "wsl-mode"})
+        with open(log) as f:
+            self.assertEqual(f.read(), "night\n")
+        with self.assertRaises(cr.Refused):
+            cr.v_routine_wsl_mode({"mode": "night; rm -rf ~"})
+
+    def test_routine_verbs_are_listed(self):
+        for verb in ("routine.wslMode", "file.tail", "storage.check", "storage.report"):
+            self.assertIn(verb, cr.VERBS)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=2)

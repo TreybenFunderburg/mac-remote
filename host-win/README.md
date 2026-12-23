@@ -366,6 +366,32 @@ before the helper sees them. Without the option the page says the PC has no
 accounts helper. Details, setup and the message table:
 [wsl/README-accounts.md](wsl/README-accounts.md).
 
+## Routines (one-tap sequences)
+
+The phone's Actions tab lists routines: Away mode, Game mode, Morning check,
+Restart stuck session, Clean up and Wake screen. The host runs each one's
+steps in order and pushes live progress (`routineUpdate`, 0x85) and a summary;
+a failed step doesn't stop the rest unless its `onFail` is `stop`. The
+routines come from `%LOCALAPPDATA%\WinRemoteHost\routines.json` (next to
+`power-tools.json`); without it the host offers the built-in set. Copy
+[routines.example.json](routines.example.json) to change them; the host
+re-reads the file when it changes, and refuses a file anyone but this user,
+SYSTEM or Administrators can change, as it does `power-tools.json`.
+
+Steps are an allow-list (`StepTypes.All` in `WinRemoteHost/Power/Routines.cs`):
+`wsl.mode` (runs `~/.local/bin/wsl-mode game|night`), `check.disks`,
+`check.sessions`, `check.tailscale`, `check.accounts`, `pc.lock`,
+`display.wake`, `report.sessions`, `report.accounts`, `report.disks`,
+`file.tail` (last lines of a file under `dirRoots`, phone numbers and emails
+hidden, credential files never read), `storage.check`
+(`~/.local/bin/cwb-storage-check`), `storage.report` (free space and old
+worktree folders; never deletes), `session.restart`. The phone sends only a
+routine id and its declared params, never a step or a command. A routine's
+risk is at least its riskiest step: medium needs the slide, high needs the
+Face ID proof (`action` = `routine.<id>`). `session.restart` waits for the
+accounts helper's restart path, so Restart stuck session is listed as
+unavailable until then. Every run is in the audit log as `routine.<id>`.
+
 ## Network behavior (M3)
 
 - **Heartbeat:** the host pings every second (`[u64 µs][u32 RTT µs][u32

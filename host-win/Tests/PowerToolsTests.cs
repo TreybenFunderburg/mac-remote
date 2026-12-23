@@ -71,6 +71,12 @@ static class PowerToolsTests
                     Check($"Swift {name} = 0x{val:X2}", cases.TryGetValue(name, out var sv) && sv == val);
                 foreach (var (name, val) in cases.Where(kv => kv.Value is >= 0x60 and <= 0x77 or >= 0x88 and <= 0x8F))
                     Check($"C# has Swift's {name}", cs.TryGetValue(name, out var v) && v == val);
+                var routines = cs.Where(kv => kv.Value is >= 0x80 and <= 0x87).ToList();
+                Check("C# defines routine ids in 0x80-0x87", routines.Count >= 3);
+                foreach (var (name, val) in routines)
+                    Check($"Swift {name} = 0x{val:X2}", cases.TryGetValue(name, out var sv) && sv == val);
+                foreach (var (name, val) in cases.Where(kv => kv.Value is >= 0x80 and <= 0x87))
+                    Check($"C# has Swift's {name}", cs.TryGetValue(name, out var v) && v == val);
                 Check("no duplicate values in C#", cs.Values.Distinct().Count() == cs.Count);
                 Check("no duplicate values in Swift", cases.Values.Distinct().Count() == cases.Count);
                 Check("Swift mirrors every id both define", cs.All(kv => !cases.TryGetValue(kv.Key, out var sv) || sv == kv.Value));

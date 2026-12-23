@@ -71,6 +71,10 @@ public enum MessageType: UInt8 {
     case filesUpload = 0x79
     /// {dl, offset, length}: the next piece of a download (`filesData`).
     case filesRead = 0x7A
+    // Routines (0x80-0x87), client -> host 0x80-0x83. JSON payloads (see Routines below).
+    /// `RoutineRequestWire`: run, cancel or re-send the catalog. High-risk
+    /// routines get needsConfirm first; the proof's action is "routine.<id>".
+    case routineRequest = 0x80
 
     // host -> client
     case helloOK     = 0x02
@@ -144,6 +148,11 @@ public enum MessageType: UInt8 {
     case filesData = 0x7D
     /// {up, have} per stored upload chunk; {id, op:"search", items} while searching.
     case filesProgress = 0x7E
+    // Routines, host -> client 0x84-0x87. JSON payloads.
+    /// `RoutineCatalogWire`: the host's routines (from its routines.json).
+    case routineCatalog = 0x84
+    /// `RoutineUpdateWire`: a run's live step progress and result.
+    case routineUpdate = 0x85
 }
 
 /// Bits of hello's u32 clientCaps.
@@ -1636,4 +1645,134 @@ public enum AwayWire {
     public static func subscribe(_ on: Bool) -> Data { Framing.encode(.awaySubscribe, (try? encoder.encode(AwaySubscribeWire(on: on))) ?? Data()) }
     public static func settings(_ s: AwaySettings) -> Data { Framing.encode(.awaySettings, (try? encoder.encode(s)) ?? Data()) }
     public static func decode<T: Decodable>(_ type: T.Type, _ payload: Data) -> T? { try? JSONDecoder().decode(T.self, from: payload) }
+}
+// MARK: - Routines (0x80-0x87)
+//
+// One-tap named sequences the Windows host runs (host-win/WinRemoteHost/Power/
+// Routines.cs). The phone names a routine and fills its declared params; the
+// steps come from the host's allow-list and never from the phone.
+
+public struct RoutineParamWire: Decodable, Hashable {
+    public var name: String
+    /// sessionRef
+    public var type: String
+    public var label: String
+    enum CodingKeys: String, CodingKey { case name, type, label }
+    public init(name: String, type: String, label: String) { self.name = name; self.type = type; self.label = label }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decode(String.self, forKey: .name)
+        type = c.soft(.type, "text"); label = c.soft(.label, name)
+    }
+}
+
+public struct RoutineStepWire: Decodable, Hashable {
+    public var id: String
+    public var type: String
+    public var label: String
+    /// Catalog: low, medium, high.
+    public var risk: String?
+    /// Update: pending, running, ok, warn, failed, skipped.
+    public var state: String?
+    public var detail: String?
+    public var lines: [String]
+    enum CodingKeys: String, CodingKey { case id, type, label, risk, state, detail, lines }
+    public init(id: String, type: String, label: String, risk: String? = nil, state: String? = nil,
+                detail: String? = nil, lines: [String] = []) {
+        self.id = id; self.type = type; self.label = label; self.risk = risk; self.state = state
+        self.detail = detail; self.lines = lines
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        type = c.soft(.type, ""); label = c.soft(.label, id); risk = c.soft(.risk); state = c.soft(.state)
+        detail = c.soft(.detail); lines = c.lossy(.lines)
+    }
+}
+
+public struct RoutineWire: Decodable, Hashable {
+    public var id: String
+    public var label: String
+    public var summary: String
+    public var symbol: String
+    /// low, medium, high (anything else is treated as high)
+    public var risk: String
+    public var params: [RoutineParamWire]
+    public var steps: [RoutineStepWire]
+    public var available: Bool
+    public var reason: String?
+    enum CodingKeys: String, CodingKey { case id, label, summary, symbol, risk, params, steps, available, reason }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        label = c.soft(.label, id); summary = c.soft(.summary, ""); symbol = c.soft(.symbol, "bolt")
+        risk = c.soft(.risk, "high"); params = c.lossy(.params); steps = c.lossy(.steps)
+        available = c.soft(.available, true); reason = c.soft(.reason)
+    }
+}
+
+/// 0x84 routineCatalog.
+public struct RoutineCatalogWire: Decodable {
+    public var version: Int
+    public var routines: [RoutineWire]
+    /// Why routines in the host's routines.json were skipped.
+    public var errors: [String]
+    public var restartSession: Bool
+    enum CodingKeys: String, CodingKey { case version, routines, errors, caps }
+    enum CapKeys: String, CodingKey { case restartSession }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = c.soft(.version, 1); routines = c.lossy(.routines); errors = c.lossy(.errors)
+        let caps = try? c.nestedContainer(keyedBy: CapKeys.self, forKey: .caps)
+        restartSession = caps?.soft(.restartSession, false) ?? false
+    }
+}
+
+/// 0x85 routineUpdate.
+public struct RoutineUpdateWire: Decodable {
+    public var id: String?
+    public var routine: String?
+    public var label: String?
+    /// needsConfirm, running, done, partial, failed, cancelled
+    public var state: String
+    public var nonce: String?
+    public var summary: String?
+    public var error: String?
+    public var steps: [RoutineStepWire]
+    public var startedAt: String?
+    public var finishedAt: String?
+    enum CodingKeys: String, CodingKey { case id, routine, label, state, nonce, summary, error, steps, startedAt, finishedAt }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.soft(.id); routine = c.soft(.routine); label = c.soft(.label); state = c.soft(.state, "failed")
+        nonce = c.soft(.nonce); summary = c.soft(.summary); error = c.soft(.error); steps = c.lossy(.steps)
+        startedAt = c.soft(.startedAt); finishedAt = c.soft(.finishedAt)
+    }
+}
+
+/// 0x80 routineRequest. Medium risk sends `confirm: true`; high risk sends
+/// the same id, routine and params again with `nonce` and `proof`
+/// (ConfirmProof over action "routine.<id>").
+public struct RoutineRequestWire: Encodable, Equatable {
+    public var id: String
+    public var op: String
+    public var routine: String?
+    public var params: [String: String]?
+    public var confirm: Bool?
+    public var nonce: String?
+    public var proof: String?
+    public init(id: String = UUID().uuidString, op: String = "run", routine: String? = nil, params: [String: String]? = nil,
+                confirm: Bool? = nil, nonce: String? = nil, proof: String? = nil) {
+        self.id = id; self.op = op; self.routine = routine; self.params = params; self.confirm = confirm
+        self.nonce = nonce; self.proof = proof
+    }
+    /// What the Face ID proof covers.
+    public var proofAction: String { "routine." + (routine ?? "") }
+}
+
+public enum RoutinesWire {
+    public static func isRoutine(_ raw: UInt8) -> Bool { (0x80...0x87).contains(raw) }
+    public static func request(_ r: RoutineRequestWire) -> Data {
+        Framing.encode(.routineRequest, (try? PowerWire.encoder.encode(r)) ?? Data())
+    }
 }

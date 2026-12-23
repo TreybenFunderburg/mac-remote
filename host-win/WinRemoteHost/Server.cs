@@ -1075,7 +1075,8 @@ sealed class Session : Power.IPowerClient, Files.IFilesClient
                         or MessageType.Key or MessageType.Text:
                         if (_server is null || !_server.RouteSecureInput(this, type, payload)) _input.Handle(type, payload);
                         break;
-                    case MessageType.ActionRequest or MessageType.ActionInput or MessageType.StatusSubscribe:
+                    case MessageType.ActionRequest or MessageType.ActionInput or MessageType.StatusSubscribe
+                        or MessageType.RoutineRequest:
                         _server?.Power?.Handle(this, type, payload);
                         break;
                     case MessageType.SecureAttention:

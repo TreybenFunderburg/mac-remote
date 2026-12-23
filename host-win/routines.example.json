@@ -1,0 +1,37 @@
+{
+  "$comment": "Copy to %LOCALAPPDATA%\\WinRemoteHost\\routines.json and edit. Step types are an allow-list (host-win/WinRemoteHost/Power/Routines.cs, StepTypes.All); the phone can only pick a routine and fill its params. The host re-reads this file when it changes.",
+  "version": 1,
+  "routines": [
+    { "id": "away", "label": "Away mode", "symbol": "figure.walk.departure", "risk": "medium",
+      "summary": "Game mode off, checks disks, sessions, Tailscale and account room, then locks the PC.",
+      "steps": [
+        { "type": "wsl.mode", "label": "Game mode off", "args": { "mode": "night" } },
+        { "type": "check.disks" },
+        { "type": "check.sessions" },
+        { "type": "check.tailscale" },
+        { "type": "check.accounts" },
+        { "type": "pc.lock" }
+      ] },
+    { "id": "game", "label": "Game mode", "symbol": "gamecontroller", "risk": "low",
+      "summary": "Holds Claude sessions to about 14 GB so games get the memory.",
+      "steps": [ { "type": "wsl.mode", "label": "Game mode on", "args": { "mode": "game" } } ] },
+    { "id": "morning", "label": "Morning check", "symbol": "sun.horizon", "risk": "low",
+      "summary": "Read-only: sessions and who is waiting, account usage and disk space.",
+      "steps": [
+        { "type": "report.sessions" },
+        { "type": "report.accounts" },
+        { "type": "report.disks" },
+        { "type": "file.tail", "label": "Handoff notes", "args": { "path": "~/notes/handoff.md", "lines": 15 } }
+      ] },
+    { "id": "restart-session", "label": "Restart stuck session", "symbol": "arrow.clockwise.circle", "risk": "high",
+      "summary": "Restarts one session with its conversation (--resume) and Remote Control.",
+      "params": [ { "name": "session", "type": "sessionRef", "label": "Session" } ],
+      "steps": [ { "type": "session.restart", "args": { "session": "$session" } } ] },
+    { "id": "cleanup", "label": "Clean up", "symbol": "externaldrive.badge.checkmark", "risk": "low",
+      "summary": "Runs the storage check and reports what takes room. Never deletes anything.",
+      "steps": [ { "type": "storage.check" }, { "type": "report.disks" }, { "type": "storage.report" } ] },
+    { "id": "wake", "label": "Wake screen", "symbol": "sun.max", "risk": "low",
+      "summary": "Nudges the pointer so the PC's screen comes on.",
+      "steps": [ { "type": "display.wake" } ] }
+  ]
+}

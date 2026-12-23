@@ -18,7 +18,7 @@ interface IPowerClient
 /// The gatekeeper (plan 3.1, 3.2): loads the catalog, checks every
 /// parameter, asks for confirmation, checks the Face ID proof, writes the
 /// audit log, and runs the action itself or through the WSL helper.
-sealed class PowerTools : IDisposable
+sealed partial class PowerTools : IDisposable
 {
     public sealed record Options(bool DryActions, string AuditDir);
 
@@ -100,11 +100,13 @@ sealed class PowerTools : IDisposable
             apps = _cfg.Apps.Select(a => new { id = a.Id, label = a.Label }),
         };
         c.Send(MessageType.ActionCatalog, JsonSerializer.SerializeToUtf8Bytes(catalog, Wire));
+        AttachRoutines(c);
     }
 
     public void Detach(IPowerClient c)
     {
         lock (_lock) _subs.Remove(c);
+        DetachRoutines(c);
     }
 
     public void Handle(IPowerClient c, MessageType type, byte[] payload)
@@ -118,6 +120,7 @@ sealed class PowerTools : IDisposable
                 case MessageType.ActionRequest: OnRequest(c, payload); break;
                 case MessageType.StatusSubscribe: OnSubscribe(c, payload); break;
                 case MessageType.ActionInput: break;   // no interactive actions yet (sign-in comes with accounts)
+                case MessageType.RoutineRequest: OnRoutineRequest(c, payload); break;
             }
         }
         catch (Exception e) { _log($"{c.Who}: {type} refused: {e.GetType().Name}: {e.Message}"); }

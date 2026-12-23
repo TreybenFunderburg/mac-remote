@@ -121,6 +121,15 @@ public enum MessageType : byte
     FilesData = 0x7D,
     /// {up, have} after each stored upload chunk; {id, op:"search", items[]} while a search runs.
     FilesProgress = 0x7E,
+    // Routines (0x80-0x87): client -> host 0x80-0x83, host -> client 0x84-0x87.
+    // UTF-8 JSON; shapes in WinRemoteHost/Power/Routines.cs.
+    /// {"id","op":"run"|"cancel"|"catalog","routine"?,"params"?,("confirm":true | "nonce","proof")}.
+    /// High-risk routines answer needsConfirm first; the proof's action is "routine.<id>".
+    RoutineRequest = 0x80,
+    /// {"version","routines":[{id,label,summary,symbol,risk,params,steps,available,reason?}],"caps":{...}}
+    RoutineCatalog = 0x84,
+    /// {"id","routine","label","state","nonce"?,"summary"?,"steps":[{id,label,type,state,detail?,lines?}],"startedAt"?,"finishedAt"?}
+    RoutineUpdate = 0x85,
 
     // host -> client
     /// The PC's monitors, sent after helloOK and after every switch:

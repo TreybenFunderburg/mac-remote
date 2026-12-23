@@ -153,6 +153,7 @@ Console.WriteLine("Typing on the secure desktop");
 PowerToolsTests.Run(Check);
 AwayTests.Run(Check);
 FilesTests.Run(Check);
+RoutineTests.Run(Check);
 
 Console.WriteLine("Accounts requests (host is the gatekeeper)");
 {
