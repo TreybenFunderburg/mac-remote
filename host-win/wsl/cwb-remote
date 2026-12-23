@@ -14,6 +14,11 @@ Modes
                  resume, prompt, tmux, slice, args, shellAfter). Base64 keeps
                  free text away from wt.exe's command-line parsing.
   shell <b64>    A plain login shell in the given directory.
+  alert --kind K --title T --body B [--urgent] [--collapse C]
+                 Post an alert to the phone (away-ready): writes one JSON file
+                 into the Windows host's inbox
+                 (%LOCALAPPDATA%\\WinRemoteHost\\alerts\\inbox\\), which the host
+                 reads every 5 s. For other tools (blasts, releases, ...).
 
 Secrets: session records carry a peerToken and sit next to *.key files. This
 helper drops the token, never opens a .key file, and never reads
@@ -23,12 +28,15 @@ helper drops the token, never opens a .key file, and never reads
 import base64
 import fcntl
 import glob
+import hashlib
+import io
 import json
 import os
 import re
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 
 VERSION = 1
@@ -1106,6 +1114,146 @@ def v_mac_check(args):
     return out
 
 
+# ---------------------------------------------------------------- away-ready
+# Contract: host-win/README-away.md. The host sends the Mac watchdog's
+# sync.json (device tokens, APNs key, PC addresses, wake key, settings)
+# through here; it is written to the Mac over ssh and never logged or echoed.
+
+WATCHDOG_FILES = ("cwbr_watchdog.py", "com.cwbremote.watchdog.plist", "install-watchdog.sh", "uninstall-watchdog.sh")
+WATCHDOG_PORT = 7789
+MAX_SYNC = 64 * 1024
+TS_CLI = "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+WRITE_SYNC = ("umask 077; mkdir -p ~/.cwb-remote && chmod 700 ~/.cwb-remote && "
+              "cat > ~/.cwb-remote/sync.json.tmp && mv -f ~/.cwb-remote/sync.json.tmp ~/.cwb-remote/sync.json")
+# One round trip: Tailscale address, watchdog state, this Mac's key expiry,
+# whether the agent is installed and the sha256 of its script.
+MAC_PROBE = (
+    'PATH="$PATH:/sbin:/usr/sbin"; '
+    'echo @@IFC; ifconfig 2>/dev/null | grep "inet 100\\."; '
+    'echo @@STATE; cat ~/.cwb-remote/watchdog-state.json 2>/dev/null; echo; '
+    'echo @@TS; "${CWBR_TS_CLI:-' + TS_CLI + '}" status --json 2>/dev/null | python3 -c \''
+    'import json,sys\n'
+    'try:\n'
+    '    print(json.load(sys.stdin).get("Self", {}).get("KeyExpiry") or "")\n'
+    'except Exception:\n'
+    '    print("")\'; '
+    'echo @@PLIST; test -f ~/Library/LaunchAgents/com.cwbremote.watchdog.plist && echo yes; '
+    'echo @@SHA; shasum -a 256 ~/.cwb-remote/watchdog/cwbr_watchdog.py 2>/dev/null; '
+    'echo @@END'
+)
+INSTALL_WATCHDOG = ("umask 077; rm -rf ~/.cwb-remote/watchdog-src && mkdir -p ~/.cwb-remote/watchdog-src && "
+                    "tar -xf - -C ~/.cwb-remote/watchdog-src && bash ~/.cwb-remote/watchdog-src/install-watchdog.sh")
+
+
+def mac_host():
+    host = CONFIG.get("macHost")
+    if not host:
+        raise Refused("no Mac configured")
+    return host
+
+
+def ssh_mac(host, command, data=None, timeout=30):
+    return subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, command],
+                          input=data, capture_output=True, timeout=timeout)
+
+
+def watchdog_dir():
+    """host-win/mac-watchdog, found next to this helper's real path:
+    <dir>/mac-watchdog or <dir>/../mac-watchdog."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (os.path.join(here, "mac-watchdog"), os.path.join(os.path.dirname(here), "mac-watchdog")):
+        if all(os.path.isfile(os.path.join(d, f)) for f in WATCHDOG_FILES):
+            return d
+    return None
+
+
+def file_sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def parse_mac_probe(text):
+    sections, cur = {}, None
+    for line in text.splitlines():
+        if line.startswith("@@"):
+            cur = line[2:].strip()
+            sections[cur] = []
+        elif cur:
+            sections[cur].append(line)
+    ip = None
+    for line in sections.get("IFC", []):
+        m = re.search(r"inet (100\.(\d+)\.\d+\.\d+)", line)
+        if m and 64 <= int(m.group(2)) <= 127:
+            ip = m.group(1)
+            break
+    state = None
+    raw = "\n".join(sections.get("STATE", [])).strip()
+    if raw:
+        try:
+            st = json.loads(raw)
+            if isinstance(st, dict):
+                # Only the public fields: never the dropped-device hashes.
+                state = {k: st.get(k) for k in ("pc", "since", "lastUp", "lastWakeAt", "checkedAt")}
+        except ValueError:
+            state = None
+    expiry = "".join(sections.get("TS", [])).strip() or None
+    sha = None
+    for line in sections.get("SHA", []):
+        m = re.match(r"^([0-9a-f]{64})\s", line.strip() + " ")
+        if m:
+            sha = m.group(1)
+    return {"ip": ip, "state": state, "keyExpiry": expiry,
+            "installed": "yes" in [x.strip() for x in sections.get("PLIST", [])], "sha": sha,
+            "complete": "END" in sections}
+
+
+def mac_probe(host):
+    r = ssh_mac(host, MAC_PROBE, timeout=30)
+    info = parse_mac_probe(r.stdout.decode("utf-8", "replace"))
+    if r.returncode != 0 and not info["complete"]:
+        raise Refused(f"could not reach the Mac (ssh exit {r.returncode})")
+    return info
+
+
+def watchdog_tar(src):
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in WATCHDOG_FILES:
+            with open(os.path.join(src, name), "rb") as f:
+                data = f.read()
+            ti = tarfile.TarInfo(name)
+            ti.size = len(data)
+            ti.mode = 0o755 if name.endswith((".sh", ".py")) else 0o644
+            ti.mtime = int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
+    return buf.getvalue()
+
+
+def v_away_macsync(args):
+    host = mac_host()
+    sync = args.get("sync")
+    if not isinstance(sync, dict):
+        raise Refused("sync must be an object")
+    data = json.dumps(sync, separators=(",", ":")).encode()
+    if len(data) > MAX_SYNC:
+        raise Refused("sync is too large")
+    r = ssh_mac(host, WRITE_SYNC, data)
+    if r.returncode != 0:
+        raise Refused(f"could not write to the Mac (ssh exit {r.returncode})")
+    info = mac_probe(host)
+    if args.get("install") is True:
+        src = watchdog_dir()
+        if src is None:
+            raise Refused("the mac-watchdog folder is not next to the helper")
+        if not info["installed"] or info["sha"] != file_sha256(os.path.join(src, "cwbr_watchdog.py")):
+            r = ssh_mac(host, INSTALL_WATCHDOG, watchdog_tar(src), timeout=90)
+            if r.returncode != 0:
+                raise Refused(f"installing the Mac watchdog failed (exit {r.returncode})")
+            info = mac_probe(host)
+    return {"ok": True, "watchdog": {"ip": info["ip"], "port": WATCHDOG_PORT, "installed": info["installed"],
+                                     "state": info["state"], "keyExpiry": info["keyExpiry"]}}
+
+
 VERBS = {
     "ping": v_ping,
     "configure": v_configure,
@@ -1123,6 +1271,7 @@ VERBS = {
     "proc.top": v_proc_top,
     "proc.kill": v_proc_kill,
     "mac.check": v_mac_check,
+    "away.macsync": v_away_macsync,
 }
 
 
@@ -1300,9 +1449,107 @@ def shell(b64):
     os.execvpe("bash", ["bash", "-l"], launch_env(None))
 
 
+# ---------------------------------------------------------------- alert (CLI)
+
+ALERT_KINDS = ("work", "account", "disk", "health", "pc")
+COLLAPSE_RE = re.compile(r"^[A-Za-z0-9._-]{1,40}$")
+ALERT_DIR_CACHE = "~/.cache/cwb-remote/alert-dir"
+
+
+def alert_inbox():
+    """The Windows host's alert inbox as a WSL path: $CWB_REMOTE_ALERT_DIR, the
+    cached answer, or %LOCALAPPDATA% asked from cmd.exe (then cached)."""
+    env = os.environ.get("CWB_REMOTE_ALERT_DIR")
+    if env:
+        return env
+    cache = expand(ALERT_DIR_CACHE)
+    try:
+        with open(cache) as f:
+            d = f.read().strip()
+        # .../WinRemoteHost/alerts/inbox: valid while WinRemoteHost exists.
+        if d and os.path.isdir(os.path.dirname(os.path.dirname(d))):
+            return d
+    except OSError:
+        pass
+    try:
+        r = subprocess.run(["cmd.exe", "/c", "echo %LOCALAPPDATA%"], capture_output=True, text=True, timeout=15,
+                           cwd="/mnt/c" if os.path.isdir("/mnt/c") else None)
+        win = r.stdout.strip().splitlines()[-1].strip() if r.stdout.strip() else ""
+        if not win or "%" in win:
+            raise Refused("could not find %LOCALAPPDATA% (set CWB_REMOTE_ALERT_DIR)")
+        lin = subprocess.run(["wslpath", "-u", win], capture_output=True, text=True, timeout=15).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("could not ask Windows for %LOCALAPPDATA% (set CWB_REMOTE_ALERT_DIR)")
+    if not lin.startswith("/"):
+        raise Refused("could not map %LOCALAPPDATA% to a WSL path (set CWB_REMOTE_ALERT_DIR)")
+    d = os.path.join(lin, "WinRemoteHost", "alerts", "inbox")
+    try:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "w") as f:
+            f.write(d + "\n")
+    except OSError:
+        pass
+    return d
+
+
+def plain(text, n, what, allow_empty=False):
+    if not isinstance(text, str) or (not text and not allow_empty):
+        raise Refused(f"{what} is required")
+    if len(text) > n:
+        raise Refused(f"{what} may be at most {n} characters")
+    if any(ord(c) < 32 or ord(c) == 127 for c in text):
+        raise Refused(f"{what} may contain only plain text (no control characters)")
+    return text
+
+
+def post_alert(kind, title, body, urgent=False, collapse=None):
+    if kind not in ALERT_KINDS:
+        raise Refused("kind must be one of " + ", ".join(ALERT_KINDS))
+    msg = {"kind": kind, "title": plain(title, 80, "title"), "body": plain(body, 300, "body"),
+           "urgent": bool(urgent)}
+    if collapse is not None:
+        if not COLLAPSE_RE.match(collapse):
+            raise Refused("collapse may use letters, digits, . _ - (up to 40)")
+        msg["collapse"] = collapse
+    inbox = alert_inbox()
+    os.makedirs(inbox, exist_ok=True)
+    stem = f"{int(time.time() * 1000)}-{os.getpid()}-{os.urandom(4).hex()}"
+    tmp = os.path.join(inbox, "." + stem + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(msg, f, separators=(",", ":"))
+    final = os.path.join(inbox, stem + ".json")
+    os.replace(tmp, final)
+    return final
+
+
+def alert_cli(argv):
+    import argparse
+    ap = argparse.ArgumentParser(prog="cwb-remote alert", description="Post an alert to the phone.")
+    ap.add_argument("--kind", required=True, choices=ALERT_KINDS)
+    ap.add_argument("--title", required=True)
+    ap.add_argument("--body", required=True)
+    ap.add_argument("--urgent", action="store_true")
+    ap.add_argument("--collapse")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit as e:
+        return 64 if e.code else 0
+    try:
+        post_alert(a.kind, a.title, a.body, a.urgent, a.collapse)
+    except Refused as e:
+        print(f"cwb-remote alert: {e}", file=sys.stderr)
+        return 2
+    except OSError as e:
+        print(f"cwb-remote alert: could not write the alert ({type(e).__name__})", file=sys.stderr)
+        return 2
+    return 0
+
+
 def main(argv):
     if len(argv) >= 2 and argv[1] == "serve":
         return serve()
+    if len(argv) >= 2 and argv[1] == "alert":
+        return alert_cli(argv[2:])
     try:
         if len(argv) == 3 and argv[1] == "launch":
             return launch(argv[2])
@@ -1312,7 +1559,7 @@ def main(argv):
         print(f"cwb-remote: {e}", file=sys.stderr)
         time.sleep(10)  # leave the message on screen in the tab
         return 2
-    print("usage: cwb-remote serve | launch <b64> | shell <b64>", file=sys.stderr)
+    print("usage: cwb-remote serve | launch <b64> | shell <b64> | alert --kind K --title T --body B", file=sys.stderr)
     return 64
 
 
