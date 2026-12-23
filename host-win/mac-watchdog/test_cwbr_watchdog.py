@@ -366,6 +366,14 @@ class WakeEndpointTests(unittest.TestCase):
         self.assertEqual(pkt, b"\xff" * 6 + bytes.fromhex("aabbccddeeff") * 16)
         self.assertEqual(len(pkt), 102)
 
+    def test_shared_wake_vector(self):
+        """Same vector as the client (AwayTests.swift) and the host (AwayTests.cs)."""
+        key = bytes.fromhex("cdfedaa65aed62075e114564600d4f0ad5b200dbb62eab1aaa6970d6f4408099")
+        auth = wd.Auth(lambda: key, clock=lambda: 1766500000)
+        req = {"op": "wake", "ts": 1766500000, "nonce": "00112233445566778899aabbccddeeff",
+               "mac": "fceeccfc74d81610f717548dc609674e519d56a33f3da7afa55933830cfd52c6"}
+        self.assertIsNone(auth.check(req, "wake"))
+
     def test_bad_auth(self):
         code, obj = wd.handle_request(self.rig.dog, self.auth, "/v1/wake", self.req("wake", key=b"\x22" * 32))
         self.assertEqual((code, obj), (401, {"error": "bad auth"}))

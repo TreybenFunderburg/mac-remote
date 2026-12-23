@@ -51,6 +51,11 @@ sealed class AwayHub : IDisposable
     // Slow checklist facts (PowerShell, powercfg), refreshed every 10 minutes.
     (AwayOps.PowerState? power, bool? rdpTsOnly, long at) _slow;
 
+    /// The Mac watchdog's key (README-away.md): HKDF-SHA256(pairing key, no
+    /// salt, info "cwb-wake", 32 bytes); never the Face ID confirm key.
+    public static byte[] WakeKey(byte[] pairingKey) =>
+        HKDF.DeriveKey(HashAlgorithmName.SHA256, pairingKey, 32, salt: [], info: Encoding.ASCII.GetBytes("cwb-wake"));
+
     public PushRegistry Devices { get; }
     public AlertCenter Alerts { get; }
     /// Sends to every connected phone (the server sets it).
@@ -65,7 +70,7 @@ sealed class AwayHub : IDisposable
     {
         _cfg = cfg; _opt = opt; _log = log; _helper = helper; _accounts = accounts;
         _now = now ?? (() => DateTimeOffset.UtcNow);
-        _wakeKey = HKDF.DeriveKey(HashAlgorithmName.SHA256, pairingKey, 32, salt: [], info: Encoding.ASCII.GetBytes("cwb-wake"));
+        _wakeKey = WakeKey(pairingKey);
         _settings = AwaySettings.Load(opt.SettingsPath);
         _health = new HealthMonitor(cfg.DiskFloorGiB);
         Devices = new PushRegistry(opt.DevicesPath);

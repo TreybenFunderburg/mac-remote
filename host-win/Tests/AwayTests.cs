@@ -496,6 +496,17 @@ static class AwayTests
             Check("item JSON has fix params", ok["push"].ToJson()["fix"]?["action"]?.GetValue<string>() == "push.test");
         }
 
+#if !AWAY_LINUX
+        Console.WriteLine("Away: wake key (same vector as the client and the watchdog)");
+        {
+            var pk = Enumerable.Range(1, 32).Select(i => (byte)i).ToArray();
+            var wk = AwayHub.WakeKey(pk);
+            Check("wake key vector", Convert.ToHexStringLower(wk) == "cdfedaa65aed62075e114564600d4f0ad5b200dbb62eab1aaa6970d6f4408099", Convert.ToHexStringLower(wk));
+            var mac = HMACSHA256.HashData(wk, Encoding.ASCII.GetBytes("cwb-wake-v1\0wake\01766500000\000112233445566778899aabbccddeeff"));
+            Check("wake request mac vector", Convert.ToHexStringLower(mac) == "fceeccfc74d81610f717548dc609674e519d56a33f3da7afa55933830cfd52c6");
+        }
+#endif
+
         Console.WriteLine("Away: catalog");
         {
             Risk R(string id) => Catalog.Find(id)!.Risk;
