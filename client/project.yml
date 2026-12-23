@@ -71,7 +71,7 @@ targets:
           - _macremote._tcp
         # Scanning the Windows host's pairing QR.
         NSCameraUsageDescription: >-
-          The camera scans the pairing QR code your PC shows.
+          The camera scans the pairing QR code your PC or Mac shows.
         # Lets the app's own UI and haptics run at 120 Hz on ProMotion phones;
         # the stream itself stays at 60 fps or less.
         CADisableMinimumFrameDurationOnPhone: true

@@ -146,6 +146,8 @@ enum ControlCoding {
         "host.restart": "arrow.triangle.2.circlepath", "wu.pause": "pause.circle", "power.fix": "bolt.badge.checkmark",
         "rdp.fix": "rectangle.connected.to.line.below", "update.apply": "arrow.down.app", "push.test": "bell.badge",
         "health.check": "stethoscope",
+        // The Mac host (host-mac/).
+        "mac.lock": "lock", "mac.displaySleep": "moon.zzz", "mac.restart": "arrow.clockwise",
     ]
 
     static let consequences: [String: String] = [
@@ -160,6 +162,7 @@ enum ControlCoding {
         "power.fix": "The PC is set to never sleep on power, hibernation off, Wake-on-LAN on. The network drops for a few seconds.",
         "rdp.fix": "Remote Desktop turns on as a backup, reachable over Tailscale only, with Network Level Authentication.",
         "update.apply": "The new host build installs now. If it doesn't come back within 60 s, the old one returns by itself.",
+        "mac.restart": "The Mac restarts. Every app closes and running jobs stop; this app reconnects after you sign in.",
     ]
 
     static func actions(_ c: PowerCatalog) -> [ActionItem] {

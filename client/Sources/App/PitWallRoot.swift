@@ -76,7 +76,7 @@ final class PitRouter: ObservableObject {
     /// Low-risk actions run at once; others open the confirmation sheet.
     func runAction(_ id: String) {
         guard let store, let action = store.actions.first(where: { $0.id == id }) else {
-            toast = "The PC hasn't listed that action"
+            toast = "The host hasn't listed that action"
             return
         }
         run(action)
@@ -98,6 +98,8 @@ final class PitRouter: ObservableObject {
 struct PitWallRoot: View {
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var store: PitWallStore
+    @EnvironmentObject var switcher: HostSwitcher
+    @Environment(\.hostCaps) private var caps
     @StateObject private var router = PitRouter()
     @StateObject private var screen = ScreenModel()
     let videoLayer: CALayer
@@ -131,6 +133,24 @@ struct PitWallRoot: View {
             }
         }
         .animation(Motion.snap, value: store.banner)
+        // Connecting to another machine: a pill across the top.
+        .overlay(alignment: .top) {
+            if let id = switcher.switchingTo {
+                SwitchingBanner(label: switcher.host(id)?.label ?? "other machine").padding(.top, 8)
+            }
+        }
+        .animation(Motion.std, value: switcher.switchingTo)
+        .onChange(of: switcher.notice) { _, text in
+            guard let text else { return }
+            router.toast = text
+            switcher.notice = nil
+        }
+        // A tab the machine has nothing behind (no accounts on the Mac) is
+        // never left on screen.
+        .onChange(of: caps) { _, c in
+            if !c.shows(router.tab) { router.tab = .wall }
+            screen.mac = !c.isWindows
+        }
         // Sheets sit inside the environment objects so their content gets them.
         .sheet(isPresented: $router.showSettings) { SettingsView() }
         .sheet(item: $router.away) { page in AwayView(initial: page) }
@@ -164,6 +184,7 @@ struct PitWallRoot: View {
             router.store = store
             screen.client = client
             screen.grabber = grabber
+            screen.mac = !caps.isWindows
             store.send(.subscribe(true))
             #if DEBUG
             // After PitWallHost has attached the source (its onAppear runs later).
@@ -215,7 +236,7 @@ struct PitWallRoot: View {
 
     @ViewBuilder
     private var content: some View {
-        switch router.tab {
+        switch caps.shows(router.tab) ? router.tab : .wall {
         case .wall: WallView()
         case .sessions: SessionsView()
         case .screen: ScreenTab(videoLayer: videoLayer, grabber: grabber, contentSize: contentSize)
@@ -234,7 +255,8 @@ struct PitWallRoot: View {
     /// `-pitAway power|trip|alerts` (the Away sheet on that page).
     private func applyDebugTab() {
         let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
-        if let raw = args["pitTab"] as? String, let t = PitTab(rawValue: raw) { router.tab = t }
+        if let raw = args["pitTab"] as? String, let t = PitTab(rawValue: raw), caps.shows(t) { router.tab = t }
+        if args["pitMockHosts"] != nil { switcher.applyMock(active: caps.platform) }
         if let sid = args["pitSession"] as? String { router.sessionPath = [sid] }
         if args["pitKeys"] != nil { screen.keyboardUp = true }
         if args["pitStrip"] != nil { screen.stripOnly = true }
@@ -290,10 +312,11 @@ struct PitWallRoot: View {
 struct PitTabBar: View {
     @EnvironmentObject var router: PitRouter
     @EnvironmentObject var store: PitWallStore
+    @Environment(\.hostCaps) private var caps
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(PitTab.allCases, id: \.self) { tab in
+            ForEach(caps.tabs, id: \.self) { tab in
                 Button {
                     withAnimation(Motion.snap) { router.tab = tab }
                     Haptics.selection()

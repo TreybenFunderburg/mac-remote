@@ -7,6 +7,7 @@ import Combine
 /// puck floats at the bottom. Landscape: the picture sits between two glass
 /// rails, above the home band. Fit / Fill is remembered per orientation.
 struct ScreenTab: View {
+    @Environment(\.hostCaps) private var caps
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var store: PitWallStore
     @EnvironmentObject var router: PitRouter
@@ -66,7 +67,7 @@ struct ScreenTab: View {
                     }
                     .padding(.horizontal, 10).padding(.top, 6)
                     Spacer()
-                    if model.shelfOpen {
+                    if model.shelfOpen && caps.taskbar {
                         TaskbarShelf(grabber: grabber, contentSize: contentSize)
                             .padding(.horizontal, 8)
                             .padding(.bottom, 8)
@@ -98,7 +99,7 @@ struct ScreenTab: View {
                     HStack { Spacer(); if !model.chromeHidden { MiniMap(grabber: grabber) } }
                         .padding(8)
                     Spacer()
-                    if model.shelfOpen && !model.chromeHidden {
+                    if model.shelfOpen && caps.taskbar && !model.chromeHidden {
                         TaskbarShelf(grabber: grabber, contentSize: contentSize).padding(8)
                     }
                     if model.keyboardUp || model.stripOnly { KeyStrip() }
@@ -308,6 +309,7 @@ struct ThumbIsland: View {
 struct KeyStrip: View {
     @EnvironmentObject var model: ScreenModel
     @EnvironmentObject var client: RemoteClient
+    @Environment(\.hostCaps) private var caps
     @State private var page: Int? = 0
     /// Keys row, controls row and padding.
     static let height: CGFloat = 104
@@ -344,7 +346,11 @@ struct KeyStrip: View {
                 }
                 .accessibilityHidden(true)
                 Spacer()
-                rowButton("menubar.dock.rectangle", "Taskbar") { model.shelfOpen.toggle() }
+                if caps.taskbar {
+                    rowButton("menubar.dock.rectangle", "Taskbar") { model.shelfOpen.toggle() }
+                } else {
+                    rowButton("magnifyingglass", "Spotlight") { model.spotlight() }
+                }
                 rowButton("cursorarrow.click.2", "Right click") { model.rightClick() }
             }
             .frame(height: 44)
@@ -400,7 +406,11 @@ struct KeyStrip: View {
 
     @ViewBuilder private var page4: some View {
         ForEach(6..<12) { i in key("F\(i + 1)") { model.press(WinKey.functionKeys[i]) } }
-        key("ctl·alt·del", label: "Control Alt Delete", wide: true) { model.ctrlAltDel(); Haptics.heavy() }
+        if caps.secureAttention {
+            key("ctl·alt·del", label: "Control Alt Delete", wide: true) { model.ctrlAltDel(); Haptics.heavy() }
+        } else {
+            key("mission", label: "Mission Control", wide: true) { model.missionControl() }
+        }
     }
 
     private func key(_ title: String, label: String? = nil, red: Bool = false, wide: Bool = false,
@@ -421,12 +431,13 @@ struct KeyStrip: View {
 /// Tap: one-shot (next key only). Double-tap: locked. Hold: held while down.
 struct ModKey: View {
     @EnvironmentObject var model: ScreenModel
+    @Environment(\.hostCaps) private var caps
     let m: WinModifier
     @State private var holding = false
 
     var body: some View {
         let mode = model.modifiers.mode(m)
-        Text(m.label)
+        Text(caps.label(m))
             .font(.system(size: 14, weight: .semibold, design: .rounded))
             .foregroundStyle(mode == .off ? Pit.ink : Pit.onRed)
             .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
@@ -453,7 +464,7 @@ struct ModKey: View {
                 Haptics.rigid()
             })
             .accessibilityElement()
-            .accessibilityLabel(m.spoken)
+            .accessibilityLabel(caps.spoken(m))
             .accessibilityValue(model.modifiers.spokenState(m))
             .accessibilityAddTraits(.isButton)
             .accessibilityAction { model.tapModifier(m) }
@@ -834,6 +845,7 @@ struct TraySheet: View {
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var model: ScreenModel
     @EnvironmentObject var router: PitRouter
+    @Environment(\.hostCaps) private var caps
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -842,14 +854,23 @@ struct TraySheet: View {
                 SectionHeader(title: "Keys")
                 HStack(spacing: 10) {
                     trayTile("keyboard", model.stripOnly ? "Hide key strip" : "Key strip") { model.stripOnly.toggle(); dismiss() }
-                    trayTile("menubar.dock.rectangle", "Taskbar") { model.shelfOpen = true; dismiss() }
-                    trayTile("lock.shield", "Ctrl+Alt+Del") { model.ctrlAltDel(); dismiss() }
+                    if caps.isWindows {
+                        trayTile("menubar.dock.rectangle", "Taskbar") { model.shelfOpen = true; dismiss() }
+                        trayTile("lock.shield", "Ctrl+Alt+Del") { model.ctrlAltDel(); dismiss() }
+                    } else {
+                        trayTile("magnifyingglass", "Spotlight") { model.spotlight(); dismiss() }
+                        trayTile("rectangle.3.group", "Mission Control") { model.missionControl(); dismiss() }
+                    }
                 }
                 SectionHeader(title: "Go to")
                 HStack(spacing: 10) {
                     trayTile("square.grid.2x2", "Wall") { dismiss(); router.tab = .wall }
-                    trayTile("square.stack.3d.up", "Sessions") { dismiss(); router.tab = .sessions }
-                    trayTile("bolt", "Actions") { dismiss(); router.tab = .actions }
+                    if caps.shows(.sessions) {
+                        trayTile("square.stack.3d.up", "Sessions") { dismiss(); router.tab = .sessions }
+                    }
+                    if caps.shows(.actions) {
+                        trayTile("bolt", "Actions") { dismiss(); router.tab = .actions }
+                    }
                 }
                 SectionHeader(title: "Display")
                 VStack(spacing: 10) {
@@ -867,6 +888,7 @@ struct TraySheet: View {
                     PitSegmented(options: InputMode.allCases.map { ($0, $0.title) }, selection: $model.inputMode)
                     PitSegmented(options: [(Viewport.Fit.fill, "Fill height"), (Viewport.Fit.fit, "Fit whole screen")],
                                  selection: $model.fit)
+                    if caps.upright {
                     Toggle(isOn: $model.upright) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Upright").font(.pitTitle).foregroundStyle(Pit.ink)
@@ -876,6 +898,7 @@ struct TraySheet: View {
                     }
                     .tint(Pit.red)
                     .padding(14).pitCard()
+                    }
                 }
                 SectionHeader(title: "Status")
                 HStack(spacing: 16) {

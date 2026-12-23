@@ -4,14 +4,25 @@ import Security
 
 @main
 struct MacRemoteApp: App {
-    @StateObject private var client = RemoteClient()
+    @StateObject private var client: RemoteClient
     /// Notification delegate before launch ends, and the APNs token.
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    /// Saved machines and switching between them; shares the one client.
+    @StateObject private var switcher: HostSwitcher
+
+    init() {
+        let c = RemoteClient()
+        _client = StateObject(wrappedValue: c)
+        let s = HostSwitcher(client: c)
+        s.reload()
+        _switcher = StateObject(wrappedValue: s)
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(client)
+                .environmentObject(switcher)
                 .preferredColorScheme(.dark)
                 .persistentSystemOverlays(.hidden)
         }
@@ -20,13 +31,17 @@ struct MacRemoteApp: App {
 
 struct RootView: View {
     @EnvironmentObject var client: RemoteClient
+    @EnvironmentObject var switcher: HostSwitcher
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         Group {
             #if DEBUG
             if Self.mockPitWall {
                 // `-pitwallMock YES`: the Pit Wall tabs on made-up data, no PC.
-                PitWallHost(mock: true)
+                // `-pitMockOS macos` makes it a Mac; `-pitMockHosts YES` adds a
+                // saved PC and Mac to the switcher.
+                PitWallHost(mock: true, serial: 0)
             } else {
                 live
             }
@@ -34,15 +49,34 @@ struct RootView: View {
             live
             #endif
         }
+        .onChange(of: client.status) { _, status in
+            switcher.connectionChanged(status, favoriteID: client.favoriteID, info: client.hostInfo)
+        }
+        // Other machines are watched only while the app is on screen.
+        .onChange(of: phase) { _, p in
+            if p == .active, client.status.showsRemote { switcher.startPeeking() }
+            if p == .background { switcher.stopPeeking() }
+        }
     }
 
-    /// A Windows host gets the Pit Wall; a Mac host keeps the original view.
+    /// Protocol v2 hosts (the PC, and the Mac host in host-mac/) get the Pit
+    /// Wall; the original Mac host keeps the original view. While switching
+    /// machines the Pit Wall stays up with a banner.
     @ViewBuilder private var live: some View {
-        if client.status.showsRemote {
-            if client.isWindowsHost { PitWallHost(mock: false) } else { RemoteView() }
+        if client.status.showsRemote || switcher.switchingTo != nil {
+            if caps.usesPitWall {
+                // A new Pit Wall (store, subscriptions) for each machine.
+                PitWallHost(mock: false, serial: switcher.serial).id(switcher.serial)
+            } else {
+                RemoteView()
+            }
         } else {
             ConnectView()
         }
+    }
+
+    private var caps: HostCapabilities {
+        client.hostInfo != nil ? client.capabilities : (switcher.activeCaps ?? HostCapabilities(nil))
     }
 
     #if DEBUG
@@ -77,11 +111,11 @@ struct ConnectView: View {
                     ForEach(favorites) { fav in
                         Button { connect(fav) } label: {
                             HStack(spacing: 12) {
-                                Image(systemName: fav.kind == .windowsV2 ? "pc" : "desktopcomputer")
+                                Image(systemName: fav.kind == .windowsV2 ? fav.platform.symbol : "desktopcomputer")
                                     .frame(width: 28)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(fav.name).foregroundStyle(.primary)
-                                    Text(fav.kind == .windowsV2 ? "Windows PC" : "Mac")
+                                    Text(fav.kind == .windowsV2 ? (fav.platform == .mac ? "Mac" : "Windows PC") : "Mac (original host)")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                             }
@@ -232,7 +266,7 @@ struct ConnectView: View {
         WindowsPairingStore.save(text)
         UserDefaults.standard.set(typed, forKey: "lastWindowsHost")
         let id = FavoritesStore.upsert(name: link.host, host: host, port: link.port,
-                                       kind: .windowsV2, secret: text)
+                                       kind: .windowsV2, secret: text, os: link.os)
         favorites = FavoritesStore.load()
         client.connect(toHost: host, link: link)
         client.favoriteID = id

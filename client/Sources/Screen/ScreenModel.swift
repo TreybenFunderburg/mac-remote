@@ -169,12 +169,24 @@ final class ScreenModel: ObservableObject {
         client?.sendSecureAttention()
     }
 
+    /// Mac host: Command-Space and Control-Up (Mac keycodes, Mac bits).
+    func spotlight() { client?.sendKey(keyCode: KeyMap.space, modifiers: 1) }
+    func missionControl() { client?.sendKey(keyCode: KeyMap.up, modifiers: 8) }
     func taskView() { client?.sendKey(keyCode: WinKey.tab, modifiers: WinKey.winBit) }
-    func showDesktop() { client?.sendKey(keyCode: WinKey.d, modifiers: WinKey.winBit) }
+    /// The machine on screen is a Mac: gestures use its shortcuts.
+    var mac = false
+    func showDesktop() {
+        if mac { missionControl(); return }
+        client?.sendKey(keyCode: WinKey.d, modifiers: WinKey.winBit)
+    }
     func start() { client?.sendKey(keyCode: WinKey.windows, modifiers: 0) }
     /// Win+B focuses the taskbar's notification area.
     func trayIcons() { client?.sendKey(keyCode: 11, modifiers: WinKey.winBit) }
     func switchDesktop(next: Bool) {
+        if mac {   // Control-arrow moves between Spaces.
+            client?.sendKey(keyCode: next ? KeyMap.right : KeyMap.left, modifiers: 8)
+            return
+        }
         client?.sendKey(keyCode: next ? WinKey.right : WinKey.left, modifiers: WinKey.winBit | WinKey.ctrlBit)
     }
 }

@@ -16,6 +16,9 @@ struct PairingLink: Equatable {
     var port: UInt16
     var key: Data
     var pin: Data
+    /// Which machine wrote the link: "mac" for the Mac host (host-mac/), nil
+    /// for the Windows host, whose links have no `os`.
+    var os: String?
 
     init?(_ text: String) {
         guard let c = URLComponents(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -29,6 +32,7 @@ struct PairingLink: Equatable {
         self.port = UInt16(c.port ?? Int(defaultPort))
         self.key = key
         self.pin = pin
+        self.os = c.queryItems?.first(where: { $0.name == "os" })?.value
     }
 
     /// The hello payload answering an authChallenge. `caps`: hello's u32

@@ -6,6 +6,7 @@ struct WallView: View {
     @EnvironmentObject var store: PitWallStore
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var router: PitRouter
+    @EnvironmentObject var switcher: HostSwitcher
     @State private var appeared = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -17,6 +18,11 @@ struct WallView: View {
                     .stagger(0, appeared)
                 if !store.isAvailable {
                     PanelUnavailable()
+                }
+                // Every saved machine, with its own status, once there are two.
+                if switcher.hosts.count > 1 {
+                    MachinesStrip()
+                        .stagger(1, appeared)
                 }
                 AccountsStrip()
                     .stagger(1, appeared)
@@ -70,6 +76,8 @@ struct WallHeader: View {
     @EnvironmentObject var store: PitWallStore
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var router: PitRouter
+    @EnvironmentObject var switcher: HostSwitcher
+    @Environment(\.hostCaps) private var caps
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -80,6 +88,7 @@ struct WallHeader: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     connectionChip
+                    if switcher.hosts.count > 1 { HostSwitcherPill() }
                     Spacer()
                     Button { router.showSettings = true } label: {
                         Image(systemName: "gearshape").font(.title3).foregroundStyle(Pit.ink2)
@@ -87,7 +96,7 @@ struct WallHeader: View {
                     }
                     .accessibilityLabel("Settings")
                 }
-                Text(store.pc?.name ?? client.hostInfo?.hostName ?? "PC")
+                Text(store.pc?.name ?? client.hostInfo?.hostName ?? caps.noun)
                     .font(.pitDisplayXL).foregroundStyle(Pit.ink)
                     .lineLimit(2).minimumScaleFactor(0.85)
                     .padding(.trailing, 110)
@@ -121,7 +130,7 @@ struct WallHeader: View {
     }
 
     private var stateLine: String {
-        guard let pc = store.pc else { return "Waiting for the PC's status" }
+        guard let pc = store.pc else { return "Waiting for the \(caps.noun)'s status" }
         var parts: [String] = []
         switch pc.desktop {
         case "locked": parts.append("Locked")

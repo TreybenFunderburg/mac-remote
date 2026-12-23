@@ -5,16 +5,23 @@ import AVFoundation
 /// channel (Windows host), or the DEBUG mock for previews and screenshots.
 struct PitWallHost: View {
     @EnvironmentObject var client: RemoteClient
+    @EnvironmentObject var switcher: HostSwitcher
     @StateObject private var store = PitWallStore()
     let mock: Bool
+    /// The switcher's connection serial this Pit Wall was made for.
+    let serial: Int
     @State private var source: PitWallSource?
     @ObservedObject private var push = PushRegistrar.shared
 
     var body: some View {
         PitWallRoot(videoLayer: videoLayer, grabber: grabber, contentSize: contentSize)
             .environmentObject(store)
+            .environment(\.hostCaps, caps)
             .onAppear(perform: attach)
-            .onDisappear { store.send(.subscribe(false)) }
+            .onAppear { if !mock { switcher.startPeeking() } }
+            // After a switch the connection belongs to another machine: an
+            // unsubscribe from this (old) Pit Wall would reach the new one.
+            .onDisappear { if mock || switcher.serial == serial { store.send(.subscribe(false)) } }
             // The host forgets the subscription with the connection: ask
             // again after every reconnect.
             .onChange(of: client.status) { _, status in
@@ -68,6 +75,26 @@ struct PitWallHost: View {
         guard !mock, let token = push.token else { return }
         store.registerPush(PushRegistrar.registration(token: token))
     }
+
+    /// What the machine on screen can do (tabs, Windows-only tools).
+    private var caps: HostCapabilities {
+        #if DEBUG
+        if mock { return Self.mockCaps }
+        #endif
+        if client.hostInfo != nil { return client.capabilities }
+        return switcher.activeCaps ?? HostCapabilities(nil)
+    }
+
+    #if DEBUG
+    /// `-pitMockOS macos`: the mock behaves like the Mac host.
+    static var mockCaps: HostCapabilities {
+        let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        if HostPlatform(os: args["pitMockOS"] as? String) == .mac {
+            return HostCapabilities(platform: .mac, features: ["actions", "status", "sessions"])
+        }
+        return HostCapabilities(nil)
+    }
+    #endif
 
     private var videoLayer: CALayer {
         #if DEBUG

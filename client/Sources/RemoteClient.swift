@@ -70,8 +70,24 @@ final class RemoteClient: ObservableObject {
     /// 4 capture lost, 5 displays changed. nil until the host reports one.
     @Published var hostStatus: UInt8?
 
-    /// Power-tools and accounts messages and away-ready messages (0x40-0x8F) for LiveControlSource.
-    var onControlMessage: ((UInt8, Data) -> Void)?
+    /// Power-tools, accounts and away-ready messages (0x40-0x8F) for LiveControlSource.
+    /// Until one is set for this session they wait in `controlBacklog`: the
+    /// host sends its catalog right after helloOK, before the Pit Wall for a
+    /// new host exists. Setting it replays them on the next main-loop turn,
+    /// after the store has attached the source.
+    var onControlMessage: ((UInt8, Data) -> Void)? {
+        didSet {
+            guard onControlMessage != nil, !controlBacklog.isEmpty else { return }
+            let gen = generation
+            DispatchQueue.main.async { [weak self] in
+                guard let self, gen == self.generation, let deliver = self.onControlMessage else { return }
+                let queued = self.controlBacklog
+                self.controlBacklog.removeAll()
+                for (raw, payload) in queued { deliver(raw, payload) }
+            }
+        }
+    }
+    private var controlBacklog: [(UInt8, Data)] = []
     /// The streamed monitor's taskbar and DPI scale (Windows host, 0x54).
     @Published var displayInfo: DisplayInfoWire?
 
@@ -174,6 +190,9 @@ final class RemoteClient: ObservableObject {
     /// User-initiated connect: a fresh session (reconnects reuse the target).
     func connect(to endpoint: NWEndpoint, profile: ConnectionProfile, fallback: NWEndpoint? = nil) {
         disconnect()
+        // Another host's Pit Wall must not get this one's messages: they
+        // queue until the new one attaches.
+        onControlMessage = nil
         status = .connecting
         self.profile = profile
         if case .windowsV2(let link) = profile {
@@ -376,7 +395,7 @@ final class RemoteClient: ObservableObject {
     }
 
     func sendQualityCeiling() {
-        guard isWindowsHost, status == .connected else { return }
+        guard (hostInfo?.protocolVersion ?? 1) >= 2, status == .connected else { return }
         let c = qualityCeiling()
         send(.setQuality2, Data.from(u32: c.bps) + Data([c.fps]) + Data.from(u16: c.width) + Data([1]))
     }
@@ -446,6 +465,7 @@ final class RemoteClient: ObservableObject {
         currentDisplay = 0
         displayInfo = nil
         hostStatus = nil
+        controlBacklog.removeAll()
         favoriteID = nil
         UIApplication.shared.isIdleTimerDisabled = false
         status = .idle
@@ -467,7 +487,11 @@ final class RemoteClient: ObservableObject {
                         if raw == MessageType.displayInfo.rawValue {
                             self.displayInfo = PowerWire.decode(DisplayInfoWire.self, payload)
                         } else if ControlWireID.isControl(raw) {
-                            self.onControlMessage?(raw, payload)
+                            if let deliver = self.onControlMessage, self.controlBacklog.isEmpty {
+                                deliver(raw, payload)
+                            } else if self.controlBacklog.count < 64 {
+                                self.controlBacklog.append((raw, payload))
+                            }
                         } else if let type = MessageType(rawValue: raw) {
                             self.handle(type, payload)
                         }
@@ -502,6 +526,7 @@ final class RemoteClient: ObservableObject {
             send(.hello, hello)
         case .helloOK:
             hostInfo = try? JSONDecoder().decode(HostInfo.self, from: payload)
+            if let id = favoriteID { FavoritesStore.setOS(hostInfo?.os, for: id) }
             if case .windowsV2 = profile, status != .connected {
                 markConnected()
             }
@@ -545,13 +570,19 @@ final class RemoteClient: ObservableObject {
             case "screen-recording-denied":
                 status = .failed("The Mac needs Screen Recording permission granted to MacRemote Host.")
             case "auth-failed":
-                status = .failed("The PC rejected the pairing key. Pair again with a new link.")
+                status = .failed("The \(linkNoun) rejected the pairing key. Pair again with a new link.")
             default:
                 status = .failed(reason)
             }
         default:
             break
         }
+    }
+
+    /// "PC" or "Mac", from the pairing link, before helloOK says.
+    private var linkNoun: String {
+        guard case .windowsV2(let link) = profile else { return "Mac" }
+        return (HostPlatform(os: link.os) ?? .windows).noun
     }
 
     private func startFPSCounter() {
