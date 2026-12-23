@@ -712,8 +712,11 @@ public enum PowerWire {
         try? JSONDecoder().decode(T.self, from: payload)
     }
     /// The message types this group uses (power tools, accounts, displayInfo,
-    /// and the wave-3 ranges 0x70-0x8F).
-    public static func isControl(_ raw: UInt8) -> Bool { (0x40...0x8F).contains(raw) }
+    /// and the wave-3 ranges 0x70-0x8F). Files (0x78-0x7F) are not among
+    /// them: they run on their own transfer connection, never the Pit Wall's.
+    public static func isControl(_ raw: UInt8) -> Bool {
+        (0x40...0x8F).contains(raw) && !(0x78...0x7F).contains(raw)
+    }
 }
 
 // MARK: - Accounts (0x60-0x6F)
