@@ -48,6 +48,9 @@ sealed class Server
     /// The Accounts page's WSL helper (--accounts-helper), or null.
     public AccountsBridge? Accounts { get; init; }
 
+    /// Away-ready (push alerts, health, before-trip; README-away.md), or null.
+    public WinRemote.Away.AwayHub? Away { get; init; }
+
     // While the input desktop is a secure one, video and input go through the
     // helper instead of our own capture and SendInput (Windows lets neither a
     // user process see nor touch that desktop).
@@ -271,6 +274,31 @@ sealed class Server
         acc.Start();
     }
 
+    void WireAway()
+    {
+        var away = Away;
+        if (away is null) return;
+        away.Broadcast = (type, payload) =>
+        {
+            List<Session> targets;
+            lock (_gate)
+            {
+                targets = _controls.Where(c => c.Ready).ToList();
+                if (_active is { Ready: true } a) targets.Add(a);
+            }
+            foreach (var t in targets) t.Enqueue(type, payload);
+        };
+    }
+
+    /// Away messages (0x70-0x72) from an authenticated session.
+    internal void OnAway(Session s, MessageType type, byte[] payload)
+    {
+        bool known;
+        lock (_gate) known = ReferenceEquals(_active, s) || _controls.Contains(s);
+        if (!known || !s.Ready) return;
+        Away?.Handle(s, type, payload);
+    }
+
     /// Accounts messages from an authenticated session (0x60-0x62): the video
     /// session or a control channel.
     internal void OnAccounts(Session s, MessageType type, byte[] payload)
@@ -296,6 +324,7 @@ sealed class Server
         WireSecure();
         if (Power is not null) Power.WindowFocused = FollowWindow;
         WireAccounts();
+        WireAway();
         var addrs = new List<IPAddress> { IPAddress.Loopback };
         if (!_opt.LoopbackOnly)
         {
@@ -777,6 +806,7 @@ sealed class Server
     void Deactivate(Session s)
     {
         Power?.Detach(s);
+        Away?.Detach(s);
         lock (_gate)
         {
             if (s.IsControl)
@@ -1086,6 +1116,9 @@ sealed class Session : Power.IPowerClient
                         break;
                     case MessageType.AccountsSubscribe or MessageType.AccountsRequest or MessageType.AccountsSignInInput:
                         _server?.OnAccounts(this, type, payload);
+                        break;
+                    case MessageType.PushRegister or MessageType.AwaySubscribe or MessageType.AwaySettings:
+                        _server?.OnAway(this, type, payload);
                         break;
                     // Unknown types are ignored.
                 }

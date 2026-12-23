@@ -45,7 +45,9 @@ static class Catalog
         new("claude.answer", "Answer", "sessions", Risk.Low,
             [Session, new("statusAt", "int", true, Min: 0, Max: long.MaxValue),
              new("choice", "enum", true, Options: ["yes", "always", "no", "option", "text"]),
-             new("option", "int", false, Min: 1, Max: 9), new("text", "text", false, 2000, Secret: true)], "wsl"),
+             new("option", "int", false, Min: 1, Max: 9), new("text", "text", false, 2000, Secret: true),
+             // "push": a lock-screen Yes/No (README-away.md); the host re-checks the prompt is low-risk.
+             new("via", "enum", false, Options: ["push"])], "wsl"),
         new("claude.send", "Send to session", "sessions", Risk.Low,
             [Session, new("text", "text", true, 4000, Secret: true), new("enter", "bool", false)], "wsl"),
         new("claude.tail", "Last lines", "sessions", Risk.Low, [Session, new("n", "int", false, Min: 1, Max: 40)], "wsl"),
@@ -68,6 +70,14 @@ static class Catalog
         new("pc.signout", "Sign out", "power", Risk.High, []),
         new("pc.restart", "Restart PC", "power", Risk.High, []),
         new("pc.shutdown", "Shut down PC", "power", Risk.High, [new("word", "enum", true, Options: ["shutdown"])]),
+        new("host.restart", "Restart host", "power", Risk.High, []),
+        // Away-ready (README-away.md): fixes on the before-trip page, run by the secure service.
+        new("wu.pause", "Pause Windows Update", "away", Risk.Medium, [new("days", "int", true, Min: 1, Max: AwayOps.MaxPauseDays)]),
+        new("power.fix", "Fix power settings", "away", Risk.Medium, []),
+        new("rdp.fix", "Remote Desktop (Tailscale only)", "away", Risk.High, []),
+        new("update.apply", "Apply host update", "away", Risk.High, []),
+        new("push.test", "Send a test push", "away", Risk.Low, []),
+        new("health.check", "Check health now", "away", Risk.Low, []),
         new("mac.check", "Check Mac", "status", Risk.Low, [], "wsl"),
         new("audit.tail", "Recent actions", "status", Risk.Low, [new("n", "int", false, Min: 1, Max: 200)]),
     ];

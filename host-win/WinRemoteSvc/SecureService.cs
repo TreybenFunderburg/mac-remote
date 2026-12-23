@@ -60,8 +60,58 @@ sealed class SecureService : ServiceBase
         Log($"service started, pid {Environment.ProcessId}; helper {_helperExe}");
         LogSasPolicy();
         _ = Task.Run(() => ControlPipeLoop(_cts.Token));
+        StartAway();
         Ensure("service start");
         _watchdog = new System.Threading.Timer(_ => Ensure(null), null, 5000, 5000);
+    }
+
+    // MARK: away-ready (README-away.md): ops pipe and self-update
+
+    Updater? _updater;
+    System.Threading.Timer? _updateTimer;
+    int _updating;
+
+    void StartAway()
+    {
+        var paths = UpdateHooks.LoadPaths(Log);
+        int port = UpdateHooks.Port(Log);
+        if (paths is not null)
+        {
+            _updater = new Updater(paths, new Updater.Hooks(
+                StopHost: () => UpdateHooks.StopHost(paths.AppDir, Log),
+                StartHost: () => UpdateHooks.StartHost(Log),
+                HostAccepts: () => UpdateHooks.HostAccepts(port),
+                RestartHelper: () => { lock (_lock) StopHelper("update"); Ensure("update"); },
+                AsUser: UpdateHooks.AsConsoleUser,
+                Now: () => DateTime.UtcNow,
+                Delay: t => Task.Delay(t)), Log);
+            // Check the staging folder every 30 s.
+            _updateTimer = new System.Threading.Timer(_ => _ = PollUpdate(), null, 30_000, 30_000);
+            Log($"updates: watching {paths.Staging}");
+        }
+        var ops = new OpsPipe(_updater, Log) { ServiceReplaced = RestartSelf };
+        _ = Task.Run(() => ops.RunAsync(_cts.Token));
+    }
+
+    async Task PollUpdate()
+    {
+        if (_updater is null || Interlocked.Exchange(ref _updating, 1) == 1) return;
+        try
+        {
+            var r = await _updater.CheckAndApply(explicitRequest: false);
+            if (r is { ServiceChanged: true, State: "applied" }) RestartSelf();
+        }
+        catch (Exception e) { Log($"updates: {e.Message}"); }
+        finally { Interlocked.Exchange(ref _updating, 0); }
+    }
+
+    /// The update replaced this service's exe (the running one was renamed to
+    /// .old): exit with an error so the service manager starts the new one
+    /// (install.ps1 sets restart-on-failure).
+    void RestartSelf()
+    {
+        Log("updates: restarting the service to run its new build");
+        _ = Task.Run(async () => { await Task.Delay(3000); Environment.Exit(1); });
     }
 
     protected override void OnSessionChange(SessionChangeDescription d)

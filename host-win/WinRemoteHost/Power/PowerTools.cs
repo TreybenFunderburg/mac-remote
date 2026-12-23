@@ -47,6 +47,11 @@ sealed class PowerTools : IDisposable
     readonly HashSet<string> _resuming = new();
     readonly CancellationTokenSource _cts = new();
 
+    /// Away-ready (push, health, checklist fixes); null = not set up.
+    public WinRemote.Away.AwayHub? Away { get; set; }
+    public WslHelper? WslHelperOrNull => _helper;
+    public PowerConfig Config => _cfg;
+
     /// Called with the window a focused session lives in, so the video can follow it.
     public Action<IntPtr>? WindowFocused { get; set; }
 
@@ -308,6 +313,9 @@ sealed class PowerTools : IDisposable
         "pc.signout" => "Sign out of Windows: the host, every terminal, WSL and every session end.",
         "pc.restart" => "Restart the PC: this app is gone until someone signs in again.",
         "pc.shutdown" => "Shut down the PC: there is no way to turn it back on from the phone.",
+        "host.restart" => "Restart the remote host: the app disconnects for a few seconds and reconnects.",
+        "rdp.fix" => "Turn on Windows Remote Desktop, reachable from Tailscale addresses only, with Network Level Authentication.",
+        "update.apply" => "Install the staged host build now. If it doesn't come back within 60 s, the old one is put back.",
         _ => def.Label,
     };
 
@@ -436,6 +444,14 @@ sealed class PowerTools : IDisposable
             case "pc.restart": return Shutdown(dry, "/r", "/t", "5");
             case "pc.shutdown": return Shutdown(dry, "/s", "/t", "5");
             case "audit.tail": return new { entries = _audit.Tail((int)(x.Int("n") ?? 20)) };
+            case "host.restart":
+                if (dry) return DryRun("host exit 75 (the tray starts it again)");
+                _log("host.restart: exiting in 1.5 s; the tray starts the host again");
+                _ = Task.Run(async () => { await Task.Delay(1500); Environment.Exit(75); });
+                return new { restarting = true };
+            case "push.test" or "health.check" or "wu.pause" or "power.fix" or "rdp.fix" or "update.apply":
+                if (Away is null) throw new InvalidOperationException("away-ready is not set up on this host");
+                return await Away.Execute(def.Id, x.Int, dry);
         }
         throw new InvalidOperationException("action not implemented");
     }
@@ -615,6 +631,17 @@ sealed class PowerTools : IDisposable
 
     async Task<object?> Answer(Ctx x)
     {
+        if (x.Str("via") == "push")
+        {
+            // A lock-screen Yes/No: read the session fresh and allow only a
+            // plain low-risk yes/no on the same prompt (README-away.md).
+            await RefreshSessions();
+            var fresh = await ResolveSession(x.Str("session")!);
+            if (WinRemote.Away.ClaudePrompts.StatusAt(fresh) != x.Int("statusAt"))
+                throw new InvalidOperationException("that prompt changed since the notification; open the app");
+            if (WinRemote.Away.ClaudePrompts.PushAnswerAllowed(fresh, x.Str("choice")!) is { } why)
+                throw new InvalidOperationException(why);
+        }
         var s = await ResolveSession(x.Str("session")!);
         long pid = s.GetProperty("pid").GetInt64();
         string procStart = s.GetProperty("procStart").GetString()!;

@@ -37,6 +37,9 @@
 //   --no-power-tools       offer no actions
 //   --dry-actions          log PC, power, WSL-mode/restart, app and kill actions instead of running them
 //   --audit-dir <dir>      audit log folder (default %LOCALAPPDATA%\WinRemoteHost\audit)
+// Away-ready (README-away.md: push alerts, health, before-trip checklist):
+//   --no-away              none of it
+//   --away-dir <dir>       tests: the push key folder, settings, devices and alert inbox in <dir>
 // Tests only: --test-user (helper as this user, its own identity),
 //   --test-desktop <name> and --test-desktop-flip <s> (pretend the input desktop
 //   is <name>, then Default after <s> seconds), --secure-pipe <name>,
@@ -58,7 +61,8 @@ string? testDesktop = null, securePipe = null;
 string? accountsHelper = null, accountsConfig = null, wslDistro = "Ubuntu";
 double testDesktopFlip = 0;
 string? powerToolsFile = null, auditDir = null;
-bool noPowerTools = false, dryActions = false;
+bool noPowerTools = false, dryActions = false, noAway = false;
+string? awayDir = null;
 for (int i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -95,6 +99,8 @@ for (int i = 0; i < args.Length; i++)
         case "--no-power-tools": noPowerTools = true; break;
         case "--dry-actions": dryActions = true; break;
         case "--audit-dir": auditDir = Next(); break;
+        case "--no-away": noAway = true; break;          // no push alerts, health or checklist
+        case "--away-dir": awayDir = Next(); break;      // tests: keep apns, settings, devices and inbox in <dir>
         case "--accounts-helper": accountsHelper = Next(); break;   // Linux path of host-win/wsl/cwb-accounts
         case "--accounts-config": accountsConfig = Next(); break;   // Linux path of the accounts config
         case "--wsl-distro": wslDistro = Next(); break;
@@ -196,8 +202,18 @@ using var accounts = accountsHelper is null ? null
     : new AccountsBridge(new AccountsBridge.Options(wslDistro!, accountsHelper, accountsConfig), Log,
         confirmKey: ConfirmProof.DeriveKey(id.Key))
     { Audit = new WinRemote.Power.AuditLog(auditDir ?? WinRemote.Power.AuditLog.DefaultDir) };
+WinRemote.Away.AwayHub? away = null;
+if (power is not null && !noAway)
+{
+    var aopt = awayDir is null ? WinRemote.Away.AwayHub.Options.Default(port)
+        : new WinRemote.Away.AwayHub.Options(Path.Combine(awayDir, "apns"), Path.Combine(awayDir, "away-settings.json"),
+            Path.Combine(awayDir, "push-devices.json"), Path.Combine(awayDir, "inbox"), port);
+    away = new WinRemote.Away.AwayHub(power.Config, () => power.WslHelperOrNull, accounts, id.Key, aopt, Log);
+    power.Away = away;
+}
+using var awayScope = away;
 var server = new Server(id, new Server.Options(port, fps, mbps * 1_000_000, maxWidth, loopbackOnly, 30, constantRate,
-    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure, Power = power, Accounts = accounts };
+    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log) { Secure = secure, Power = power, Accounts = accounts, Away = away };
 try { await server.RunAsync(cts.Token); }
 catch (OperationCanceledException) { }
 Log("stopped");

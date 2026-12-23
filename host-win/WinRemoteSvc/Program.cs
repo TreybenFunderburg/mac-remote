@@ -11,7 +11,13 @@
 //    helper asks over \\.\pipe\WinRemoteSecure-svc (SYSTEM only; the caller
 //    must be the helper process this service started). The helper asks only
 //    for a phone that proved the pairing key.
-// 3. Nothing else: it opens no network port and reads no user data.
+// 3. Away-ready (README-away.md): fixed operations for the signed-in user's
+//    host over \\.\pipe\WinRemoteSecure-ops (pause Windows Update up to 35
+//    days, the fixed power and Remote Desktop settings, status), and
+//    self-update: a build staged in %ProgramData%\WinRemoteHost\update\staging
+//    is installed only with a valid signature and matching hashes, and rolled
+//    back if the host does not come back within 60 s.
+// 4. Nothing else: it opens no network port and reads no user data.
 //
 // Log: %ProgramData%\WinRemoteHost\logs\secure-service.log.
 

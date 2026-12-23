@@ -13,6 +13,7 @@
   <ItemGroup>
     <Compile Include="..\Shared\Protocol.cs" Link="Shared\Protocol.cs" />
     <Compile Include="..\Shared\SecureProtocol.cs" Link="Shared\SecureProtocol.cs" />
+    <Compile Include="..\Shared\AwayOps.cs" Link="Shared\AwayOps.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.0" />
