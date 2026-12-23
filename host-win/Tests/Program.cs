@@ -416,11 +416,12 @@ if (Environment.GetEnvironmentVariable("CWB_ACCOUNTS_E2E") is { Length: > 0 } e2
     Check("snapshot arrives", Wait(() => got.Any(g => g.t == MessageType.AccountsSnapshot), 20000), string.Join(" | ", logs));
     var snap = got.First(g => g.t == MessageType.AccountsSnapshot).json;
     Check("snapshot has Claude 1 and no email", snap.Contains("\"Claude 1\"") && !snap.Contains("example.invalid"), snap.Length > 300 ? snap[..300] : snap);
-    bridge.Handle(MessageType.AccountsRequest, """{"id":"e1","op":"setActive","provider":"claude","account":"claude-2"}"""u8.ToArray(), (t, p) => replies.Add((t, p)));
-    Check("setActive reply ok", Wait(() => got.Any(g => g.t == MessageType.AccountsReply && g.json.Contains("\"e1\"") && g.json.Contains("\"ok\":true")), 20000));
+    // setActive needs a Face ID proof now; setOrder needs none.
+    bridge.Handle(MessageType.AccountsRequest, """{"id":"e1","op":"setOrder","provider":"claude","order":["claude-2","claude-1"]}"""u8.ToArray(), (t, p) => replies.Add((t, p)));
+    Check("setOrder reply ok", Wait(() => got.Any(g => g.t == MessageType.AccountsReply && g.json.Contains("\"e1\"") && g.json.Contains("\"ok\":true")), 20000));
     bridge.Handle(MessageType.AccountsRequest, """{"id":"e2","op":"shell"}"""u8.ToArray(), (t, p) => replies.Add((t, p)));
     Check("bad op answered by the host itself", replies.Any(r => r.Item1 == MessageType.AccountsReply && System.Text.Encoding.UTF8.GetString(r.Item2).Contains("unknown op")));
-    Check("log has op names only", logs.Any(l => l.Contains("request setActive")) && !logs.Any(l => l.Contains("example.invalid")));
+    Check("log has op names only", logs.Any(l => l.Contains("request setOrder")) && !logs.Any(l => l.Contains("example.invalid")));
 }
 
 Console.WriteLine($"{passed} passed, {failed} failed");
