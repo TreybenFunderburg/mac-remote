@@ -25,7 +25,24 @@ final class ViewportTests: XCTestCase {
                        620.0 / 1080.0, accuracy: 0.0001)   // 0.574 pt/px, as designed
     }
 
-        func testFitShowsTheWholeMonitor() {
+    func testFitShowsTheWholePCOnIPadMiniBothWays() {
+        // iPad mini (A20 Pro): 744 x 1133 pt portrait; landscape between the rails.
+        for view in [CGSize(width: 744, height: 1133), CGSize(width: 1133 - 144, height: 744)] {
+            let v = Viewport(viewSize: view, contentSize: monitor, fit: .fit)
+            XCTAssertEqual(v.visibleRect.minX, 0, accuracy: 0.001)
+            XCTAssertEqual(v.visibleRect.maxX, 1, accuracy: 0.001, "left and right edges are on screen")
+            XCTAssertEqual(v.visibleRect.height, 1, accuracy: 0.001)
+            XCTAssertLessThanOrEqual(v.drawnSize.width, view.width + 0.5)
+            XCTAssertLessThanOrEqual(v.drawnSize.height, view.height + 0.5)
+        }
+        // Pinch still zooms in from Fit.
+        var z = Viewport(viewSize: CGSize(width: 744, height: 1133), contentSize: monitor, fit: .fit)
+        z.zoom(by: 2, around: CGPoint(x: 372, y: 566))
+        XCTAssertEqual(z.zoom, 2, accuracy: 0.001)
+        XCTAssertLessThan(z.visibleRect.width, 0.6)
+    }
+
+    func testFitShowsTheWholeMonitor() {
         let v = Viewport(viewSize: phone, contentSize: monitor, fit: .fit)
         XCTAssertEqual(v.baseScale, 428.0 / 1920.0, accuracy: 0.0001)
         XCTAssertEqual(v.visibleRect.width, 1, accuracy: 0.001)

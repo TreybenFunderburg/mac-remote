@@ -17,7 +17,17 @@ final class ScreenModel: ObservableObject {
     @Published var inputMode: InputMode {
         didSet { UserDefaults.standard.set(inputMode.rawValue, forKey: Self.modeKey) }
     }
-    @Published var fit: Viewport.Fit = .fill
+    /// Fit or Fill for the current orientation. A change made here (button,
+    /// tray, two-finger double tap, Ctrl+Opt+Cmd+F) is remembered for this
+    /// device class and orientation; `orientationChanged` loads the other one.
+    @Published var fit: Viewport.Fit {
+        didSet { if !loadingFit, fit != oldValue { fitPreference.save(fit, landscape: landscape) } }
+    }
+    /// The window is wider than tall (set by the Screen tab).
+    private(set) var landscape = false
+    private var orientationKnown = false
+    private var loadingFit = false
+    private let fitPreference: FitPreference
     /// 3-finger tap hides every floating control.
     @Published var chromeHidden = false
     @Published var keyboardUp = false
@@ -45,10 +55,23 @@ final class ScreenModel: ObservableObject {
 
     private static var modeKey: String { "inputMode.\(Pit.isPad ? "pad" : "phone")" }
 
-    init() {
+    init(defaults: UserDefaults = .standard, pad: Bool = Pit.isPad) {
         let saved = UserDefaults.standard.string(forKey: Self.modeKey).flatMap(InputMode.init(rawValue:))
         // iPad defaults to Touch (a 1080p UI at 0.59x is tappable); the phone to Pointer.
-        inputMode = saved ?? (Pit.isPad ? .touch : .pointer)
+        inputMode = saved ?? (pad ? .touch : .pointer)
+        fitPreference = FitPreference(pad: pad, defaults: defaults)
+        fit = fitPreference.fit(landscape: false)
+    }
+
+    /// The Screen tab's window changed shape: use the Fit / Fill choice saved
+    /// for that orientation (or the device's default).
+    func orientationChanged(landscape: Bool) {
+        guard landscape != self.landscape || !orientationKnown else { return }
+        orientationKnown = true
+        self.landscape = landscape
+        loadingFit = true
+        fit = fitPreference.fit(landscape: landscape)
+        loadingFit = false
     }
 
     // MARK: Keys

@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 
 /// How the PC picture sits in the view: Fit shows the whole monitor; Fill
 /// uses the full view height (1080 px to 845 pt on an iPhone 13 Pro Max in
@@ -122,5 +123,34 @@ struct Viewport: Equatable {
     var visibleRect: CGRect {
         let a = normalized(.zero), b = normalized(CGPoint(x: viewSize.width, y: viewSize.height))
         return CGRect(x: a.x, y: a.y, width: b.x - a.x, height: b.y - a.y)
+    }
+}
+
+/// The user's Fit / Fill choice, remembered per device class (iPhone, iPad)
+/// and per orientation (portrait, landscape: the window's shape, so a narrow
+/// Split View window counts as portrait). With no choice yet the iPad shows
+/// the whole PC screen (Fit); the iPhone fills the height (Fill), as before.
+struct FitPreference {
+    private let defaults: UserDefaults
+    let pad: Bool
+
+    init(pad: Bool, defaults: UserDefaults = .standard) {
+        self.pad = pad
+        self.defaults = defaults
+    }
+
+    static func key(pad: Bool, landscape: Bool) -> String {
+        "screenFit.\(pad ? "pad" : "phone").\(landscape ? "landscape" : "portrait")"
+    }
+
+    static func defaultFit(pad: Bool) -> Viewport.Fit { pad ? .fit : .fill }
+
+    func fit(landscape: Bool) -> Viewport.Fit {
+        defaults.string(forKey: Self.key(pad: pad, landscape: landscape)).flatMap(Viewport.Fit.init(rawValue:))
+            ?? Self.defaultFit(pad: pad)
+    }
+
+    func save(_ fit: Viewport.Fit, landscape: Bool) {
+        defaults.set(fit.rawValue, forKey: Self.key(pad: pad, landscape: landscape))
     }
 }

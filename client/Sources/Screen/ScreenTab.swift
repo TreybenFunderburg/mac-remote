@@ -2,9 +2,10 @@ import SwiftUI
 import UIKit
 import Combine
 
-/// The PC's screen (DESIGN.md section 7). Portrait: the picture fills the
-/// height inside the safe area, the puck floats at the bottom. Landscape: the
-/// picture sits between two glass rails, above the home band.
+/// The PC's screen (DESIGN.md section 7). Portrait: the picture sits inside
+/// the safe area (iPhone: fills the height; iPad: the whole screen, Fit), the
+/// puck floats at the bottom. Landscape: the picture sits between two glass
+/// rails, above the home band. Fit / Fill is remembered per orientation.
 struct ScreenTab: View {
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var store: PitWallStore
@@ -34,6 +35,7 @@ struct ScreenTab: View {
                 }
                 if reconnecting { ReconnectCard().transition(.opacity) }
             }
+            .onChange(of: landscape, initial: true) { _, l in model.orientationChanged(landscape: l) }
         }
         .defersSystemGestures(on: .bottom)
         .persistentSystemOverlays(.hidden)
@@ -57,6 +59,8 @@ struct ScreenTab: View {
             if !model.chromeHidden {
                 VStack(spacing: 0) {
                     HStack(alignment: .top) {
+                        // Always on screen: the Thumb Island can replace the puck.
+                        FitToggle()
                         Spacer()
                         MiniMap(grabber: grabber)
                     }
@@ -191,6 +195,40 @@ struct Puck: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+/// The small Fit / Fill switch at the top left of the portrait Screen. It
+/// names what a tap does; two-finger double tap and the tray do the same.
+struct FitToggle: View {
+    @EnvironmentObject var model: ScreenModel
+
+    var body: some View {
+        Button { model.toggleFit() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: FitButton.symbol(model.fit)).font(.system(size: 13, weight: .bold))
+                Text(model.fit == .fill ? "Fit" : "Fill").font(.system(size: 13, weight: .semibold, design: .rounded))
+            }
+            .foregroundStyle(Pit.ink)
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .pitGlass(Capsule(), interactive: true)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(FitButton.label(model.fit))
+        .accessibilityHint("Two-finger double tap does the same")
+    }
+}
+
+/// The Fit / Fill button's look: it shows what a tap does.
+enum FitButton {
+    static func symbol(_ fit: Viewport.Fit) -> String {
+        fit == .fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+    }
+    static func label(_ fit: Viewport.Fit) -> String {
+        fit == .fill ? "Fit whole screen" : "Fill height"
     }
 }
 
@@ -575,8 +613,7 @@ struct Rail: View {
                         .overlay(alignment: .topTrailing) {
                             if store.waiting.count > 0 { Circle().fill(Pit.red).frame(width: 10, height: 10) }
                         }
-                    railButton(model.fit == .fill ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                               model.fit == .fill ? "Fit" : "Fill") { model.toggleFit() }
+                    railButton(FitButton.symbol(model.fit), FitButton.label(model.fit)) { model.toggleFit() }
                     Spacer(minLength: 8)
                     HoldButton(title: "R", button: .right)
                 }
