@@ -24,6 +24,26 @@ struct SettingsView: View {
                             .font(.pitFootnote).foregroundStyle(Pit.ink2)
                     }
                     .padding(14).pitCard()
+                    SectionHeader(title: "Away")
+                    NavigationLink {
+                        AwayContent(initial: .trip)
+                            .navigationTitle("Away")
+                            .navigationBarTitleDisplayMode(.inline)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "airplane.departure").foregroundStyle(Pit.ink2).frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Power, before trip, alerts").font(.pitTitle).foregroundStyle(Pit.ink)
+                                Text("Wake and restart the PC, the checklist before leaving, push settings.")
+                                    .font(.pitFootnote).foregroundStyle(Pit.ink2)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption.weight(.bold)).foregroundStyle(Pit.ink3)
+                        }
+                        .padding(14).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .pitCard()
                     SectionHeader(title: "Notifications")
                     Toggle(isOn: $notifyWaits) {
                         VStack(alignment: .leading, spacing: 2) {

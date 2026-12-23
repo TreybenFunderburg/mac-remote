@@ -44,6 +44,8 @@ final class PitRouter: ObservableObject {
     @Published var sessionFilter: SessionFilter = .all
     @Published var sessionPath: [String] = []
     @Published var showSettings = false
+    /// The Away sheet (Power, Before trip, Alerts), on this page.
+    @Published var away: AwayPage?
     @Published var composer: ComposeTarget?
     @Published var confirmAction: ActionItem?
     @Published var toast: String?
@@ -131,6 +133,7 @@ struct PitWallRoot: View {
         .animation(Motion.snap, value: store.banner)
         // Sheets sit inside the environment objects so their content gets them.
         .sheet(isPresented: $router.showSettings) { SettingsView() }
+        .sheet(item: $router.away) { page in AwayView(initial: page) }
         .sheet(item: $router.composer) { target in ComposerSheet(target: target) }
         .sheet(item: $router.confirmAction) { action in ConfirmActionSheet(action: action) }
         .sheet(item: $store.pendingConfirm) { p in PendingConfirmSheet(pending: p) }
@@ -186,6 +189,19 @@ struct PitWallRoot: View {
             guard let sid = n.object as? String, let s = store.sessions.first(where: { $0.id == sid }) else { return }
             router.openSession(s)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .pitNotificationOpenRef)) { n in
+            // A remote push names the session by the host's ref.
+            guard let ref = n.object as? String, let s = store.sessions.first(where: { $0.ref == ref }) else {
+                router.tab = .sessions
+                return
+            }
+            router.openSession(s)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .pitOpenAway)) { n in
+            guard let raw = n.object as? String, let page = AwayPage(rawValue: raw) else { return }
+            router.showSettings = false
+            router.away = page
+        }
         .onReceive(NotificationCenter.default.publisher(for: .pitNotificationAnswer)) { n in
             guard let info = n.object as? [String: String], let sid = info["session"], let roleRaw = info["role"],
                   let role = AnswerRole(rawValue: roleRaw) else { return }
@@ -214,7 +230,8 @@ struct PitWallRoot: View {
     /// `-pitKeys`, `-pitStrip`, `-pitTray`, `-pitShelf`, `-pitFit`,
     /// `-pitSettings`, `-pitLandscape`, `-pitSwitchPlan` (each with a value, e.g. YES),
     /// `-pitSignIn claude|codex` (the one-time sign-in sheet),
-    /// `-pitIsland <id>` (hide every other wait from the Thumb Island).
+    /// `-pitIsland <id>` (hide every other wait from the Thumb Island),
+    /// `-pitAway power|trip|alerts` (the Away sheet on that page).
     private func applyDebugTab() {
         let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
         if let raw = args["pitTab"] as? String, let t = PitTab(rawValue: raw) { router.tab = t }
@@ -263,6 +280,7 @@ struct PitWallRoot: View {
             }
         }
         if args["pitUsage"] != nil { router.tab = .accounts }
+        if let raw = args["pitAway"] as? String, let page = AwayPage(rawValue: raw) { router.away = page }
     }
     #endif
 }

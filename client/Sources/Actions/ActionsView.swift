@@ -168,7 +168,9 @@ struct ConfirmActionSheet: View {
     @State private var texts: [String: String] = [:]
 
     /// Params the user fills in (the typed shut-down word is not one).
-    private var formParams: [PowerParam] { action.params.filter { !(action.typedConfirm != nil && $0.name == "word") } }
+    private var formParams: [PowerParam] {
+        action.params.filter { !(action.typedConfirm != nil && $0.name == "word") && action.preset[$0.name] == nil }
+    }
 
     var body: some View {
         ScrollView {
@@ -221,7 +223,7 @@ struct ConfirmActionSheet: View {
     private var ready: Bool { typedOK && ParamField.missing(formParams, values).isEmpty }
 
     private var params: [String: JSONValue] {
-        var p = values
+        var p = values.merging(action.preset) { _, preset in preset }
         if let word = action.typedConfirm, action.params.contains(where: { $0.name == "word" }) { p["word"] = .string(word) }
         return p
     }

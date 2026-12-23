@@ -21,6 +21,8 @@ struct WallView: View {
                     .stagger(1, appeared)
                 PitBoard(onJump: router.jumpIn, onOpen: router.openSession, onReply: router.reply)
                     .stagger(2, appeared)
+                HealthCard()
+                    .stagger(3, appeared)
                 TelemetryStrip()
                     .stagger(3, appeared)
                 VitalsCard()
@@ -34,6 +36,8 @@ struct WallView: View {
         }
         .scrollIndicators(.hidden)
         .background(Pit.canvas.ignoresSafeArea())
+        .onAppear { store.wantAway(true) }
+        .onDisappear { store.wantAway(false) }
         .onAppear {
             guard !appeared else { return }
             if reduceMotion { appeared = true } else { withAnimation(Motion.std) { appeared = true } }
