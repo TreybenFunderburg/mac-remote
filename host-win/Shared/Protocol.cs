@@ -59,6 +59,15 @@ public enum MessageType : byte
     /// {signInId, text}: a code pasted on the phone for a running sign-in.
     /// Goes only to the CLI's input; never logged.
     AccountsSignInInput = 0x62,
+    // Away-ready (0x70-0x77): push alerts, health, before-trip checklist.
+    // JSON payloads; shapes in host-win/README-away.md.
+    // client -> host (0x70-0x73)
+    /// {token, env, topic, teamId, device}: the phone's APNs device token.
+    PushRegister = 0x70,
+    /// {"on": bool}: AwaySnapshot now and whenever it changes.
+    AwaySubscribe = 0x71,
+    /// {quietHours, urgentInQuiet, kinds, tz}: push alert settings.
+    AwaySettings = 0x72,
     // host -> client (0x68-0x6F)
     /// The Usage page: accounts per tool, active, best, auto-switch settings,
     /// running switch and sign-ins. {"available": false, "error"} when the
@@ -88,6 +97,11 @@ public enum MessageType : byte
     /// switched|autoSwitching|autoSwitched|switchedBack|switchFailed, to,
     /// toLabel, from?, moved?, canUndo, undoUntil?, message}.
     AccountsBanner = 0x8E,
+    // Away-ready, host -> client (0x74-0x77)
+    /// {at, health, checklist, push, settings, watchdog, update}.
+    AwaySnapshot = 0x74,
+    /// {kind, title, body, at}: an alert, for a phone that is connected.
+    AwayAlert = 0x75,
 
     // host -> client
     /// The PC's monitors, sent after helloOK and after every switch:

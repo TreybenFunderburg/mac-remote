@@ -67,9 +67,9 @@ static class PowerToolsTests
                     Check($"Swift {name} = 0x{val:X2}", cases.TryGetValue(name, out var sv) && sv == val);
                 foreach (var (name, val) in cases.Where(kv => kv.Value is >= 0x40 and <= 0x5F))
                     Check($"C# has Swift's {name}", cs.TryGetValue(name, out var v) && v == val);
-                foreach (var (name, val) in cs.Where(kv => kv.Value is >= 0x60 and <= 0x6F or >= 0x88 and <= 0x8F || kv.Value == 0x26))
+                foreach (var (name, val) in cs.Where(kv => kv.Value is >= 0x60 and <= 0x77 or >= 0x88 and <= 0x8F || kv.Value == 0x26))
                     Check($"Swift {name} = 0x{val:X2}", cases.TryGetValue(name, out var sv) && sv == val);
-                foreach (var (name, val) in cases.Where(kv => kv.Value is >= 0x60 and <= 0x6F or >= 0x88 and <= 0x8F))
+                foreach (var (name, val) in cases.Where(kv => kv.Value is >= 0x60 and <= 0x77 or >= 0x88 and <= 0x8F))
                     Check($"C# has Swift's {name}", cs.TryGetValue(name, out var v) && v == val);
                 Check("no duplicate values in C#", cs.Values.Distinct().Count() == cs.Count);
                 Check("no duplicate values in Swift", cases.Values.Distinct().Count() == cases.Count);

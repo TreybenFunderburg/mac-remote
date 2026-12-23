@@ -54,6 +54,14 @@ public enum MessageType: UInt8 {
     case accountsRequest = 0x61
     /// {signInId, text}: a code pasted for a running sign-in. Secret.
     case accountsSignInInput = 0x62
+    // Away-ready (0x70-0x77), client -> host. JSON payloads; shapes in
+    // host-win/README-away.md.
+    /// {token, env, topic, teamId, device}: this phone's APNs device token.
+    case pushRegister = 0x70
+    /// {"on": Bool}: send `awaySnapshot` now and whenever it changes.
+    case awaySubscribe = 0x71
+    /// {quietHours, urgentInQuiet, kinds, tz}: push alert settings.
+    case awaySettings = 0x72
 
     // host -> client
     case helloOK     = 0x02
@@ -115,6 +123,11 @@ public enum MessageType: UInt8 {
     case accountsLog = 0x8D
     /// `AccountsBanner`: one line for a banner after a switch (with Undo).
     case accountsBanner = 0x8E
+    // Away-ready, host -> client. JSON payloads (host-win/README-away.md).
+    /// {at, health, checklist, push, settings, watchdog, update}.
+    case awaySnapshot = 0x74
+    /// {kind, title, body, at}: the alert a push just carried, for an open app.
+    case awayAlert = 0x75
 }
 
 /// Bits of hello's u32 clientCaps.
@@ -682,8 +695,9 @@ public enum PowerWire {
     public static func decode<T: Decodable>(_ type: T.Type, _ payload: Data) -> T? {
         try? JSONDecoder().decode(T.self, from: payload)
     }
-    /// The message types this group uses (power tools, accounts, displayInfo).
-    public static func isControl(_ raw: UInt8) -> Bool { (0x40...0x6F).contains(raw) || (0x88...0x8F).contains(raw) }
+    /// The message types this group uses (power tools, accounts, displayInfo,
+    /// and the wave-3 ranges 0x70-0x8F).
+    public static func isControl(_ raw: UInt8) -> Bool { (0x40...0x8F).contains(raw) }
 }
 
 // MARK: - Accounts (0x60-0x6F)
