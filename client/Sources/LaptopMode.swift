@@ -117,12 +117,16 @@ struct HingeObserver: ViewModifier {
 
 // MARK: - Laptop layout
 
-/// Top half shows the Mac; bottom half is the trackpad. A 50/50 split because
-/// the fold bisects the panel and UIKit exposes no fold-region geometry to
-/// derive it from.
+/// Split layout: the picture on top, the trackpad and click buttons below.
+/// Driven by portrait orientation (plan 2, layouts), the layout menu, or the
+/// foldable's hinge. On a fold the split is 50/50, because the fold bisects
+/// the panel and UIKit exposes no fold-region geometry; otherwise the picture
+/// takes its natural height (width ÷ aspect ratio), at most 60% of the screen.
 struct LaptopModeView: View {
     @EnvironmentObject var client: RemoteClient
     @ObservedObject var monitor: HingeMonitor
+    @ObservedObject var modes: ModeStore
+    let landscape: Bool
 
     @State private var keyboardUp = false
     /// Set when the user toggles the keyboard by hand, so auto-focus doesn't
@@ -135,7 +139,7 @@ struct LaptopModeView: View {
         GeometryReader { geo in
             VStack(spacing: 0) {
                 screenHalf
-                    .frame(height: geo.size.height / 2)
+                    .frame(height: pictureHeight(geo.size))
 
                 Divider().background(Color.black)
 
@@ -192,6 +196,13 @@ struct LaptopModeView: View {
                     .frame(height: 0)
             }
         }
+    }
+
+    private func pictureHeight(_ size: CGSize) -> CGFloat {
+        if monitor.posture.isLaptop { return size.height / 2 }
+        guard let info = client.hostInfo, info.displayWidth > 0 else { return size.height / 2 }
+        let natural = size.width * CGFloat(info.displayHeight) / CGFloat(info.displayWidth)
+        return min(natural, size.height * 0.6)
     }
 
     private var screenHalf: some View {
@@ -266,9 +277,7 @@ struct LaptopModeView: View {
                 Image(systemName: "xmark.circle.fill")
             }
             Spacer()
-            Text("\(client.framesPerSecond) fps")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
+            SessionStats()
             if monitor.hingeAvailable {
                 Text("\(Int(monitor.angle))°")
                     .font(.caption2.monospacedDigit())
@@ -284,9 +293,8 @@ struct LaptopModeView: View {
                 Image(systemName: keyboardUp ? "keyboard.fill" : "keyboard")
                     .foregroundStyle(client.textInputFocused ? Color.orange : Color.white)
             }
-            Button { monitor.manualOverride = false } label: {
-                Image(systemName: "rectangle.portrait")
-            }
+            ModeMenu(modes: modes, landscape: landscape)
+            QualityMenu()
         }
         .font(.callout)
         .foregroundStyle(.white)

@@ -96,10 +96,20 @@ struct WindowsKeyBar: View {
                         Button("F\(i + 1)") { press(code) }
                     }
                 } label: { Text("F1–12").frame(minWidth: 44) }
-                Button { client.sendPaste() } label: {
+                Menu {
+                    Button { client.sendPaste() } label: {
+                        Label("Type this device's clipboard", systemImage: "keyboard")
+                    }
+                    Button { client.requestHostClipboard() } label: {
+                        Label("Copy the PC's clipboard here", systemImage: "arrow.down.doc")
+                    }
+                    Button { client.sendClipboardToHost() } label: {
+                        Label("Put this clipboard on the PC", systemImage: "arrow.up.doc")
+                    }
+                } label: {
                     Image(systemName: "doc.on.clipboard").frame(minWidth: 30)
                 }
-                .accessibilityLabel("Paste from this device")
+                .accessibilityLabel("Clipboard")
             }
             .padding(.horizontal, 12)
         }

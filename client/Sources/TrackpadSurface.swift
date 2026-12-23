@@ -13,9 +13,15 @@ import UIKit
 /// and CAD tools' rotate — will not respond to those.
 struct TrackpadSurface: UIViewRepresentable {
     let client: RemoteClient
+    /// Trackpad-overlay mode: the pad is laid over the picture, so it draws nothing.
+    var transparent = false
+    /// When set, a pinch zooms this device's view instead of the host's app
+    /// (trackpad-overlay mode, where small targets need a closer look).
+    var localZoom: ((Float) -> Void)? = nil
 
     func makeUIView(context: Context) -> TrackpadView {
         let view = TrackpadView()
+        if transparent { view.backgroundColor = .clear }
 
         view.onMove = { dx, dy in
             client.sendMouseMoveRelative(dx: dx, dy: dy)
@@ -37,8 +43,12 @@ struct TrackpadSurface: UIViewRepresentable {
 
         // Pinch -> Cmd+scroll. This is what zooms in Safari, Preview, Maps and
         // most document apps; it is not a true magnify event.
-        view.onZoom = { delta in
-            client.sendScrollPhased(dx: 0, dy: delta * 1.2, phase: 2, modifiers: 1)
+        if let localZoom {
+            view.onZoom = localZoom
+        } else {
+            view.onZoom = { delta in
+                client.sendScrollPhased(dx: 0, dy: delta * 1.2, phase: 2, modifiers: 1)
+            }
         }
 
         // Per host OS: Control+arrows on a Mac; Win+Ctrl+arrows, Win+Tab and

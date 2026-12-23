@@ -26,6 +26,11 @@ public enum MessageType: UInt8 {
     case selectDisplay = 0x21
     /// [u32 maxBps][u8 maxFps][u16 maxWidth][u8 flags: bit0 auto]
     case setQuality2 = 0x22
+    /// Empty: asks for the PC's clipboard text, answered with `clipboardText`.
+    case clipboardRequest = 0x23
+    /// UTF-8 text, both directions: host -> client answers `clipboardRequest`;
+    /// client -> host puts the text on the PC's clipboard.
+    case clipboardText = 0x24
     /// Echo of `ping`: [u64 host microseconds].
     case pong        = 0x25
 
@@ -46,8 +51,12 @@ public enum MessageType: UInt8 {
     case authChallenge = 0x07
     /// [u8] 1 locked, 2 unlocked, 3 secure desktop, 4 capture lost, 5 displays changed.
     case hostStatus  = 0x08
-    /// [u64 host microseconds], echoed as `pong`. Also the heartbeat.
+    /// [u64 host microseconds][u32 last RTT µs][u32 current bitrate bps], every
+    /// second; the client echoes the first 8 bytes as `pong`. Also the heartbeat.
     case ping        = 0x09
+    /// [f32 nx][f32 ny][u8 visible]: the PC's pointer, normalized to the
+    /// streamed display. Sent when it moves, at most once per video frame.
+    case cursorPos   = 0x0A
 }
 
 public enum MouseButton: UInt8 {

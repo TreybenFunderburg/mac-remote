@@ -21,7 +21,7 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if client.status == .connected {
+            if client.status.showsRemote {
                 RemoteView()
             } else {
                 ConnectView()
@@ -45,10 +45,43 @@ struct ConnectView: View {
     @State private var windowsHost: String = UserDefaults.standard
         .string(forKey: "lastWindowsHost") ?? ""
     @State private var showWindows = false
+    @State private var favorites: [Favorite] = []
+    @State private var showScanner = false
 
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    ForEach(favorites) { fav in
+                        Button { connect(fav) } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: fav.kind == .windowsV2 ? "pc" : "desktopcomputer")
+                                    .frame(width: 28)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(fav.name).foregroundStyle(.primary)
+                                    Text(fav.kind == .windowsV2 ? "Windows PC" : "Mac")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .swipeActions {
+                            Button(role: .destructive) {
+                                FavoritesStore.delete(fav.id)
+                                favorites = FavoritesStore.load()
+                            } label: { Label("Forget", systemImage: "trash") }
+                        }
+                    }
+                    Button { showScanner = true } label: {
+                        Label("Scan pairing QR", systemImage: "qrcode.viewfinder")
+                    }
+                } header: {
+                    Text("Favorites")
+                } footer: {
+                    if favorites.isEmpty {
+                        Text("Scan the QR code the PC shows, or connect once below; connected hosts are saved here.")
+                    }
+                }
+
                 Section("Pairing code") {
                     TextField("ABCD-EFGH", text: $token)
                         .textInputAutocapitalization(.characters)
@@ -104,7 +137,11 @@ struct ConnectView: View {
                             .font(.system(.body, design: .monospaced))
                         Button("Connect") {
                             commit()
+                            let id = FavoritesStore.upsert(name: manualHost, host: manualHost, port: defaultPort,
+                                                           kind: .macV1, secret: token)
+                            favorites = FavoritesStore.load()
                             client.connect(toHost: manualHost, token: token)
+                            client.favoriteID = id
                         }
                         .disabled(manualHost.isEmpty || token.count < 4)
                     }
@@ -121,7 +158,16 @@ struct ConnectView: View {
             }
             .navigationTitle("MacRemote")
         }
+        .sheet(isPresented: $showScanner) {
+            PairingScannerSheet { scanned in
+                pairingLink = scanned
+                windowsHost = ""
+                connectWindows()
+            }
+        }
         .onAppear {
+            FavoritesStore.migrateIfNeeded()
+            favorites = FavoritesStore.load()
             client.startDiscovery()
             #if DEBUG
             // Simulator/test hook: `-mrw2AutoConnect <link> [-mrw2Host <host>]`
@@ -147,11 +193,29 @@ struct ConnectView: View {
     }
 
     private func connectWindows() {
-        guard let link = PairingLink(pairingLink) else { return }
-        let host = windowsHost.trimmingCharacters(in: .whitespaces)
-        WindowsPairingStore.save(pairingLink.trimmingCharacters(in: .whitespacesAndNewlines))
-        UserDefaults.standard.set(host, forKey: "lastWindowsHost")
-        client.connect(toHost: host.isEmpty ? link.host : host, link: link)
+        let text = pairingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let link = PairingLink(text) else { return }
+        let typed = windowsHost.trimmingCharacters(in: .whitespaces)
+        let host = typed.isEmpty ? link.host : typed
+        WindowsPairingStore.save(text)
+        UserDefaults.standard.set(typed, forKey: "lastWindowsHost")
+        let id = FavoritesStore.upsert(name: link.host, host: host, port: link.port,
+                                       kind: .windowsV2, secret: text)
+        favorites = FavoritesStore.load()
+        client.connect(toHost: host, link: link)
+        client.favoriteID = id
+    }
+
+    private func connect(_ fav: Favorite) {
+        guard let secret = FavoritesStore.secret(for: fav.id) else { return }
+        switch fav.kind {
+        case .windowsV2:
+            guard let link = PairingLink(secret) else { return }
+            client.connect(toHost: fav.host, link: link, fallbackIP: fav.lastIP)
+        case .macV1:
+            client.connect(toHost: fav.host, port: fav.port, token: secret)
+        }
+        client.favoriteID = fav.id
     }
 
     private func commit() {

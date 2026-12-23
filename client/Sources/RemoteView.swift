@@ -10,6 +10,7 @@ enum MacKey: UInt16 {
 struct RemoteView: View {
     @EnvironmentObject var client: RemoteClient
     @StateObject private var hinge = HingeMonitor()
+    @StateObject private var modes = ModeStore()
 
     @State private var dragLock = false
     @State private var keyboardUp = false
@@ -17,146 +18,260 @@ struct RemoteView: View {
     @State private var showControls = true
     @State private var modifiers: UInt16 = 0
 
-    /// The Mac's display size, used for aspect-fit touch mapping.
+    /// The host's display size, used for aspect-fit touch mapping.
     private var contentSize: CGSize {
         guard let info = client.hostInfo else { return .zero }
         return CGSize(width: info.displayWidth, height: info.displayHeight)
     }
 
+    private var aspect: CGFloat {
+        contentSize.width > 0 && contentSize.height > 0 ? contentSize.width / contentSize.height : 16 / 9
+    }
+
+    private var isPhone: Bool { UIDevice.current.userInterfaceIdiom == .phone }
+
     var body: some View {
-        Group {
-            if hinge.useLaptopLayout {
-                LaptopModeView(monitor: hinge)
-            } else {
-                handheldLayout
+        GeometryReader { geo in
+            let landscape = geo.size.width > geo.size.height
+            // The hinge (CJ's foldable) still forces the split layout.
+            let mode = hinge.posture.isLaptop ? ViewMode.split : modes.mode(landscape: landscape)
+            ZStack(alignment: .top) {
+                switch mode {
+                case .split: LaptopModeView(monitor: hinge, modes: modes, landscape: landscape)
+                case .overlay: OverlayModeView(modes: modes, landscape: landscape)
+                case .direct: directLayout(landscape: landscape)
+                }
+                VStack(spacing: 8) {
+                    ReconnectBanner()
+                    NoticeToast()
+                }
+                .animation(.easeInOut(duration: 0.25), value: client.status)
             }
+            .animation(.easeInOut(duration: 0.3), value: mode)
         }
         .background { HingeProbe(monitor: hinge).frame(width: 0, height: 0) }
         .modifier(HingeObserver(monitor: hinge))
-        .animation(.easeInOut(duration: 0.35), value: hinge.useLaptopLayout)
+        #if DEBUG
+        .onAppear { applyDebugLaunchOptions() }
+        #endif
     }
 
-    private var handheldLayout: some View {
+    // MARK: - Direct touch
+
+    @ViewBuilder
+    private func directLayout(landscape: Bool) -> some View {
+        if landscape && isPhone {
+            railsLayout(landscape: landscape)
+        } else if landscape {
+            stripLayout(landscape: landscape)
+        } else {
+            floatingLayout(landscape: landscape)
+        }
+    }
+
+    private var screen: some View {
+        ScreenSurface(dragLock: dragLock, contentSize: contentSize, client: client)
+    }
+
+    /// iPhone landscape: a 16:9 picture leaves about 80 pt on each side; the
+    /// controls go there (which also keeps them clear of the camera housing)
+    /// instead of over the picture.
+    private func railsLayout(landscape: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            GeometryReader { geo in
+                let picW = min(geo.size.width, geo.size.height * aspect)
+                let rail = (geo.size.width - picW) / 2
+                if rail < 44 {
+                    floatingLayout(landscape: landscape)
+                } else {
+                    HStack(spacing: 0) {
+                        leftRail.frame(width: rail)
+                        screen.frame(width: picW)
+                        rightRail.frame(width: rail)
+                    }
+                }
+            }
+            .background(Color.black)
+            .ignoresSafeArea()
+            // Outside the edge-to-edge area, so it rides above the keyboard.
+            keyboardOverlay
+        }
+        .statusBarHidden()
+        .onChange(of: client.textInputFocused) { _, focused in autoKeyboard(focused) }
+    }
+
+    private var leftRail: some View {
+        VStack(spacing: 22) {
+            Button { client.disconnect() } label: { Image(systemName: "xmark.circle.fill") }
+            Spacer()
+            SessionStats(vertical: true)
+            ModeMenu(modes: modes, landscape: true)
+        }
+        .font(.title3)
+        .foregroundStyle(.white)
+        .padding(.vertical, 22)
+    }
+
+    private var rightRail: some View {
+        VStack(spacing: 22) {
+            keyboardButton
+            dragLockButton
+            Spacer()
+            QualityMenu()
+        }
+        .font(.title3)
+        .foregroundStyle(.white)
+        .padding(.vertical, 22)
+    }
+
+    /// iPad landscape: the picture as large as fits, a control strip below.
+    private func stripLayout(landscape: Bool) -> some View {
+        ZStack(alignment: .bottom) {
+            GeometryReader { geo in
+                let picH = min(geo.size.height - 52, geo.size.width / aspect)
+                VStack(spacing: 0) {
+                    screen.frame(height: picH)
+                    controlItems(landscape: landscape)
+                        .font(.title3)
+                        .padding(.horizontal, 24)
+                        .frame(maxHeight: .infinity)
+                        .background(Color(white: 0.08))
+                }
+            }
+            .background(Color.black.ignoresSafeArea())
+            // The picture keeps its size when the keyboard rises over the strip.
+            .ignoresSafeArea(.keyboard)
+            keyboardOverlay
+        }
+        .statusBarHidden()
+        .onChange(of: client.textInputFocused) { _, focused in autoKeyboard(focused) }
+    }
+
+    /// Portrait (when direct touch is chosen there): the original layout, a
+    /// floating bar over the picture. Triple-tap hides it.
+    private func floatingLayout(landscape: Bool) -> some View {
         ZStack(alignment: .top) {
             Color.black.ignoresSafeArea()
 
-            ScreenSurface(dragLock: dragLock,
-                          contentSize: contentSize,
-                          client: client)
+            screen
                 .ignoresSafeArea()
                 .onTapGesture(count: 3) { withAnimation { showControls.toggle() } }
 
-            if client.framesPerSecond == 0 {
+            if client.framesPerSecond == 0 && client.status == .connected {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text("Waiting for video…")
                         .foregroundStyle(.secondary)
                 }
+                .frame(maxHeight: .infinity)
             }
 
             if showControls {
-                controlBar
+                controlItems(landscape: landscape)
+                    .font(.title3)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 10)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .padding(.horizontal, 12)
+                    .padding(.top, 6)
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
 
-            if keyboardUp {
-                VStack {
-                    Spacer()
-                    modifierBar
-                    KeyboardCapture(
-                        onText: { client.sendText($0) },
-                        onBackspace: { client.sendKey(keyCode: MacKey.delete.rawValue,
-                                                      modifiers: modifiers) },
-                        onReturn: { client.sendKey(keyCode: MacKey.returnKey.rawValue,
-                                                   modifiers: modifiers) },
-                        onSpecialKey: { code, mods in
-                            client.sendKey(keyCode: code, modifiers: mods)
-                        },
-                        onDismiss: {
-                            keyboardUp = false
-                            keyboardPinnedByUser = false
-                        },
-                        isWindows: client.isWindowsHost)
-                        .frame(height: 0)
-                }
-            }
+            keyboardOverlay
         }
         .statusBarHidden()
-        // The host reports when its focused element accepts typing, so
-        // clicking into a field raises the keyboard here too, not only in
-        // laptop mode. A manual toggle wins until focus next changes.
-        .onChange(of: client.textInputFocused) { _, focused in
-            guard !keyboardPinnedByUser else { return }
-            withAnimation(.easeOut(duration: 0.2)) { keyboardUp = focused }
-        }
-        #if DEBUG
-        .onAppear {
-            // Simulator screenshots: `-mrwShowKeys YES` opens the key bar.
-            if UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["mrwShowKeys"] != nil {
-                keyboardUp = true
+        .onChange(of: client.textInputFocused) { _, focused in autoKeyboard(focused) }
+    }
+
+    @ViewBuilder
+    private var keyboardOverlay: some View {
+        if keyboardUp {
+            VStack {
+                Spacer()
+                modifierBar
+                KeyboardCapture(
+                    onText: { client.sendText($0) },
+                    onBackspace: { client.sendKey(keyCode: MacKey.delete.rawValue,
+                                                  modifiers: modifiers) },
+                    onReturn: { client.sendKey(keyCode: MacKey.returnKey.rawValue,
+                                               modifiers: modifiers) },
+                    onSpecialKey: { code, mods in
+                        client.sendKey(keyCode: code, modifiers: mods)
+                    },
+                    onDismiss: {
+                        keyboardUp = false
+                        keyboardPinnedByUser = false
+                    },
+                    isWindows: client.isWindowsHost)
+                    .frame(height: 0)
             }
         }
-        #endif
+    }
+
+    /// The host reports when its focused element accepts typing, so clicking
+    /// into a field raises the keyboard. A manual toggle wins until focus
+    /// next changes.
+    private func autoKeyboard(_ focused: Bool) {
+        guard !keyboardPinnedByUser else { return }
+        withAnimation(.easeOut(duration: 0.2)) { keyboardUp = focused }
     }
 
     // MARK: - Chrome
 
-    private var controlBar: some View {
+    private func controlItems(landscape: Bool) -> some View {
         HStack(spacing: 16) {
             Button { client.disconnect() } label: {
                 Image(systemName: "xmark.circle.fill")
             }
-
             Spacer()
-
-            Text("\(client.framesPerSecond) fps")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.secondary)
-
+            SessionStats()
             Spacer()
-
-            Button { dragLock.toggle() } label: {
-                Image(systemName: dragLock
-                      ? "hand.point.up.braille.fill" : "hand.point.up.braille")
-            }
-            .tint(dragLock ? .orange : .white)
-
-            Button {
-                keyboardUp.toggle()
-                // Pin only when forcing it open against the host's focus state.
-                keyboardPinnedByUser = keyboardUp && !client.textInputFocused
-            } label: {
-                Image(systemName: keyboardUp ? "keyboard.fill" : "keyboard")
-                    .foregroundStyle(client.textInputFocused ? Color.orange : Color.accentColor)
-            }
-
-            // Manual entry into laptop mode. The hinge drives this on its own,
-            // but posture detection can't be relied on for the initial state.
-            Button { hinge.manualOverride = true } label: {
-                Image(systemName: "laptopcomputer")
-            }
-
-            Menu {
-                Button("Crisp · 1080p · 12 Mbit") {
-                    client.setQuality(mbps: 12, fps: 30, maxWidth: 1920)
-                }
-                Button("Balanced · 1080p · 6 Mbit") {
-                    client.setQuality(mbps: 6, fps: 30, maxWidth: 1920)
-                }
-                Button("Light · 720p · 2 Mbit") {
-                    client.setQuality(mbps: 2, fps: 30, maxWidth: 1280)
-                }
-            } label: {
-                Image(systemName: "dial.medium")
-            }
+            dragLockButton
+            keyboardButton
+            ModeMenu(modes: modes, landscape: landscape)
+            QualityMenu()
         }
-        .font(.title3)
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: Capsule())
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
+        .foregroundStyle(.white)
     }
+
+    private var dragLockButton: some View {
+        Button { dragLock.toggle() } label: {
+            Image(systemName: dragLock
+                  ? "hand.point.up.braille.fill" : "hand.point.up.braille")
+                .foregroundStyle(dragLock ? Color.orange : Color.white)
+        }
+        .accessibilityLabel(dragLock ? "Drag lock on" : "Drag lock off")
+    }
+
+    private var keyboardButton: some View {
+        Button {
+            keyboardUp.toggle()
+            // Pin only when forcing it open against the host's focus state.
+            keyboardPinnedByUser = keyboardUp && !client.textInputFocused
+        } label: {
+            Image(systemName: keyboardUp ? "keyboard.fill" : "keyboard")
+                .foregroundStyle(client.textInputFocused ? Color.orange : Color.white)
+        }
+        .accessibilityLabel("Keyboard")
+    }
+
+    #if DEBUG
+    /// Simulator screenshots: `-mrwShowKeys YES` opens the key bar,
+    /// `-mrwMode direct|split|overlay` picks the layout for the current
+    /// orientation, `-mrwOrientation landscape|portrait` rotates the window.
+    private func applyDebugLaunchOptions() {
+        let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+        if args["mrwShowKeys"] != nil { keyboardUp = true }
+        let landscape = (args["mrwOrientation"] as? String) == "landscape"
+        if let o = args["mrwOrientation"] as? String,
+           let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: o == "landscape" ? .landscapeRight : .portrait))
+        }
+        if let raw = args["mrwMode"] as? String, let m = ViewMode(rawValue: raw) {
+            modes.set(m, landscape: landscape)
+        }
+    }
+    #endif
 
     @ViewBuilder
     private var modifierBar: some View {
@@ -321,7 +436,7 @@ final class KeyCaptureView: UIView, UIKeyInput {
         var keys: [(String, UInt16)] = [("esc", MacKey.escape.rawValue), ("⇥", MacKey.tab.rawValue),
                                          ("←", MacKey.left.rawValue), ("→", MacKey.right.rawValue),
                                          ("↑", MacKey.up.rawValue), ("↓", MacKey.down.rawValue)]
-        if isWindows { keys.append(("Del", WinKey.forwardDelete)) }
+        if isWindows { keys += [("Del", WinKey.forwardDelete), ("⊞", WinKey.windows)] }
         for (label, code) in keys {
             let b = makeButton(label)
             b.tag = Int(code)

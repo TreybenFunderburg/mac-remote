@@ -11,8 +11,26 @@ final class RemoteClient: ObservableObject {
         case idle
         case connecting
         case connected
+        /// The connection dropped; retrying with backoff. RemoteView stays up
+        /// with the last frame frozen. The value is the attempt number.
+        case reconnecting(Int)
         case failed(String)
+
+        /// Connected, or briefly reconnecting: the remote view stays on screen.
+        var showsRemote: Bool {
+            switch self {
+            case .connected, .reconnecting: return true
+            default: return false
+            }
+        }
     }
+
+    /// Network the phone is on, for the quality ceiling (plan 2, adaptive bitrate).
+    enum PathKind: String { case wifi, cellular, constrained, other, none }
+
+    /// Auto: the host adapts below a ceiling set by the network type.
+    /// Data saver: always the Low Data Mode ceiling.
+    enum QualityMode: String { case auto, dataSaver }
 
     struct Discovered: Identifiable, Hashable {
         let id: String
@@ -29,6 +47,28 @@ final class RemoteClient: ObservableObject {
     /// keyboard automatically so clicking into a field just works.
     @Published var textInputFocused = false
 
+    // Session statistics for the control bar (Windows host).
+    @Published var rttMs: Int?
+    @Published var hostMbps: Double?
+    @Published var rxMbps: Double = 0
+    @Published var sessionBytes: Int64 = 0
+    @Published var pathKind: PathKind = .other
+    @Published var qualityMode: QualityMode =
+        QualityMode(rawValue: UserDefaults.standard.string(forKey: "qualityMode") ?? "") ?? .auto {
+        didSet {
+            UserDefaults.standard.set(qualityMode.rawValue, forKey: "qualityMode")
+            sendQualityCeiling()
+        }
+    }
+    /// Short notice for the remote view ("Copied from the PC").
+    @Published var notice: String?
+
+    /// Where the PC's pointer is (normalized), from `cursorPos`; nil until the
+    /// host reports it. Not @Published: it changes at the video frame rate.
+    private(set) var cursor: CGPoint?
+    private(set) var cursorFromHost = false
+    var onCursor: ((CGPoint) -> Void)?
+
     /// Owns the display layer the screen view renders into.
     let decoder = H264Decoder()
 
@@ -39,6 +79,36 @@ final class RemoteClient: ObservableObject {
 
     private var frameCount = 0
     private var fpsTimer: Timer?
+    private var rxWindowBytes = 0
+
+    // Reconnect state.
+    private var target: NWEndpoint?
+    private var fallbackTarget: NWEndpoint?
+    private var triedFallback = false
+    private var everConnected = false
+    private var reconnectAttempt = 0
+    private var reconnectStarted: Date?
+    private var reconnectTask: Task<Void, Never>?
+    private var generation = 0
+    private var lastRx = Date()
+    private var pathChangedAt: Date?
+    private var heartbeat: Timer?
+    private var viabilityTask: Task<Void, Never>?
+    private let pathMonitor = NWPathMonitor()
+    private var lastPath: NWPath?
+    /// The saved favorite this session belongs to, to remember its last IP.
+    var favoriteID: UUID?
+
+    init() {
+        pathMonitor.pathUpdateHandler = { [weak self] path in
+            Task { @MainActor in self?.pathUpdated(path) }
+        }
+        pathMonitor.start(queue: DispatchQueue(label: "macremote.path"))
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.returnedToForeground() }
+        }
+    }
 
     // MARK: - Discovery
 
@@ -81,10 +151,24 @@ final class RemoteClient: ObservableObject {
         connect(to: endpoint, profile: .macV1(token: token))
     }
 
-    func connect(to endpoint: NWEndpoint, profile: ConnectionProfile) {
+    /// User-initiated connect: a fresh session (reconnects reuse the target).
+    func connect(to endpoint: NWEndpoint, profile: ConnectionProfile, fallback: NWEndpoint? = nil) {
         disconnect()
         status = .connecting
         self.profile = profile
+        target = endpoint
+        fallbackTarget = fallback
+        triedFallback = false
+        everConnected = false
+        open(endpoint)
+    }
+
+    private func open(_ endpoint: NWEndpoint) {
+        guard let profile else { return }
+        generation += 1
+        let gen = generation
+        connection?.cancel()
+        rxBuffer.removeAll()
 
         let tls: NWProtocolTLS.Options
         switch profile {
@@ -99,6 +183,9 @@ final class RemoteClient: ObservableObject {
         if let tcp = params.defaultProtocolStack
             .internetProtocol as? NWProtocolTCP.Options {
             tcp.noDelay = true
+            // Windows Firewall drops connection attempts to a closed port
+            // silently, so a reconnect attempt waits this long before trying again.
+            tcp.connectionTimeout = everConnected ? 5 : 8
         }
 
         let conn = NWConnection(to: endpoint, using: params)
@@ -106,62 +193,245 @@ final class RemoteClient: ObservableObject {
 
         conn.stateUpdateHandler = { [weak self] state in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, gen == self.generation else { return }
                 switch state {
                 case .ready:
+                    self.lastRx = Date()
                     // v2 is connected only once the key challenge passes and
                     // helloOK arrives; v1 keeps its original behaviour.
-                    if case .macV1 = self.profile {
-                        self.status = .connected
-                        self.startFPSCounter()
-                    }
+                    if case .macV1 = self.profile { self.markConnected() }
+                case .waiting(let err):
+                    self.connectionLost("waiting: \(err)", error: err)
                 case .failed(let err):
-                    // A PSK mismatch surfaces here as a handshake failure, which
-                    // is overwhelmingly the likely cause in practice.
-                    self.status = .failed(Self.explain(err))
+                    self.connectionLost("failed: \(err)", error: err)
                 case .cancelled:
-                    if self.status != .idle { self.status = .idle }
+                    break
                 default:
                     break
                 }
             }
         }
+        conn.viabilityUpdateHandler = { [weak self] viable in
+            Task { @MainActor in
+                guard let self, gen == self.generation else { return }
+                self.viabilityTask?.cancel()
+                guard !viable else { return }
+                // Not viable for 2 s: the path is gone; reconnect.
+                self.viabilityTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(2))
+                    guard !Task.isCancelled, gen == self.generation else { return }
+                    self.connectionLost("not viable for 2 s", error: nil)
+                }
+            }
+        }
 
         conn.start(queue: queue)
-        receive(on: conn)
+        receive(on: conn, gen: gen)
     }
+
+    /// A connection ended or stalled. Before the first success it is a connect
+    /// failure (try the saved IP once, then report); after it, reconnect.
+    private func connectionLost(_ why: String, error: NWError?) {
+        debugLog("connection lost: \(why)")
+        if everConnected {
+            scheduleReconnect()
+            return
+        }
+        if let fallback = fallbackTarget, !triedFallback {
+            triedFallback = true
+            debugLog("trying the saved address")
+            open(fallback)
+            return
+        }
+        connection?.cancel()
+        generation += 1
+        status = .failed(error.map(Self.explain) ?? "Couldn't reach the host.")
+    }
+
+    private func markConnected() {
+        status = .connected
+        everConnected = true
+        reconnectAttempt = 0
+        reconnectStarted = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        startFPSCounter()
+        startHeartbeat()
+        sendQualityCeiling()
+        UIApplication.shared.isIdleTimerDisabled = true
+        rememberAddress()
+        debugLog("connected")
+    }
+
+    /// Backoff 0.5, 1, 2, 4, then 8 s; gives up after 2 minutes.
+    private func scheduleReconnect() {
+        guard everConnected, let target, reconnectTask == nil else { return }
+        generation += 1          // ignore the old connection's callbacks
+        connection?.cancel()
+        connection = nil
+        viabilityTask?.cancel()
+        if reconnectStarted == nil { reconnectStarted = Date() }
+        if Date().timeIntervalSince(reconnectStarted!) > 120 {
+            debugLog("gave up reconnecting")
+            let name = hostInfo?.hostName ?? "the host"
+            disconnect()
+            status = .failed("Lost the connection to \(name).")
+            return
+        }
+        reconnectAttempt += 1
+        status = .reconnecting(reconnectAttempt)
+        let delays: [Double] = [0.5, 1, 2, 4, 8]
+        let delay = delays[min(reconnectAttempt - 1, delays.count - 1)]
+        debugLog("reconnect attempt \(reconnectAttempt) in \(delay) s")
+        reconnectTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self.reconnectTask = nil
+            self.open(target)
+        }
+    }
+
+    /// v2 hosts ping every second, so 4 s of silence means the path is dead
+    /// (1.5 s right after the phone changed networks).
+    private func startHeartbeat() {
+        heartbeat?.invalidate()
+        heartbeat = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.status == .connected, case .windowsV2 = self.profile else { return }
+                let silent = Date().timeIntervalSince(self.lastRx)
+                let recentSwitch = self.pathChangedAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+                if silent > 4 || (recentSwitch && silent > 1.5) {
+                    self.connectionLost("no data for \(String(format: "%.1f", silent)) s", error: nil)
+                }
+            }
+        }
+    }
+
+    private func returnedToForeground() {
+        guard status.showsRemote else { return }
+        if Date().timeIntervalSince(lastRx) > 2 {
+            reconnectAttempt = 0
+            reconnectStarted = nil
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            connectionLost("back in the foreground", error: nil)
+        }
+    }
+
+    private func pathUpdated(_ path: NWPath) {
+        let kind: PathKind
+        if path.status != .satisfied { kind = .none }
+        else if path.isConstrained { kind = .constrained }
+        else if path.usesInterfaceType(.cellular) || path.isExpensive { kind = .cellular }
+        else if path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet) { kind = .wifi }
+        else { kind = .other }
+        let changed = lastPath != nil && kind != pathKind
+        lastPath = path
+        pathKind = kind
+        guard changed else { return }
+        debugLog("network is now \(kind.rawValue)")
+        pathChangedAt = Date()
+        if status == .connected { sendQualityCeiling() }
+        // Waiting out a backoff while the network just came back: try now.
+        if case .reconnecting = status, kind != .none, let target, reconnectTask != nil {
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            open(target)
+        }
+    }
+
+    /// Ceiling by network (plan 2): Wi-Fi 12 Mbit/s, 60 fps, 1920 (iPad 2560);
+    /// cellular 4 / 30 / 1600; Low Data Mode or Data saver 1.5 / 24 / 1280.
+    func qualityCeiling() -> (bps: UInt32, fps: UInt8, width: UInt16) {
+        let pad = UIDevice.current.userInterfaceIdiom == .pad
+        if qualityMode == .dataSaver || pathKind == .constrained { return (1_500_000, 24, 1280) }
+        if pathKind == .cellular { return (4_000_000, 30, 1600) }
+        return (12_000_000, 60, pad ? 2560 : 1920)
+    }
+
+    func sendQualityCeiling() {
+        guard isWindowsHost, status == .connected else { return }
+        let c = qualityCeiling()
+        send(.setQuality2, Data.from(u32: c.bps) + Data([c.fps]) + Data.from(u16: c.width) + Data([1]))
+    }
+
+    private func rememberAddress() {
+        guard let id = favoriteID,
+              case .hostPort(let host, _)? = connection?.currentPath?.remoteEndpoint else { return }
+        if case .ipv4(let addr) = host {
+            FavoritesStore.rememberAddress("\(addr)", for: id)
+        }
+    }
+
+    private func debugLog(_ message: String) {
+        #if DEBUG
+        print("[mrw \(Self.stamp.string(from: Date()))] \(message)")
+        #endif
+    }
+
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss.SSS"
+        return f
+    }()
 
     func connect(toHost host: String, port: UInt16 = defaultPort, token: String) {
         guard let p = NWEndpoint.Port(rawValue: port) else { return }
         connect(to: .hostPort(host: NWEndpoint.Host(host), port: p), token: token)
     }
 
-    /// Windows host by host name or IP (a Tailscale MagicDNS name or 100.x address).
-    func connect(toHost host: String, link: PairingLink) {
+    /// Windows host by host name or IP (a Tailscale MagicDNS name or 100.x
+    /// address). `fallbackIP`: the address that worked last time, tried once
+    /// if the name doesn't resolve.
+    func connect(toHost host: String, link: PairingLink, fallbackIP: String? = nil) {
         guard let p = NWEndpoint.Port(rawValue: link.port) else { return }
-        connect(to: .hostPort(host: NWEndpoint.Host(host), port: p), profile: .windowsV2(link))
+        let fallback = fallbackIP.flatMap { $0 == host ? nil : NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: p) }
+        connect(to: .hostPort(host: NWEndpoint.Host(host), port: p), profile: .windowsV2(link), fallback: fallback)
     }
 
     func disconnect() {
+        generation += 1
         connection?.cancel()
         connection = nil
         profile = nil
+        target = nil
+        fallbackTarget = nil
+        everConnected = false
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectStarted = nil
+        reconnectAttempt = 0
+        viabilityTask?.cancel()
+        heartbeat?.invalidate()
+        heartbeat = nil
         rxBuffer.removeAll()
         fpsTimer?.invalidate()
         fpsTimer = nil
         decoder.reset()
         hostInfo = nil
         framesPerSecond = 0
+        rttMs = nil
+        hostMbps = nil
+        rxMbps = 0
+        sessionBytes = 0
+        cursor = nil
+        cursorFromHost = false
+        favoriteID = nil
+        UIApplication.shared.isIdleTimerDisabled = false
         status = .idle
     }
 
-    private func receive(on conn: NWConnection) {
+    private func receive(on conn: NWConnection, gen: Int) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) {
             [weak self] data, _, isComplete, error in
             guard let self else { return }
 
             if let data, !data.isEmpty {
                 Task { @MainActor in
+                    guard gen == self.generation else { return }
+                    self.lastRx = Date()
+                    self.sessionBytes += Int64(data.count)
+                    self.rxWindowBytes += data.count
                     self.rxBuffer.append(data)
                     for (type, payload) in Framing.drain(&self.rxBuffer) {
                         self.handle(type, payload)
@@ -170,9 +440,13 @@ final class RemoteClient: ObservableObject {
             }
             if isComplete || error != nil {
                 conn.cancel()
+                Task { @MainActor in
+                    guard gen == self.generation else { return }
+                    self.connectionLost(isComplete ? "closed by the host" : "receive error", error: error)
+                }
                 return
             }
-            self.receive(on: conn)
+            self.receive(on: conn, gen: gen)
         }
     }
 
@@ -192,10 +466,29 @@ final class RemoteClient: ObservableObject {
         case .helloOK:
             hostInfo = try? JSONDecoder().decode(HostInfo.self, from: payload)
             if case .windowsV2 = profile, status != .connected {
-                status = .connected
-                startFPSCounter()
+                markConnected()
             }
+        case .ping:
+            send(.pong, payload.prefix(8))
+            if payload.count >= 16 {
+                rttMs = Int(payload.u32(8) / 1000)
+                hostMbps = Double(payload.u32(12)) / 1_000_000
+            }
+        case .cursorPos:
+            let p = CGPoint(x: CGFloat(payload.f32(0)), y: CGFloat(payload.f32(4)))
+            cursor = p
+            cursorFromHost = true
+            onCursor?(p)
+        case .clipboardText:
+            let text = String(decoding: payload, as: UTF8.self)
+            UIPasteboard.general.string = text
+            notice = text.isEmpty ? "The PC's clipboard has no text" : "Copied from the PC"
         case .helloFail:
+            // A rejected key won't get better by retrying.
+            everConnected = false
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            target = nil
             let reason = String(decoding: payload, as: UTF8.self)
             switch reason {
             case "screen-recording-denied":
@@ -217,6 +510,8 @@ final class RemoteClient: ObservableObject {
                 guard let self else { return }
                 self.framesPerSecond = self.frameCount
                 self.frameCount = 0
+                self.rxMbps = Double(self.rxWindowBytes) * 8 / 1_000_000
+                self.rxWindowBytes = 0
             }
         }
     }
@@ -256,6 +551,29 @@ final class RemoteClient: ObservableObject {
     /// Relative cursor delta, in points — trackpad mode.
     func sendMouseMoveRelative(dx: Float, dy: Float) {
         send(.mouseMoveRel, Data.from(f32: dx) + Data.from(f32: dy))
+        // A host that doesn't report its pointer (the Mac host): estimate it,
+        // so the trackpad-overlay view can still follow the cursor.
+        if !cursorFromHost, let info = hostInfo, info.displayWidth > 0 {
+            var c = cursor ?? CGPoint(x: 0.5, y: 0.5)
+            c.x = min(max(c.x + CGFloat(dx) / CGFloat(info.displayWidth), 0), 1)
+            c.y = min(max(c.y + CGFloat(dy) / CGFloat(info.displayHeight), 0), 1)
+            cursor = c
+            onCursor?(c)
+        }
+    }
+
+    /// Asks the PC for its clipboard text; the answer lands on this device's
+    /// clipboard (handle(.clipboardText)).
+    func requestHostClipboard() { send(.clipboardRequest) }
+
+    /// Puts this device's clipboard text on the PC's clipboard.
+    func sendClipboardToHost() {
+        guard let text = UIPasteboard.general.string else {
+            notice = "This device's clipboard has no text"
+            return
+        }
+        send(.clipboardText, Data(text.utf8))
+        notice = "Sent to the PC's clipboard"
     }
 
     /// phase: 1 began, 2 changed, 4 ended. modifiers: 1=cmd 2=shift 4=opt 8=ctrl

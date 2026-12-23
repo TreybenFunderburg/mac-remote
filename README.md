@@ -208,8 +208,27 @@ rm -rf .dd
 
 `host-win/` is a Windows host for the same client (protocol v2: pinned TLS 1.3
 plus a key challenge, over Tailscale). See `host-win/README.md` and
-`PLAN-windows-ipad-iphone.md`. In the app, open **Windows PC**, paste the
-`mrw2://` pairing link, and optionally type the PC's Tailscale name or address.
+`PLAN-windows-ipad-iphone.md`. In the app, tap **Scan pairing QR** and scan
+the QR the host writes (`--write-pairing-qr`), or open **Windows PC** and paste
+the `mrw2://` link. Connected hosts are saved under **Favorites** (secrets in
+the Keychain, one item per favorite; the last working 100.x address is tried
+if the name doesn't resolve).
+
+With a Windows host the client also: shows Ctrl/Alt/Shift/Win and the extra
+keys (long-press a modifier to hold it), maps swipes to Win+Ctrl+arrows,
+Win+Tab and Win+D, reconnects by itself after a network change (last frame
+stays up with a banner), sets a quality ceiling from the network (Auto or Data
+saver in the dial menu), shows fps, Mbit/s, RTT and session MB, and moves
+clipboard text both ways (clipboard menu on the key bar).
+
+Layouts (all hosts), chosen per device type and orientation from the layout
+menu and remembered: **Direct touch** (iPhone landscape puts the controls in
+side rails beside the picture; iPad landscape puts them in a strip below),
+**Split with trackpad** (picture at its natural height above a trackpad; the
+default in portrait, and what the foldable's hinge selects), and **Trackpad
+over picture** (the picture is a relative trackpad; pinch zooms this view and
+it pans to follow the cursor). The app's own UI runs at 120 Hz on ProMotion
+(`CADisableMinimumFrameDurationOnPhone`); the stream stays at 60 fps or less.
 
 ## Known limits
 

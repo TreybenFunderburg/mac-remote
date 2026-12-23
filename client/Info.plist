@@ -35,6 +35,10 @@
 	<array>
 		<string>_macremote._tcp</string>
 	</array>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>The camera scans the pairing QR code your PC shows.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>MacRemote finds and connects to your Mac on this Wi-Fi network.</string>
 	<key>UILaunchScreen</key>
