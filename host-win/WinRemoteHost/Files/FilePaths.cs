@@ -61,7 +61,7 @@ static class FilePaths
         var cmp = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
         var r = rootFull.TrimEnd('\\', '/');
         if (string.Equals(full.TrimEnd('\\', '/'), r, cmp)) return true;
-        return full.StartsWith(r + "\\", cmp);
+        return full.StartsWith(r + System.IO.Path.DirectorySeparatorChar, cmp);
     }
 
     /// The Windows path for root + rel, or an error. Every existing component
@@ -119,7 +119,7 @@ static class FilePaths
     /// /mnt/<drive>/... for a Windows drive path.
     public static string? WslPathFor(FileRoot root, string full)
     {
-        var rest = full.Length > root.Path.Length ? full[root.Path.Length..].TrimStart('\\') : "";
+        var rest = full.Length > root.Path.Length ? full[root.Path.Length..].TrimStart('\\', '/') : "";
         if (root.WslPath is { } wp) return rest.Length == 0 ? wp : wp.TrimEnd('/') + "/" + rest.Replace('\\', '/');
         if (full.Length >= 3 && char.IsAsciiLetter(full[0]) && full[1] == ':' && full[2] == '\\')
             return "/mnt/" + char.ToLowerInvariant(full[0]) + "/" + full[3..].Replace('\\', '/');

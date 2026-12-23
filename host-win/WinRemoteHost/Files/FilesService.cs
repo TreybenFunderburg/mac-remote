@@ -623,6 +623,11 @@ sealed class FilesService : IDisposable
             case "inbox":
                 {
                     var root = await InboxRoot();
+                    // One level at a time, so the first send makes cwb-inbox
+                    // too; each level is checked for links before it is used.
+                    var (top, terr) = FilePaths.Resolve(root, Inbox.Folder, mustExist: false);
+                    if (terr is not null) throw new FilesError(terr);
+                    if (!_opt.Dry) Directory.CreateDirectory(top);
                     dirRel = Inbox.Folder + "/" + Inbox.FolderFor(r.Str("session"));
                     var (dir, err) = FilePaths.Resolve(root, dirRel, mustExist: false);
                     if (err is not null) throw new FilesError(err);
