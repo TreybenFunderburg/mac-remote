@@ -29,20 +29,35 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Source C:\pat
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    # Folder holding WinRemoteHost.exe, WinRemoteTray.exe and their DLLs.
-    [string]$Source = (Join-Path $PSScriptRoot 'publish'),
+    # Folder holding WinRemoteHost.exe, WinRemoteTray.exe and their DLLs
+    # (default: publish\ next to this script).
+    [string]$Source,
     [ValidateRange(1, 65535)][int]$Port = 7788,
     # The account the task runs as; defaults to whoever runs this script.
     [string]$User = "$env:USERDOMAIN\$env:USERNAME",
     [switch]$NoStart,
     # Internal: set by the script itself for the elevated half.
     [switch]$ElevatedPart,
-    [string]$AppDir = (Join-Path $env:LOCALAPPDATA 'WinRemoteHost\app'),
+    [string]$AppDir,
     [string]$ElevatedLog
 )
 
+# The elevated half logs from its first line, so a failure is never silent
+# (it runs hidden, and its exit code is all the normal half sees otherwise).
+if ($ElevatedPart -and $ElevatedLog) {
+    try { Start-Transcript -LiteralPath $ElevatedLog -Force -WhatIf:$false | Out-Null } catch { }
+}
+
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 3
+
+# Defaults are set here, not in param(): Windows PowerShell 5.1 leaves
+# $PSScriptRoot empty in param() defaults when run with -File, and the old
+# default (Join-Path $PSScriptRoot 'publish') made every elevated run exit 1
+# during parameter binding, before it could write its log.
+$ScriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+if (-not $Source) { $Source = Join-Path $ScriptDir 'publish' }
+if (-not $AppDir) { $AppDir = Join-Path $env:LOCALAPPDATA 'WinRemoteHost\app' }
 
 $TaskName = 'WinRemoteHost'
 $RuleName = 'WinRemoteHost-Tailscale-In'
@@ -114,11 +129,10 @@ function Invoke-ElevatedPart {
 
 # --- the elevated half, started by the normal half below -------------------
 if ($ElevatedPart) {
-    if ($ElevatedLog) { Start-Transcript -LiteralPath $ElevatedLog -Force | Out-Null }
     $code = 0
     try { Invoke-ElevatedPart; Write-Host 'Elevated steps done.' }
     catch { Write-Host "FAILED: $($_.Exception.Message)"; $code = 1 }
-    finally { if ($ElevatedLog) { Stop-Transcript | Out-Null } }
+    finally { if ($ElevatedLog) { try { Stop-Transcript | Out-Null } catch { } } }
     exit $code
 }
 
@@ -149,7 +163,7 @@ Step $AppDir "Replace the app folder with $($files.Count) files from $Source, pl
     if (Test-Path -LiteralPath $AppDir) { Remove-Item -LiteralPath $AppDir -Recurse -Force }
     New-Item -ItemType Directory -Path $AppDir -Force | Out-Null
     foreach ($f in $files) { Copy-Item -LiteralPath $f.FullName -Destination $AppDir -Force }
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'uninstall.ps1') -Destination $AppDir -Force
+    Copy-Item -LiteralPath (Join-Path $ScriptDir 'uninstall.ps1') -Destination $AppDir -Force
 }
 Step $logDir 'Create the log folder (host.log, install-elevated.log)' { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
 
