@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- Unit tests for the secure-desktop pieces: a plain console runner (no
+         test framework), exit code 0 = all passed. dotnet run -c Release. -->
+    <OutputType>Exe</OutputType>
+    <RootNamespace>Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\WinRemoteHost\WinRemoteHost.csproj" />
+    <!-- Both compile Shared/*.cs; the alias keeps the service's copies apart. -->
+    <ProjectReference Include="..\WinRemoteSvc\WinRemoteSvc.csproj" Aliases="svc" />
+  </ItemGroup>
+</Project>
