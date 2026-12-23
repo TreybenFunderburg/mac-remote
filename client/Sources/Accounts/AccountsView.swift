@@ -15,32 +15,50 @@ struct AccountsView: View {
     @AppStorage("accountsPage") private var page: Page = .cards
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Accounts").font(.pitTitleXL).foregroundStyle(Pit.ink)
-                    Spacer()
-                    PitSegmented(options: [(Page.cards, "Cards"), (Page.usage, "Usage")], selection: $page)
-                        .frame(width: 160)
-                        .accessibilityLabel("Accounts view")
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    // A narrow window (Slide Over, a third of a Split View) puts
+                    // the Cards / Usage switch under the title instead of clipping it.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline) {
+                            title.fixedSize()
+                            Spacer(minLength: 12)
+                            pagePicker
+                        }
+                        VStack(alignment: .leading, spacing: 10) {
+                            title
+                            pagePicker
+                        }
+                    }
+                    .padding(.top, 8)
+                    ForEach(AgentTool.allCases) { tool in
+                        if let plan = store.switchPlans[tool], plan.running { SwitchProgressCard(plan: plan) }
+                        else { SwitchBanner(tool: tool) }
+                    }
+                    if page == .usage {
+                        ForEach(AgentTool.allCases) { tool in UsageSection(tool: tool, onSignIn: startSignIn).id(tool) }
+                    } else {
+                        ForEach(AgentTool.allCases) { tool in section(tool).id(tool) }
+                    }
+                    Text("Names come from this \(deviceName) or the PC's config. Long-press a card to rename it. Tokens never leave the PC.")
+                        .font(.pitFootnote).foregroundStyle(Pit.ink3)
                 }
-                .padding(.top, 8)
-                ForEach(AgentTool.allCases) { tool in
-                    if let plan = store.switchPlans[tool], plan.running { SwitchProgressCard(plan: plan) }
-                    else { SwitchBanner(tool: tool) }
-                }
-                if page == .usage {
-                    ForEach(AgentTool.allCases) { tool in UsageSection(tool: tool, onSignIn: startSignIn) }
-                } else {
-                    ForEach(AgentTool.allCases) { tool in section(tool) }
-                }
-                Text("Names come from this phone or the PC's config. Long-press a card to rename it. Tokens never leave the PC.")
-                    .font(.pitFootnote).foregroundStyle(Pit.ink3)
+                .padding(.horizontal, Pit.margin)
+                .padding(.bottom, 120)
             }
-            .padding(.horizontal, Pit.margin)
-            .padding(.bottom, 120)
+            .scrollIndicators(.hidden)
+            #if DEBUG
+            // Simulator screenshots: `-pitAccountsTool codex` scrolls to that tool.
+            .task {
+                let args = UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)
+                if let raw = args["pitAccountsTool"] as? String, let tool = AgentTool(rawValue: raw) {
+                    try? await Task.sleep(for: .milliseconds(600))
+                    proxy.scrollTo(tool, anchor: .top)
+                }
+            }
+            #endif
         }
-        .scrollIndicators(.hidden)
         .refreshable { store.send(.refreshAccounts) }
         .background(Pit.canvas.ignoresSafeArea())
         .sheet(item: $planFor) { SwitchPlanSheet(target: $0) }
@@ -53,6 +71,16 @@ struct AccountsView: View {
         .onChange(of: store.signIn?.signInId) { _, _ in
             if let f = store.signIn, f.isOpen, signInFor == nil { signInFor = store.account(f.accountId) }
         }
+    }
+
+    private var title: some View {
+        Text("Accounts").font(.pitTitleXL).foregroundStyle(Pit.ink)
+    }
+
+    private var pagePicker: some View {
+        PitSegmented(options: [(Page.cards, "Cards"), (Page.usage, "Usage")], selection: $page)
+            .frame(width: 160)
+            .accessibilityLabel("Accounts view")
     }
 
     private func startSignIn(_ a: AgentAccount) {
@@ -138,27 +166,36 @@ struct UsageRow: View {
 
     var body: some View {
         let a = account
+        let empty = UsageText.emptyReason(a)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
                 if a.active {
                     Circle().fill(Pit.red).frame(width: 8, height: 8).accessibilityHidden(true)
                 }
+                // An email label wraps to a second line, then loses its middle:
+                // the start and the domain always show.
                 Text(store.label(a)).font(.pitTitle).foregroundStyle(Pit.ink)
-                StatusChip(account: a)
-                Spacer()
+                    .lineLimit(2).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
+                let canSignIn = a.state == .signedOut || a.state == .reauth
+                // The Sign in button says it already; no "Sign in" chip beside it.
+                if !canSignIn { StatusChip(account: a).fixedSize() }
                 if a.isSignedIn {
                     Label("\(a.sessionCount)", systemImage: "square.stack.3d.up").font(.pitMono).foregroundStyle(Pit.ink2)
+                        .fixedSize()
                         .accessibilityLabel("\(a.sessionCount) sessions")
-                } else {
+                } else if canSignIn {
                     Button("Sign in", action: onSignIn).font(.pitCaption.weight(.semibold)).foregroundStyle(Pit.redInk)
+                        .fixedSize()
                         .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
                 }
             }
-            if a.isSignedIn {
-                bar(a.fiveHour, "5 h")
-                bar(a.week, "Week")
-            } else if let r = a.reason {
-                Text(r).font(.pitFootnote).foregroundStyle(Pit.ink3)
+            if let empty {
+                Text(empty).font(.pitFootnote).foregroundStyle(Pit.ink2)
+                if let r = a.reason, r != empty { Text(r).font(.pitFootnote).foregroundStyle(Pit.ink3) }
+            } else {
+                ForEach(UsageText.windows(a)) { w in bar(w) }
             }
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
@@ -166,26 +203,82 @@ struct UsageRow: View {
         .accessibilityAddTraits(a.active ? .isSelected : [])
     }
 
-    @ViewBuilder
-    private func bar(_ w: UsageWindow?, _ title: String) -> some View {
-        HStack(spacing: 8) {
-            Text(title).font(.pitCaption).foregroundStyle(Pit.ink2).frame(width: 40, alignment: .leading)
-            UsageBar(pct: w?.pct ?? 0, height: 5).opacity(w == nil ? 0.3 : 1)
-            Text(w.map { "\(Int($0.pct))%" } ?? "–").font(.pitMono).foregroundStyle((w?.pct ?? 0) >= 90 ? Pit.amberInk : Pit.ink)
-                .frame(width: 40, alignment: .trailing)
-            Text(w?.resetsAt.map(resetText) ?? "").font(.pitCaption).foregroundStyle(Pit.ink3)
-                .frame(width: 76, alignment: .trailing)
+    private func bar(_ w: UsageWindow) -> some View {
+        let title = UsageText.title(w)
+        let reset = UsageText.resetDate(w, account: account).map { UsageText.reset($0) }
+        let maxed = w.pct >= 100
+        let gauge = HStack(spacing: 8) {
+            Text(title).font(.pitCaption).foregroundStyle(Pit.ink2).lineLimit(1).frame(width: 40, alignment: .leading)
+            UsageBar(pct: w.pct, height: 5).frame(minWidth: 80)
+            Text("\(Int(w.pct))%").font(.pitMono).foregroundStyle(w.pct >= 90 ? Pit.amberInk : Pit.ink)
+                .fixedSize().frame(minWidth: 40, alignment: .trailing)
+        }
+        let resetLabel = Text(reset ?? (maxed ? "reset time unknown" : ""))
+            .font(.pitCaption).foregroundStyle(maxed ? Pit.amberInk : Pit.ink3)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                gauge
+                // One width for every row, so the bars line up.
+                resetLabel.fixedSize().frame(minWidth: 124, alignment: .leading)
+            }
+            VStack(alignment: .trailing, spacing: 2) {
+                gauge
+                resetLabel.lineLimit(1)
+            }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title): \(w.map { "\(Int($0.pct)) percent used" } ?? "no data")\(w?.resetsAt.map { ", resets " + resetText($0) } ?? "")")
+        .accessibilityLabel("\(w.label): \(Int(w.pct)) percent used\(reset.map { ", " + $0 } ?? "")")
+    }
+}
+
+/// Words for the Usage page, kept out of the views so they can be tested.
+enum UsageText {
+    /// Why a row has no bars, or nil when it has some to show.
+    static func emptyReason(_ a: AgentAccount) -> String? {
+        switch a.state {
+        case .signedOut: return "Sign in to use"
+        case .reauth: return "Sign in again to use"
+        case .pending: return a.windows.isEmpty ? "Checking usage…" : nil
+        default: return a.windows.isEmpty ? "No usage data yet" : nil
+        }
     }
 
-    private func resetText(_ d: Date) -> String {
-        let s = d.timeIntervalSinceNow
-        if s <= 0 { return "now" }
-        if s < 3600 { return "in \(Int(s / 60))m" }
-        if s < 86400 { return "in \(Int(s / 3600))h \(Int(s.truncatingRemainder(dividingBy: 3600) / 60))m" }
-        return d.formatted(.dateTime.weekday(.abbreviated).hour())
+    /// The 5-hour window first, then the week, then any other (a model's cap).
+    static func windows(_ a: AgentAccount) -> [UsageWindow] {
+        func rank(_ w: UsageWindow) -> Int { w.key == "5h" ? 0 : (w.key == "week" ? 1 : 2) }
+        return a.windows.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+    }
+
+    static func title(_ w: UsageWindow) -> String {
+        switch w.key {
+        case "5h": return "5 h"
+        case "week": return "Week"
+        default: return w.label
+        }
+    }
+
+    /// The window's own reset time; for a maxed account without one, when
+    /// the helper says it has room again.
+    static func resetDate(_ w: UsageWindow, account: AgentAccount) -> Date? {
+        w.resetsAt ?? (w.pct >= 100 ? account.backAt : nil)
+    }
+
+    /// "resets in 42m" and "resets in 5h 10m" within a day, then
+    /// "resets Thu 2 PM" (minutes only when not on the hour).
+    static func reset(_ d: Date, now: Date = Date(), locale: Locale = .autoupdatingCurrent,
+                      timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        let s = d.timeIntervalSince(now)
+        if s <= 60 { return "resets now" }
+        if s < 3600 { return "resets in \(Int(s / 60))m" }
+        if s < 86400 { return "resets in \(Int(s / 3600))h \(Int(s.truncatingRemainder(dividingBy: 3600) / 60))m" }
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = timeZone
+        let base = Date.FormatStyle(locale: locale, calendar: cal, timeZone: timeZone)
+        // Day and time apart: together ICU writes "Thu, 2 PM".
+        let day = d.formatted(base.weekday(.abbreviated))
+        let time = d.formatted(cal.component(.minute, from: d) != 0 ? base.hour().minute() : base.hour())
+        // ICU puts a narrow no-break space before AM/PM; a plain space reads the same.
+        return "resets \(day) \(time)".replacingOccurrences(of: "\u{202F}", with: " ")
     }
 }
 
@@ -295,13 +388,17 @@ struct AccountCardView: View {
                     .frame(width: 40, height: 40).background(Pit.surface3, in: RoundedRectangle(cornerRadius: 12))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(store.label(a)).font(.pitTitle).foregroundStyle(Pit.ink)
+                        .lineLimit(2).truncationMode(.middle)
                     Text(subtitle).font(.pitFootnote).foregroundStyle(Pit.ink2).lineLimit(2)
                 }
-                Spacer()
-                chip
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
+                chip.fixedSize()
             }
-            if a.isSignedIn {
-                ForEach(a.windows) { w in
+            if a.isSignedIn, let empty = UsageText.emptyReason(a) {
+                Text(empty).font(.pitFootnote).foregroundStyle(Pit.ink2)
+            } else if a.isSignedIn {
+                ForEach(UsageText.windows(a)) { w in
                     HStack(spacing: 10) {
                         Text(w.label).font(.pitFootnote).foregroundStyle(Pit.ink2).frame(width: 64, alignment: .leading)
                         UsageBar(pct: w.pct)
@@ -584,9 +681,10 @@ struct RenameSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Rename \(store.label(account))").font(.pitHeadline).foregroundStyle(Pit.ink)
+                .lineLimit(2).truncationMode(.middle)
             TextField(AccountLabels.defaultLabel(tool: account.tool, index: account.index), text: $name)
                 .font(.pitBody).padding(14).background(Pit.surface2, in: RoundedRectangle(cornerRadius: 12))
-            Text("Shown on this phone only. Leave it empty to use \(AccountLabels.defaultLabel(tool: account.tool, index: account.index)). Never an email.")
+            Text("Shown on this \(deviceName) only, up to \(AccountLabels.maxLength) characters. Leave it empty to use the PC's name or \(AccountLabels.defaultLabel(tool: account.tool, index: account.index)).")
                 .font(.pitFootnote).foregroundStyle(Pit.ink2)
             Button {
                 store.renameAccount(account.id, to: name)

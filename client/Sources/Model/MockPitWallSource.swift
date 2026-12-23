@@ -127,9 +127,17 @@ final class MockPitWallSource: PitWallSource {
         // Account 2 is the active one in this fake data; fix the counts to match.
         list[0].sessionCount = 3; list[0].waitingCount = 0
         list[1].sessionCount = 3; list[1].waitingCount = 2
-        list.append(AgentAccount(id: "x1", tool: .codex, index: 1, label: nil, state: .ok, plan: "Pro",
-                                 windows: [UsageWindow(key: "week", label: "Week", pct: 31, resetsAt: days(3))],
-                                 sessionCount: 1, waitingCount: 0, active: true, inUseByOther: false, checkedAt: now))
+        // Hosts may label accounts with their email (up to 64 characters):
+        // made-up long ones, to prove the layouts wrap instead of clipping.
+        list[1].label = "first.middle.lastname.longest-example+claude-max@example.com"
+        list[5].label = "night-shift.example.account@example.org"
+        // A maxed week shows when it resets (the helper's chip, as live).
+        list[4].chip = "maxed"
+        list[4].windows[0].resetsAt = days(2).addingTimeInterval(3600 * 3)
+        // Codex reports no usage windows, as live: the rows say so.
+        list.append(AgentAccount(id: "x1", tool: .codex, index: 1, label: "codex.builder.example-address@example.net",
+                                 state: .ok, plan: "Pro",
+                                 windows: [], sessionCount: 1, waitingCount: 0, active: true, inUseByOther: false, checkedAt: now))
         list.append(AgentAccount(id: "x2", tool: .codex, index: 2, label: nil, state: .signedOut, plan: nil,
                                  windows: [], sessionCount: 0, waitingCount: 0, active: false, inUseByOther: false, checkedAt: nil))
         list.append(AgentAccount(id: "x3", tool: .codex, index: 3, label: nil, state: .ok, plan: "Plus",

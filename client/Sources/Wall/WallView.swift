@@ -164,23 +164,34 @@ struct AccountsStrip: View {
         return out
     }
 
+    /// Label and numbers on one line, the bar under them: a long label (the
+    /// account's email) gets the full width, wraps once, then loses its middle.
     private func row(_ a: AgentAccount) -> some View {
         let _ = store.labelsVersion
         let pct = a.week?.pct ?? a.peakPct
-        return HStack(spacing: 10) {
-            Image(systemName: a.tool.symbol).font(.caption).foregroundStyle(Pit.ink3).frame(width: 16)
-            Text(store.label(a)).font(.pitCaption).foregroundStyle(Pit.ink).frame(width: 74, alignment: .leading).lineLimit(1)
-            if a.active {
-                Text("Active").font(.pitLabel).foregroundStyle(Pit.redInk)
-            } else {
-                Text("Next").font(.pitLabel).foregroundStyle(Pit.ink3)
+        let hasUsage = !a.windows.isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Image(systemName: a.tool.symbol).font(.caption).foregroundStyle(Pit.ink3).frame(width: 16)
+                Text(store.label(a)).font(.pitCaption).foregroundStyle(Pit.ink)
+                    .lineLimit(2).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
+                Text(a.active ? "Active" : "Next").font(.pitLabel).foregroundStyle(a.active ? Pit.redInk : Pit.ink3)
+                    .fixedSize()
+                Text(hasUsage ? "\(Int(pct))%" : "–").font(.pitMono).foregroundStyle(pct >= 90 ? Pit.amberInk : Pit.ink)
+                    .fixedSize().frame(minWidth: 42, alignment: .trailing).contentTransition(.numericText(value: pct))
             }
-            UsageBar(pct: pct)
-            Text("\(Int(pct))%").font(.pitMono).foregroundStyle(pct >= 90 ? Pit.amberInk : Pit.ink)
-                .frame(width: 42, alignment: .trailing).contentTransition(.numericText(value: pct))
+            if hasUsage {
+                UsageBar(pct: pct).padding(.leading, 24)
+            } else {
+                Text(UsageText.emptyReason(a) ?? "No usage data yet").font(.pitFootnote).foregroundStyle(Pit.ink3)
+                    .padding(.leading, 24)
+            }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(store.label(a))\(a.active ? ", active" : ", next best"), \(Int(pct)) percent of the week used")
+        .accessibilityLabel("\(store.label(a))\(a.active ? ", active" : ", next best"), "
+                            + (hasUsage ? "\(Int(pct)) percent of the week used" : (UsageText.emptyReason(a) ?? "no usage data yet")))
     }
 }
 
@@ -196,7 +207,9 @@ struct TelemetryStrip: View {
             ("Busy", "\(store.busy.count)", Pit.goInk, .busy),
             ("Waiting", "\(store.waiting.count)", Pit.redInk, .waiting),
             ("Idle", "\(store.idle.count)", Pit.ink, .idle),
-            ("\(store.activeAccount(.claude).map(store.label) ?? "Claude"), week", "\(Int(week))%", week >= 90 ? Pit.amberInk : Pit.ink, nil),
+            // The account's name (often its email) is in the strip above; a
+            // quarter-width cell can't hold it.
+            ("Claude week", "\(Int(week))%", week >= 90 ? Pit.amberInk : Pit.ink, nil),
         ]
         let columns = typeSize.isAccessibilitySize ? 2 : 4
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: columns), spacing: 0) {
