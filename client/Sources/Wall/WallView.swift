@@ -10,6 +10,7 @@ struct WallView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        ScrollViewReader { reader in
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 WallHeader()
@@ -22,6 +23,7 @@ struct WallView: View {
                 PitBoard(onJump: router.jumpIn, onOpen: router.openSession, onReply: router.reply)
                     .stagger(2, appeared)
                 HealthCard()
+                    .id("health")
                     .stagger(3, appeared)
                 TelemetryStrip()
                     .stagger(3, appeared)
@@ -35,6 +37,15 @@ struct WallView: View {
             .padding(.bottom, 120)
         }
         .scrollIndicators(.hidden)
+        #if DEBUG
+        // `-pitHealth YES`: the Wall scrolled to the Health card (screenshots).
+        .task {
+            guard UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["pitHealth"] != nil else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            reader.scrollTo("health", anchor: .top)
+        }
+        #endif
+        }
         .background(Pit.canvas.ignoresSafeArea())
         .onAppear { store.wantAway(true) }
         .onDisappear { store.wantAway(false) }
