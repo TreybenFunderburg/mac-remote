@@ -36,10 +36,18 @@ sealed class Encoder : IDisposable
     volatile bool _stopping;
     readonly ManualResetEventSlim _drained = new(false);
     readonly IMFSample[] _samples;
+    readonly Action<string> _log;
+    volatile int _pendingBitrate;
+
+    /// The bitrate the encoder is running at (changes with SetBitrate).
+    public int Bitrate { get; private set; }
+
+    /// Changes the CBR target; applied before the next frame is submitted.
+    public void SetBitrate(int bps) => _pendingBitrate = bps;
 
     public Encoder(ID3D11Device device, int width, int height, int fps, int bitrate, int poolSize, Action<string> log)
     {
-        Width = width; Height = height; Fps = fps;
+        Width = width; Height = height; Fps = fps; Bitrate = bitrate; _log = log;
         MediaFactory.MFStartup(false).CheckError();
 
         var reg = new RegisterTypeInfo { GuidMajorType = MF.MediaTypeVideo, GuidSubtype = MF.VideoFormatH264 };
@@ -164,6 +172,14 @@ sealed class Encoder : IDisposable
         }
         sample.SampleTime = sampleTime;
         sample.SampleDuration = 10_000_000L / Fps;
+        int pb = _pendingBitrate;
+        if (pb != 0 && _codecApi != IntPtr.Zero)
+        {
+            _pendingBitrate = 0;
+            int hr = SetCodecValue(MF.CodecMeanBitRate, (uint)pb, false);
+            if (hr < 0) _log($"encoder refused a bitrate change (0x{hr:X8})");
+            else Bitrate = pb;
+        }
         if (forceKeyframe && _codecApi != IntPtr.Zero) SetCodecValue(MF.CodecForceKeyFrame, 1, false);
         _mft.ProcessInput(0, sample, 0);
     }

@@ -164,7 +164,13 @@ sealed class Capture : IDisposable
     byte[] _ptrMode = [];              // 0 transparent, 1 alpha blend, 2 XOR
     byte[] _shapeBuf = new byte[64 * 1024];
 
+    int _hotX, _hotY;
+
     public (bool visible, int x, int y) Pointer => (_ptrVisible, _ptrX, _ptrY);
+
+    /// The pointer's hot spot as a fraction of the captured display.
+    public (bool visible, float nx, float ny) PointerNormalized =>
+        (_ptrVisible, (float)((_ptrX + _hotX) / (double)SourceWidth), (float)((_ptrY + _hotY) / (double)SourceHeight));
 
     /// Waits up to `timeoutMs` for a desktop or pointer update. A new image is
     /// copied into `_bgra`; pointer-only updates report PointerChanged.
@@ -238,6 +244,7 @@ sealed class Capture : IDisposable
                 }
             }
         _ptrW = w; _ptrH = h; _ptrColor = color; _ptrMode = mode;
+        _hotX = si.HotSpot.X; _hotY = si.HotSpot.Y;
     }
 
     /// Builds `_composed` (desktop + pointer) and converts it to NV12 into the

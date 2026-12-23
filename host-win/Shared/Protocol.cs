@@ -26,6 +26,11 @@ public enum MessageType : byte
     // v2, client -> host
     SelectDisplay = 0x21,
     SetQuality2 = 0x22,
+    /// Empty. Asks for the PC's clipboard text; answered with ClipboardText.
+    ClipboardRequest = 0x23,
+    /// UTF-8 text, both directions: host -> client answers ClipboardRequest;
+    /// client -> host puts the text on the PC's clipboard.
+    ClipboardText = 0x24,
     Pong = 0x25,
 
     // host -> client
@@ -41,8 +46,12 @@ public enum MessageType : byte
     AuthChallenge = 0x07,
     /// [u8] 1 locked, 2 unlocked, 3 secure desktop, 4 capture lost, 5 displays changed
     HostStatus = 0x08,
-    /// [u64 host microseconds], echoed back as pong
+    /// [u64 host microseconds][u32 last RTT microseconds][u32 current bitrate bps],
+    /// sent every second. The client echoes the first 8 bytes as pong. Also the heartbeat.
     Ping = 0x09,
+    /// [f32 nx][f32 ny][u8 visible]: where the PC's pointer is, normalized to the
+    /// streamed display. Sent when it moves, at most once per video frame.
+    CursorPos = 0x0A,
 }
 
 public sealed class HostInfo

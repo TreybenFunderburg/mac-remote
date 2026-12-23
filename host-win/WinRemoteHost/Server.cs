@@ -75,6 +75,8 @@ sealed class Server
         }
         using var reg = ct.Register(() => listeners.ForEach(l => l.Stop()));
         _ = Task.Run(() => StatsLoop(ct), ct);
+        _ = Task.Run(() => AdaptLoop(ct), ct);
+        _ = Task.Run(() => PingLoop(ct), ct);
         await Task.WhenAll(listeners.Select(l => AcceptLoop(l, ct)));
     }
 
@@ -140,7 +142,7 @@ sealed class Server
             }
 
             var injector = new InputInjector(_opt.DryInput, _opt.ScrollFactor, _opt.PointerScale, _log) { Verbose = _opt.InputLog };
-            session = new Session(ssl, who, injector, _log);
+            session = new Session(ssl, tcp.Client, who, injector, _log, _opt);
             Activate(session);
             await session.RunAsync(this, ct);
         }
@@ -166,6 +168,52 @@ sealed class Server
         }
     }
 
+    // Quality: the client sets ceilings (setQuality2, or setQuality for a fixed
+    // rate); with Auto on, the host adapts below them (AdaptLoop).
+    int _ceilBps, _ceilFps, _ceilWidth;
+    bool _auto = true;
+    long _lastRebuild;
+
+    Streamer CreateStreamer(int maxWidth, int fps, int bps)
+    {
+        var st = new Streamer(fps, bps, maxWidth, _opt.ConstantRate, _log, _opt.TestAllKeyframes);
+        st.Config += cfg =>
+        {
+            _lastConfig = cfg;
+            var a = _active;
+            if (a is { Ready: true }) a.Enqueue(MessageType.VideoConfig, cfg);
+        };
+        st.Frame += (f, key) =>
+        {
+            var a = _active;
+            if (a is { Ready: true }) a.EnqueueFrame(f, key);
+        };
+        st.PointerMoved += (vis, nx, ny) =>
+        {
+            var a = _active;
+            if (a is not { Ready: true }) return;
+            var b = new byte[9];
+            BinaryPrimitives.WriteSingleBigEndian(b, nx);
+            BinaryPrimitives.WriteSingleBigEndian(b.AsSpan(4), ny);
+            b[8] = (byte)(vis ? 1 : 0);
+            a.Enqueue(MessageType.CursorPos, b);
+        };
+        st.Status += msg => _log(msg);
+        return st;
+    }
+
+    /// Replaces the streamer with one at a new size or frame rate. Call under _gate.
+    void RebuildStreamer(int maxWidth, int fps, int bps, string why)
+    {
+        var old = _streamer;
+        _streamer = null;
+        _lastConfig = null;
+        try { old?.Dispose(); } catch (Exception e) { _log($"releasing capture failed: {e.Message}"); }
+        _streamer = CreateStreamer(maxWidth, fps, bps);
+        _lastRebuild = Environment.TickCount64;
+        _log($"video now {_streamer.Width}x{_streamer.Height} {fps} fps {bps / 1e6:0.0#} Mbit/s ({why})");
+    }
+
     /// A new client displaces the old one only after it authenticates.
     void Activate(Session s)
     {
@@ -178,21 +226,10 @@ sealed class Server
             _idleStop = null;
             if (_streamer is null)
             {
-                _streamer = new Streamer(_opt.Fps, _opt.Bitrate, _opt.MaxWidth, _opt.ConstantRate, _log);
-                _log($"streaming {_streamer.OutputName} at {_streamer.Width}x{_streamer.Height} {_opt.Fps} fps, " +
-                     $"{_opt.Bitrate / 1_000_000.0:0.#} Mbit/s via {_streamer.EncoderName}");
-                _streamer.Config += cfg =>
-                {
-                    _lastConfig = cfg;
-                    var a = _active;
-                    if (a is { Ready: true }) a.Enqueue(MessageType.VideoConfig, cfg);
-                };
-                _streamer.Frame += (f, key) =>
-                {
-                    var a = _active;
-                    if (a is { Ready: true }) a.EnqueueFrame(f, key);
-                };
-                _streamer.Status += msg => _log(msg);
+                if (_ceilBps == 0) { _ceilBps = _opt.Bitrate; _ceilFps = _opt.Fps; _ceilWidth = _opt.MaxWidth; }
+                _streamer = CreateStreamer(_ceilWidth, _ceilFps, _ceilBps);
+                _log($"streaming {_streamer.OutputName} at {_streamer.Width}x{_streamer.Height} {_ceilFps} fps, " +
+                     $"{_ceilBps / 1_000_000.0:0.#} Mbit/s via {_streamer.EncoderName}");
             }
             // helloOK goes first, then the parameter sets, then a fresh keyframe.
             // Video for this session is gated on Ready so nothing overtakes helloOK.
@@ -222,6 +259,129 @@ sealed class Server
         }
         old?.Close();
         _log($"client connected ({s.Who})");
+    }
+
+    /// setQuality2 / setQuality from the client: new ceilings. Auto adapts below them.
+    internal void ApplyQuality(Session s, int maxBps, int maxFps, int maxWidth, bool auto)
+    {
+        lock (_gate)
+        {
+            if (!ReferenceEquals(_active, s) || _streamer is null) return;
+            _ceilBps = Math.Clamp(maxBps, MinBps, 50_000_000);
+            _ceilFps = Math.Clamp(maxFps, 5, 60);
+            _ceilWidth = Math.Clamp(maxWidth, 640, 3840);
+            _auto = auto;
+            int bps = auto ? Math.Min(_streamer.Bitrate, _ceilBps) : _ceilBps;
+            _log($"client ceiling: {_ceilBps / 1e6:0.0#} Mbit/s, {_ceilFps} fps, {_ceilWidth} px wide, auto {(auto ? "on" : "off")}");
+            int width = auto ? WidthFor(bps, _ceilWidth, _streamer.MaxWidth) : _ceilWidth;
+            if (width != _streamer.MaxWidth || _ceilFps != _streamer.Fps)
+                RebuildStreamer(width, _ceilFps, bps, "client ceiling");
+            else
+                _streamer.SetBitrate(bps);
+        }
+    }
+
+    const int MinBps = 300_000;
+
+    /// Step the picture down at low bitrates (plan 2, adaptive bitrate), with
+    /// hysteresis so it doesn't flap: down below 1.5 / 0.6 Mbit/s, back up above 2.0 / 0.9.
+    static int WidthFor(int bps, int ceiling, int current)
+    {
+        int target = bps < 600_000 ? 960 : bps < 1_500_000 ? 1280 : ceiling;
+        if (target > current)
+        {
+            // Going up needs a margin above the threshold.
+            if (current <= 960 && bps < 900_000) target = current;
+            else if (current <= 1280 && bps < 2_000_000) target = Math.Min(1280, ceiling);
+        }
+        return Math.Min(target, ceiling);
+    }
+
+    /// Every 500 ms: measures the send queue and RTT and adapts the bitrate.
+    /// Queue over 150 ms of video, or RTT 250 ms above its recent floor: x0.7 and
+    /// halve the capture rate. Queue over 1 s: drop queued video, x0.5, new IDR.
+    /// After 3 clean seconds: x1.1 per second up to the ceiling.
+    async Task AdaptLoop(CancellationToken ct)
+    {
+        long cleanSince = Environment.TickCount64;
+        long lastStep = 0;
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(500, ct);
+            lock (_gate)
+            {
+                var s = _active;
+                var st = _streamer;
+                if (s is null || st is null || !_auto) { cleanSince = Environment.TickCount64; continue; }
+                long now = Environment.TickCount64;
+                int bps = st.Bitrate;
+                double queueMs = s.QueuedBytes * 8000.0 / Math.Max(bps, MinBps);
+                double rttMs = s.RttMs, floorMs = s.RttFloorMs;
+                bool rttHigh = rttMs > 0 && floorMs > 0 && rttMs > floorMs + 250;
+                int next = bps;
+                string? why = null;
+                if (queueMs > 1000)
+                {
+                    s.FlushVideo();
+                    st.RequestKeyframe();
+                    next = Math.Max(MinBps, bps / 2);
+                    st.CaptureFps = Math.Max(5, _ceilFps / 2);
+                    why = $"queue {queueMs:0} ms: dropped queued video";
+                    cleanSince = now;
+                }
+                else if (queueMs > 150 || rttHigh)
+                {
+                    if (now - lastStep >= 500)
+                    {
+                        next = Math.Max(MinBps, (int)(bps * 0.7));
+                        st.CaptureFps = Math.Max(5, _ceilFps / 2);
+                        why = queueMs > 150 ? $"queue {queueMs:0} ms" : $"rtt {rttMs:0} ms (floor {floorMs:0})";
+                    }
+                    cleanSince = now;
+                }
+                else if (now - cleanSince >= 3000)
+                {
+                    st.CaptureFps = _ceilFps;
+                    if (bps < _ceilBps && now - lastStep >= 1000)
+                    {
+                        next = Math.Min(_ceilBps, (int)(bps * 1.1) + 1);
+                        why = "clean";
+                    }
+                }
+                s.TuneSendBuffer(next, floorMs);
+                if (next != bps)
+                {
+                    lastStep = now;
+                    _log($"adapt: {bps / 1e6:0.00} -> {next / 1e6:0.00} Mbit/s ({why})");
+                    int width = WidthFor(next, _ceilWidth, st.MaxWidth);
+                    if (width != st.MaxWidth && now - _lastRebuild > 5000)
+                        RebuildStreamer(width, _ceilFps, next, $"bitrate {next / 1e6:0.00} Mbit/s");
+                    else
+                        st.SetBitrate(next);
+                }
+            }
+        }
+    }
+
+    /// Every second: ping the active client (RTT, and the heartbeat). A client
+    /// silent for 10 s is dropped, which releases its keys and buttons.
+    async Task PingLoop(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            await Task.Delay(1000, ct);
+            Session? s;
+            int bps;
+            lock (_gate) { s = _active; bps = _streamer?.Bitrate ?? 0; }
+            if (s is null || !s.Ready) continue;
+            if (s.SilentMs > 10_000)
+            {
+                _log($"{s.Who}: no reply for {s.SilentMs / 1000} s; closing the session");
+                s.Close();
+                continue;
+            }
+            s.SendPing(bps);
+        }
     }
 
     void Deactivate(Session s)
@@ -260,53 +420,80 @@ sealed class Server
         {
             await Task.Delay(5000, ct);
             Streamer? s;
-            lock (_gate) s = _streamer;
+            Session? a;
+            lock (_gate) { s = _streamer; a = _active; }
             proc.Refresh();
             string mem = $"ws {proc.WorkingSet64 / 1048576} MB, private {proc.PrivateMemorySize64 / 1048576} MB";
             if (s is null) continue;
             var (frames, bytes, meanMs, maxMs) = s.TakeStats();
             _log($"stats: {frames / 5.0:0.0} fps, {bytes * 8 / 5.0 / 1e6:0.00} Mbit/s, " +
-                 $"encode {meanMs:0.0} ms mean / {maxMs:0.0} max, {mem}");
+                 $"encode {meanMs:0.0} ms mean / {maxMs:0.0} max, target {s.Bitrate / 1e6:0.00} Mbit/s " +
+                 $"{s.Width}x{s.Height}@{s.CaptureFps}" +
+                 (a is null ? "" : $", rtt {a.RttMs:0} ms, queue {a.QueuedBytes / 1024} KB") + $", {mem}");
         }
     }
 
     public sealed record Options(int Port, int Fps, int Bitrate, int MaxWidth, bool LoopbackOnly, int IdleGraceSeconds,
-        bool ConstantRate, bool DryInput, bool InputLog, double ScrollFactor, double PointerScale, bool FocusDetection);
+        bool ConstantRate, bool DryInput, bool InputLog, double ScrollFactor, double PointerScale, bool FocusDetection,
+        bool TestAllKeyframes = false, double TestStallAfterSeconds = 0, double TestStallSeconds = 0);
 }
 
 /// One authenticated client: a bounded send queue drained by a writer task,
-/// and a reader that handles control messages (input arrives in M2).
+/// and a reader that handles input and control messages.
 sealed class Session
 {
     public string Who { get; }
     readonly SslStream _ssl;
     readonly Action<string> _log;
-    readonly Channel<byte[]> _queue = Channel.CreateUnbounded<byte[]>(new UnboundedChannelOptions { SingleReader = true });
+    readonly Server.Options _opt;
+    readonly record struct Item(byte[] Frame, bool IsVideo, int Gen);
+    readonly Channel<Item> _queue = Channel.CreateUnbounded<Item>(new UnboundedChannelOptions { SingleReader = true });
     long _queuedBytes;
     bool _waitForKey;
+    volatile int _flushGen;
     readonly CancellationTokenSource _cts = new();
     Server? _server;
+    readonly long _created = Environment.TickCount64;
+    long _lastHeard = Environment.TickCount64;
+    double _rttMs, _rttFloorMs;
+    readonly Queue<(long at, double ms)> _rttWindow = new();
+    static int s_stallUsed;   // test hook: the stall applies to one session per process
+    long _stallFrom = long.MaxValue, _stallUntil;
 
-    // If more than this is waiting, the network can't keep up: drop queued
+    // Backstop for the adaptive loop: if more than this is waiting, drop queued
     // video, skip deltas until the next keyframe, and ask for one. Never drop a
     // single delta frame on its own: the next one would decode corrupt.
     const long MaxQueuedBytes = 1_500_000;
 
     readonly InputInjector _input;
+    readonly Socket _socket;
+    int _sendBuffer;
 
-    public Session(SslStream ssl, string who, InputInjector input, Action<string> log)
+    public Session(SslStream ssl, Socket socket, string who, InputInjector input, Action<string> log, Server.Options opt)
     {
-        _ssl = ssl; Who = who; _input = input; _log = log;
+        _ssl = ssl; _socket = socket; Who = who; _input = input; _log = log; _opt = opt;
+        if (opt.TestStallSeconds > 0 && Interlocked.Exchange(ref s_stallUsed, 1) == 0)
+        {
+            _stallFrom = _created + (long)(opt.TestStallAfterSeconds * 1000);
+            _stallUntil = _stallFrom + (long)(opt.TestStallSeconds * 1000);
+        }
     }
 
     /// Set once helloOK is queued; video is withheld until then.
     public volatile bool Ready;
 
-    public void Enqueue(MessageType type, byte[] payload)
+    public long QueuedBytes => Interlocked.Read(ref _queuedBytes);
+    public double RttMs => _rttMs;
+    /// Lowest RTT seen in the last 30 s: the path's base latency.
+    public double RttFloorMs => _rttFloorMs;
+    public long SilentMs => Environment.TickCount64 - Interlocked.Read(ref _lastHeard);
+
+    public void Enqueue(MessageType type, byte[] payload) => Push(Framing.Encode(type, payload), false);
+
+    void Push(byte[] frame, bool isVideo)
     {
-        var frame = Framing.Encode(type, payload);
         Interlocked.Add(ref _queuedBytes, frame.Length);
-        _queue.Writer.TryWrite(frame);
+        _queue.Writer.TryWrite(new Item(frame, isVideo, _flushGen));
     }
 
     public void EnqueueFrame(byte[] payload, bool isKey)
@@ -323,10 +510,55 @@ sealed class Session
                 return;
             }
         }
-        Enqueue(MessageType.VideoFrame, payload);
+        Push(Framing.Encode(MessageType.VideoFrame, payload), true);
+    }
+
+    /// Drops every queued video frame and waits for the next keyframe.
+    public void FlushVideo()
+    {
+        lock (this)
+        {
+            _flushGen++;
+            _waitForKey = true;
+        }
+    }
+
+    public void SendPing(int bps)
+    {
+        var b = new byte[16];
+        BinaryPrimitives.WriteInt64BigEndian(b, Stopwatch.GetTimestamp() * 1_000_000 / Stopwatch.Frequency);
+        BinaryPrimitives.WriteUInt32BigEndian(b.AsSpan(8), (uint)Math.Min(uint.MaxValue, Math.Max(0, _rttMs * 1000)));
+        BinaryPrimitives.WriteUInt32BigEndian(b.AsSpan(12), (uint)bps);
+        Enqueue(MessageType.Ping, b);
+    }
+
+    void OnPong(byte[] p)
+    {
+        if (p.Length < 8) return;
+        long sent = BinaryPrimitives.ReadInt64BigEndian(p);
+        long nowUs = Stopwatch.GetTimestamp() * 1_000_000 / Stopwatch.Frequency;
+        double ms = (nowUs - sent) / 1000.0;
+        if (ms < 0 || ms > 60_000) return;
+        _rttMs = ms;
+        long now = Environment.TickCount64;
+        _rttWindow.Enqueue((now, ms));
+        while (_rttWindow.Count > 0 && now - _rttWindow.Peek().at > 30_000) _rttWindow.Dequeue();
+        _rttFloorMs = _rttWindow.Min(x => x.ms);
     }
 
     public void Close() => _cts.Cancel();
+
+    /// Keeps the kernel send buffer near 150 ms of video (or two base RTTs,
+    /// enough to fill the path). A fixed 256 KB buffer is 1.4 s of video at
+    /// 1.5 Mbit/s: lag our own queue can't see or drop.
+    public void TuneSendBuffer(int bps, double rttFloorMs)
+    {
+        double secs = Math.Max(0.15, 2 * rttFloorMs / 1000);
+        int size = (int)Math.Clamp(bps / 8.0 * secs, 16 * 1024, 512 * 1024);
+        if (_sendBuffer != 0 && Math.Abs(size - _sendBuffer) < _sendBuffer / 4) return;
+        try { _socket.SendBufferSize = size; _sendBuffer = size; }
+        catch (Exception) { }
+    }
 
     public async Task RunAsync(Server server, CancellationToken ct)
     {
@@ -342,14 +574,27 @@ sealed class Session
         try { await Task.WhenAll(writer, reader); } catch { }
     }
 
+    /// Test hook (--test-stall): stop sending and reading for a while, the way
+    /// a dead network path behaves, without closing the socket.
+    async Task StallIfDue(CancellationToken ct)
+    {
+        long now = Environment.TickCount64;
+        if (now < _stallFrom || now >= _stallUntil) return;
+        _log($"{Who}: TEST stall: sending and reading paused for {(_stallUntil - now) / 1000.0:0.#} s");
+        await Task.Delay((int)(_stallUntil - now), ct);
+        _log($"{Who}: TEST stall over");
+    }
+
     async Task WriteLoop(CancellationToken ct)
     {
         try
         {
-            await foreach (var frame in _queue.Reader.ReadAllAsync(ct))
+            await foreach (var item in _queue.Reader.ReadAllAsync(ct))
             {
-                await _ssl.WriteAsync(frame, ct);
-                Interlocked.Add(ref _queuedBytes, -frame.Length);
+                await StallIfDue(ct);
+                if (!item.IsVideo || item.Gen == _flushGen)
+                    await _ssl.WriteAsync(item.Frame, ct);
+                Interlocked.Add(ref _queuedBytes, -item.Frame.Length);
             }
         }
         catch (OperationCanceledException) { }
@@ -362,8 +607,10 @@ sealed class Session
         {
             while (!ct.IsCancellationRequested)
             {
-                var f = await Framing.ReadAsync(_ssl, 64 * 1024, ct);
+                await StallIfDue(ct);
+                var f = await Framing.ReadAsync(_ssl, ProtocolConstants.MaxFrame, ct);
                 if (f is null) return;
+                Interlocked.Exchange(ref _lastHeard, Environment.TickCount64);
                 var (type, payload) = f.Value;
                 switch (type)
                 {
@@ -372,7 +619,39 @@ sealed class Session
                         or MessageType.Key or MessageType.Text:
                         _input.Handle(type, payload);
                         break;
-                    // setQuality / selectDisplay / pong: M3 and later. Unknown types are ignored.
+                    case MessageType.Pong:
+                        OnPong(payload);
+                        break;
+                    case MessageType.SetQuality when payload.Length >= 4:
+                        _server?.ApplyQuality(this, payload[0] * 1_000_000, payload[1],
+                            BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(2)), auto: false);
+                        break;
+                    case MessageType.SetQuality2 when payload.Length >= 7:
+                        _server?.ApplyQuality(this, (int)Math.Min(int.MaxValue, BinaryPrimitives.ReadUInt32BigEndian(payload)),
+                            payload[4], BinaryPrimitives.ReadUInt16BigEndian(payload.AsSpan(5)),
+                            auto: payload.Length < 8 || (payload[7] & 1) != 0);
+                        break;
+                    case MessageType.ClipboardRequest:
+                        _ = Task.Run(() =>
+                        {
+                            var text = ClipboardAccess.GetText(_log);
+                            var bytes = System.Text.Encoding.UTF8.GetBytes(text ?? "");
+                            _log($"{Who}: clipboard sent to the client ({bytes.Length} bytes)");
+                            Enqueue(MessageType.ClipboardText, bytes);
+                        });
+                        break;
+                    case MessageType.ClipboardText:
+                        {
+                            var text = System.Text.Encoding.UTF8.GetString(payload);
+                            if (_opt.DryInput) _log($"{Who}: [dry-run] would set the clipboard ({payload.Length} bytes)");
+                            else _ = Task.Run(() =>
+                            {
+                                bool ok = ClipboardAccess.SetText(text, _log);
+                                _log($"{Who}: clipboard {(ok ? "set" : "NOT set")} from the client ({payload.Length} bytes)");
+                            });
+                            break;
+                        }
+                    // selectDisplay: later. Unknown types are ignored.
                 }
             }
         }

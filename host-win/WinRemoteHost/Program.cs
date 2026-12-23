@@ -1,11 +1,19 @@
 // WinRemoteHost: Windows host for the MacRemote iOS client (protocol v2).
-// M1: console process. The tray UI, pairing QR and logon task arrive in M5.
+// Console process for now; the tray UI and logon task arrive in M5.
 //
 // Usage:
 //   WinRemoteHost [--fps 30] [--mbps 6] [--max-width 1920] [--port 7788]
 //                 [--loopback-only] [--write-pairing <file> [--pair-host <name>]]
 //                 [--repair] [--constant-rate] [--dry-input] [--input-log] [--no-focus]
 //                 [--scroll-factor 2.0] [--pointer-scale 1.0] [--focus-selftest <pid>]
+//                 [--write-pairing-qr <file.png>]
+//                 [--test-all-keyframes] [--test-stall <after s>,<for s>]
+//
+// --write-pairing-qr writes the same link as a QR code to scan with the
+// iPhone/iPad (Scan pairing QR). It contains the key too.
+// --test-all-keyframes and --test-stall are for tests only: every frame an
+// IDR (a full-bitrate stream from a still desktop), and one session that
+// stops sending and reading for a while, like a dead network path.
 //
 // --write-pairing writes the mrw2:// pairing link (it contains the key: keep
 // the file private and delete it once the device is paired).
@@ -19,7 +27,9 @@ static void Log(string msg) => Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} {
 int fps = 30, mbps = 6, maxWidth = 1920, port = ProtocolConstants.DefaultPort;
 bool loopbackOnly = false, repair = false, constantRate = false, dryInput = false, inputLog = false, focus = true;
 double scrollFactor = 2.0, pointerScale = 1.0;
-string? pairingFile = null, pairHost = null;
+string? pairingFile = null, pairHost = null, qrFile = null;
+bool testAllKeyframes = false;
+double stallAfter = 0, stallFor = 0;
 for (int i = 0; i < args.Length; i++)
 {
     string Next() => i + 1 < args.Length ? args[++i] : throw new ArgumentException($"{args[i]} needs a value");
@@ -40,26 +50,46 @@ for (int i = 0; i < args.Length; i++)
         case "--scroll-factor": scrollFactor = double.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
         case "--pointer-scale": pointerScale = double.Parse(Next(), System.Globalization.CultureInfo.InvariantCulture); break;
         case "--focus-selftest": return FocusSelfTest.Run(Next());
+        case "--write-pairing-qr": qrFile = Next(); break;
+        case "--test-all-keyframes": testAllKeyframes = true; break;
+        case "--test-stall":
+            {
+                var parts = Next().Split(',');
+                stallAfter = double.Parse(parts[0], System.Globalization.CultureInfo.InvariantCulture);
+                stallFor = double.Parse(parts[1], System.Globalization.CultureInfo.InvariantCulture);
+                break;
+            }
         default: Console.Error.WriteLine($"unknown option {args[i]}"); return 64;
     }
 }
 fps = Math.Clamp(fps, 1, 60);
 
 using var id = Identity.LoadOrCreate(repair, Log);
-if (pairingFile is not null)
+if (pairingFile is not null || qrFile is not null)
 {
     var host = pairHost ?? Environment.MachineName.ToLowerInvariant();
-    File.WriteAllText(pairingFile, new PairingLink(host, port, id.Key, id.Pin) + Environment.NewLine);
-    Log($"pairing link written to {pairingFile} (contains the key; delete it after pairing)");
+    var link = new PairingLink(host, port, id.Key, id.Pin).ToString();
+    if (pairingFile is not null)
+    {
+        File.WriteAllText(pairingFile, link + Environment.NewLine);
+        Log($"pairing link written to {pairingFile} (contains the key; delete it after pairing)");
+    }
+    if (qrFile is not null)
+    {
+        using var gen = new QRCoder.QRCodeGenerator();
+        using var data = gen.CreateQrCode(link, QRCoder.QRCodeGenerator.ECCLevel.M);
+        File.WriteAllBytes(qrFile, new QRCoder.PngByteQRCode(data).GetGraphic(8));
+        Log($"pairing QR written to {qrFile} (contains the key; delete it after pairing)");
+    }
 }
-if (repair && pairingFile is null) { Log("new identity generated"); return 0; }
+if (repair && pairingFile is null && qrFile is null) { Log("new identity generated"); return 0; }
 if (dryInput) Log("input is DRY-RUN: events are logged, never injected");
 
 using var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 Log($"WinRemoteHost pid {Environment.ProcessId}");
 var server = new Server(id, new Server.Options(port, fps, mbps * 1_000_000, maxWidth, loopbackOnly, 30, constantRate,
-    dryInput, inputLog, scrollFactor, pointerScale, focus), Log);
+    dryInput, inputLog, scrollFactor, pointerScale, focus, testAllKeyframes, stallAfter, stallFor), Log);
 try { await server.RunAsync(cts.Token); }
 catch (OperationCanceledException) { }
 Log("stopped");

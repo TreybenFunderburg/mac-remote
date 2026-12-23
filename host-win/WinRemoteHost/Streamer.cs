@@ -17,6 +17,19 @@ sealed class Streamer : IDisposable
     public event Action<byte[]>? Config;
     public event Action<byte[], bool>? Frame;
     public event Action<string>? Status;
+    /// The pointer moved or changed visibility: (visible, nx, ny).
+    public event Action<bool, float, float>? PointerMoved;
+
+    /// The encoder's configured frame rate (fixed for this Streamer).
+    public int Fps => _fps;
+    public int MaxWidth { get; }
+    /// Capture rate cap, at most Fps. Lowered while the network is congested
+    /// (skipping capture frames is safe; dropping encoded ones is not).
+    public int CaptureFps { get => _captureFps; set => _captureFps = Math.Clamp(value, 1, _fps); }
+    volatile int _captureFps;
+    public int Bitrate => _encoder.Bitrate;
+    public void SetBitrate(int bps) => _encoder.SetBitrate(bps);
+    (bool, float, float) _lastPointer;
 
     readonly Capture _capture;
     readonly Encoder _encoder;
@@ -35,13 +48,19 @@ sealed class Streamer : IDisposable
     long _maxLatencyTicks;
 
     readonly bool _constantRate;
+    readonly bool _allKeyframes;
 
     /// constantRate: diagnostic only. Resubmit the last image every frame
     /// interval even when nothing changed, to measure throughput on an idle desktop.
-    public Streamer(int fps, int bitrate, int maxWidth, bool constantRate, Action<string> log)
+    /// allKeyframes: test only. Every frame is an IDR, so even a still desktop
+    /// produces a full-bitrate stream (for congestion tests).
+    public Streamer(int fps, int bitrate, int maxWidth, bool constantRate, Action<string> log, bool allKeyframes = false)
     {
         _fps = fps;
-        _constantRate = constantRate;
+        _captureFps = fps;
+        MaxWidth = maxWidth;
+        _constantRate = constantRate || allKeyframes;
+        _allKeyframes = allKeyframes;
         _log = log;
         _capture = new Capture(maxWidth, fps);
         try
@@ -62,7 +81,6 @@ sealed class Streamer : IDisposable
 
     void Loop()
     {
-        long interval = Stopwatch.Frequency / _fps;
         long start = Stopwatch.GetTimestamp();
         long lastSubmit = 0;
         long lastNewImage = 0;
@@ -77,6 +95,7 @@ sealed class Streamer : IDisposable
                 // take whatever the desktop accumulated meanwhile (the primary
                 // runs at 239 Hz).
                 long now = Stopwatch.GetTimestamp();
+                long interval = Stopwatch.Frequency / _captureFps;
                 long due = lastSubmit + interval;
                 if (now < due)
                 {
@@ -96,6 +115,8 @@ sealed class Streamer : IDisposable
                     submit = true;
                     lastNewImage = now;
                     lostReported = false;
+                    var p = _capture.PointerNormalized;
+                    if (p != _lastPointer) { _lastPointer = p; PointerMoved?.Invoke(p.visible, p.nx, p.ny); }
                 }
                 else if (r == Capture.AcquireResult.AccessLost)
                 {
@@ -117,7 +138,7 @@ sealed class Streamer : IDisposable
 
                 if (!submit) { ReturnSlot(); continue; }
 
-                bool key = _keyRequested;
+                bool key = _keyRequested || _allKeyframes;
                 _keyRequested = false;
                 var tex = _capture.ConvertNext(out int slot);
                 long sampleTime = (now - start) * 10_000_000 / Stopwatch.Frequency;

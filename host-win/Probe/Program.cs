@@ -10,6 +10,10 @@
 // picture at that moment (ffmpeg -i name.h264 -update 1 name.png).
 // An idle desktop sends frames only when something changes, so on a still
 // screen use --seconds to report what arrived instead of waiting for N frames.
+// --throttle-kbps N [--throttle-after S] [--throttle-for S] reads no faster
+// than N kbit/s for a while (a slow network, to watch the host adapt).
+// --clipboard-get asks for the PC's clipboard and prints its size, not its text.
+// The probe answers the host's pings and prints its RTT and bitrate.
 // Exit codes: 0 OK, 1 connect/TLS failure, 3 helloFail, 4 connection ended, 5 timeout.
 
 using System.Diagnostics;
@@ -24,7 +28,8 @@ using WinRemote;
 string? host = null, pairFile = null, dump = null, frameOut = null, scriptFile = null, snapDir = null;
 int port = 0, frames = 60;
 double seconds = 0;   // with --seconds, stop after this long instead of after N frames
-bool wrongKey = false;
+bool wrongKey = false, clipboardGet = false;
+double throttleKbps = 0, throttleAfter = 0, throttleFor = 1e9;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -38,6 +43,10 @@ for (int i = 0; i < args.Length; i++)
         case "--wrong-key": wrongKey = true; break;
         case "--script": scriptFile = args[++i]; break;
         case "--snap-dir": snapDir = args[++i]; break;
+        case "--throttle-kbps": throttleKbps = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+        case "--throttle-after": throttleAfter = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+        case "--throttle-for": throttleFor = double.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+        case "--clipboard-get": clipboardGet = true; break;
         default: host = args[i]; break;
     }
 }
@@ -54,6 +63,8 @@ using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20 + second
 var ct = timeout.Token;
 var sw = Stopwatch.StartNew();
 using var tcp = new TcpClient { NoDelay = true };
+// A small receive window so a throttled reader pushes back on the host quickly.
+if (throttleKbps > 0) tcp.ReceiveBufferSize = 64 * 1024;
 try { await tcp.ConnectAsync(host, port, ct); }
 catch (Exception e) { Console.WriteLine($"FAILED to connect: {e.Message}"); return 1; }
 
@@ -106,16 +117,57 @@ void Snap(string name)
     }
 }
 
+var runClock = Stopwatch.StartNew();
+long throttledBytes = 0;
+double throttleStart = -1;
+bool throttleAnnounced = false, throttleEndAnnounced = false;
+long windowBytes = 0;
+var windowClock = Stopwatch.StartNew();
 while (true)
 {
     (MessageType type, byte[] payload)? f;
+    double t = runClock.Elapsed.TotalSeconds;
+    if (throttleKbps > 0 && t >= throttleAfter && t < throttleAfter + throttleFor)
+    {
+        if (!throttleAnnounced) { Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} throttle ON: reading at most {throttleKbps} kbit/s"); throttleAnnounced = true; throttleStart = t; }
+        // Sleep until the bytes read so far fit the allowed rate.
+        double allowedSecs = throttledBytes * 8 / (throttleKbps * 1000);
+        double ahead = allowedSecs - (t - throttleStart);
+        if (ahead > 0) await Task.Delay(TimeSpan.FromSeconds(ahead));
+    }
+    else if (throttleAnnounced && !throttleEndAnnounced)
+    {
+        Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} throttle OFF");
+        throttleEndAnnounced = true;
+    }
     try { f = await Framing.ReadAsync(ssl, ProtocolConstants.MaxFrame, ct); }
     catch (OperationCanceledException) { Console.WriteLine($"TIMEOUT after 20 s; saw {seen} frames"); return 5; }
     catch (Exception e) { Console.WriteLine($"connection ended: {e.Message}"); return 4; }
     if (f is null) { Console.WriteLine($"connection ended by host after {seen} frames, {videoBytes} video bytes"); return wrongKey && videoBytes == 0 ? 0 : 4; }
     var (type, p) = f.Value;
+    if (throttleAnnounced && !throttleEndAnnounced) throttledBytes += p.Length + 5;
+    windowBytes += p.Length + 5;
+    if (windowClock.Elapsed.TotalSeconds >= 2 && (seconds > 0 || throttleKbps > 0))
+    {
+        Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} received {windowBytes * 8 / windowClock.Elapsed.TotalSeconds / 1e6:0.00} Mbit/s");
+        windowBytes = 0; windowClock.Restart();
+    }
     switch (type)
     {
+        case MessageType.Ping:
+            await SendAsync(MessageType.Pong, p.AsSpan(0, 8).ToArray());
+            if (p.Length >= 16)
+            {
+                uint rttUs = (uint)((p[8] << 24) | (p[9] << 16) | (p[10] << 8) | p[11]);
+                uint bps = (uint)((p[12] << 24) | (p[13] << 16) | (p[14] << 8) | p[15]);
+                Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} ping: host rtt {rttUs / 1000.0:0} ms, host bitrate {bps / 1e6:0.00} Mbit/s");
+            }
+            break;
+        case MessageType.CursorPos:
+            break;
+        case MessageType.ClipboardText:
+            Console.WriteLine($"{DateTime.Now:HH:mm:ss.fff} clipboardText: {p.Length} bytes (text not shown)");
+            break;
         case MessageType.AuthChallenge:
             var nonce = p.AsSpan(1, 32);
             var hello = new byte[1 + 32 + 4];
@@ -150,6 +202,7 @@ while (true)
                 firstFrameMs = sw.ElapsedMilliseconds;
                 streamClock = Stopwatch.StartNew();
                 Console.WriteLine($"first frame: {p.Length} bytes, keyframe={isKey}, at {firstFrameMs} ms after connect");
+                if (clipboardGet) await SendAsync(MessageType.ClipboardRequest, []);
             }
             var annexB = H264.AvccToAnnexB(p.AsSpan(1));
             lock (gopLock) { if (isKey) gop.Clear(); gop.Add(annexB); }
