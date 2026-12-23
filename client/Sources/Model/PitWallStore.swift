@@ -252,13 +252,18 @@ final class PitWallStore: ObservableObject {
 
     /// "Next: Claude 4 (resets Fri 6 PM, 100% left)", or nil when no account qualifies.
     func nextLine(_ tool: AgentTool, now: Date = Date()) -> String? {
+        nextParts(tool, now: now).map { $0.head + ($0.detail.map { " (\($0))" } ?? "") }
+    }
+
+    /// The same in two pieces ("Next: Claude 4", "resets Fri 6 PM, 100% left").
+    func nextParts(_ tool: AgentTool, now: Date = Date()) -> (head: String, detail: String?)? {
         guard let a = bestAccount(tool) else { return nil }
         let m = meta[tool]
         let reason = m?.nextReason?.account == a.id ? m?.nextReason : nil
         let pinned = reason.map { $0.why == "pinned" } ?? (m?.pin == a.id)
         let resets = reason.map { ControlCoding.date(iso: $0.resetsAt) } ?? NextPick.weekReset(a, now: now)
         let left = reason?.left ?? NextPick.room(a, now: now)
-        return SwitchText.next(label: label(a), pinned: pinned, resetsAt: resets, left: left, now: now)
+        return SwitchText.nextParts(label: label(a), pinned: pinned, resetsAt: resets, left: left, now: now)
     }
 
     /// Accounts in the auto-switch order (the host's order, then the rest).

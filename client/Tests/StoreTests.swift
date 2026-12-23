@@ -364,6 +364,10 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(SwitchText.next(label: "Claude 4", pinned: true, resetsAt: fri, left: 62.4, now: now, locale: en, timeZone: utc),
                        "Next: Claude 4, pinned (resets Fri 6 PM, 62% left)")
         XCTAssertEqual(SwitchText.next(label: "Claude 2", pinned: false, resetsAt: nil, left: nil, now: now), "Next: Claude 2")
+        let parts = SwitchText.nextParts(label: "a.very.long.label@example.com", pinned: false, resetsAt: fri, left: 95,
+                                         now: now, locale: en, timeZone: utc)
+        XCTAssertEqual(parts.head, "Next: a.very.long.label@example.com")
+        XCTAssertEqual(parts.detail, "resets Fri 6 PM, 95% left", "the reset and room stay whole when the label is cut")
         // The store uses the host's reason when it names the same account.
         let store = PitWallStore(queueStore: defaults)
         var a = pickAcct("c4", week: 0, resetsIn: 2.25, now: now)

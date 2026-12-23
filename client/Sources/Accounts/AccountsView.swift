@@ -355,10 +355,19 @@ enum SwitchText {
     /// pinned (…)" when the person pinned it.
     static func next(label: String, pinned: Bool, resetsAt: Date?, left: Double?, now: Date = Date(),
                      locale: Locale = .autoupdatingCurrent, timeZone: TimeZone = .autoupdatingCurrent) -> String {
+        let p = nextParts(label: label, pinned: pinned, resetsAt: resetsAt, left: left, now: now, locale: locale, timeZone: timeZone)
+        return p.head + (p.detail.map { " (\($0))" } ?? "")
+    }
+
+    /// The same words in two pieces, so a long label can be cut without
+    /// losing the reset and the room: "Next: Claude 4" and "resets Fri 6 PM, 100% left".
+    static func nextParts(label: String, pinned: Bool, resetsAt: Date?, left: Double?, now: Date = Date(),
+                          locale: Locale = .autoupdatingCurrent,
+                          timeZone: TimeZone = .autoupdatingCurrent) -> (head: String, detail: String?) {
         var parts: [String] = []
         if let resetsAt { parts.append(UsageText.reset(resetsAt, now: now, locale: locale, timeZone: timeZone)) }
         if let left { parts.append("\(Int(max(0, left).rounded()))% left") }
-        return "Next: \(label)\(pinned ? ", pinned" : "")" + (parts.isEmpty ? "" : " (\(parts.joined(separator: ", ")))")
+        return ("Next: \(label)\(pinned ? ", pinned" : "")", parts.isEmpty ? nil : parts.joined(separator: ", "))
     }
 
     /// The order sheet's line under each account: "62% left · resets Fri 6 PM".
@@ -915,8 +924,12 @@ struct SwitchAllCard: View {
                     Image(systemName: "arrow.left.arrow.right").font(.headline)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Switch all \(tool.title) sessions").font(.pitTitle)
-                        Text(store.nextLine(tool) ?? "No signed-in account has room")
-                            .font(.pitFootnote).opacity(0.85).lineLimit(2).truncationMode(.middle)
+                        if let p = store.nextParts(tool) {
+                            Text(p.head).font(.pitFootnote).opacity(0.85).lineLimit(1).truncationMode(.middle)
+                            if let d = p.detail { Text(d).font(.pitFootnote).opacity(0.85).lineLimit(1).minimumScaleFactor(0.8) }
+                        } else {
+                            Text("No signed-in account has room").font(.pitFootnote).opacity(0.85).lineLimit(1)
+                        }
                     }
                     Spacer(minLength: 4)
                     Image(systemName: "faceid").accessibilityHidden(true)
