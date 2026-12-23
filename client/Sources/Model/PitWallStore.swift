@@ -35,6 +35,10 @@ enum PitWallEvent {
     case away(AwaySnapshotWire)
     /// An alert the host just pushed (0x75), for the toast.
     case awayAlert(AwayAlertWire)
+    /// The host's routines (0x84) and why any in its routines.json were skipped.
+    case routines([RoutineItem], errors: [String])
+    /// A routine run's live progress or result (0x85).
+    case routineRun(RoutineRun)
 }
 
 /// What the phone asks the host to do. All of these are typed verbs.
@@ -100,6 +104,10 @@ enum PitWallRequest: Equatable {
     case awaySettings(AwaySettings)
     /// This phone's APNs token, sent on every connect.
     case pushRegister(PushRegisterWire)
+    /// Run a routine. `confirm` = the user slid (medium) or passed Face ID (high).
+    case runRoutine(requestId: String, routineId: String, params: [String: String], confirm: Bool)
+    case cancelRoutine(requestId: String)
+    case refreshRoutines
 }
 
 /// A source of Wall data: the live control channel, or the DEBUG mock.
@@ -161,6 +169,13 @@ final class PitWallStore: ObservableObject {
     private var awayWanted = 0
     /// Where the watchdog's address is remembered (tests use their own).
     var watchdogDefaults: UserDefaults = .standard
+    /// The host's routines, in its order.
+    @Published private(set) var routines: [RoutineItem] = []
+    @Published private(set) var routineErrors: [String] = []
+    /// Runs this phone started or saw, by request id.
+    @Published private(set) var routineRuns: [String: RoutineRun] = [:]
+    /// The run on screen (the newest one).
+    @Published private(set) var currentRunId: String?
 
     let labels: AccountLabels
     private(set) var source: PitWallSource?
@@ -173,6 +188,8 @@ final class PitWallStore: ObservableObject {
     var onNewWait: ((AgentSession) -> Void)?
     /// A switch banner arrived (a local notification for the background).
     var onBanner: ((AccountsBanner) -> Void)?
+    /// Every routine update (the Live Activity follows it).
+    var onRoutineRun: ((RoutineRun) -> Void)?
     private var knownWaits: [String: Date] = [:]
     /// The first session list after connecting only primes `knownWaits`:
     /// prompts already open then are on the Wall, not re-notified.
@@ -464,6 +481,48 @@ final class PitWallStore: ObservableObject {
     }
 
     var shouldPostLocalWait: Bool { !remotePushActive }
+    // MARK: Routines
+
+    var currentRun: RoutineRun? { currentRunId.flatMap { routineRuns[$0] } }
+    /// A run still going on the PC (one at a time there).
+    var runningRoutine: RoutineRun? { routineRuns.values.first { !$0.isFinished } }
+
+    func routine(_ id: String) -> RoutineItem? { routines.first { $0.id == id } }
+
+    /// Starts a routine. Low: sent now. Medium: the caller showed the slide.
+    /// High: Face ID first, then the host's nonce is answered with the proof.
+    /// Returns the request id, or nil if Face ID didn't confirm.
+    @discardableResult
+    func runRoutine(_ r: RoutineItem, params: [String: String] = [:]) async -> String? {
+        let id = UUID().uuidString
+        if r.risk == .high {
+            guard await authorize(id, reason: "Run \(r.label) on the PC") else {
+                notice = "Face ID didn't confirm. Nothing was sent."
+                return nil
+            }
+        }
+        routineRuns[id] = RoutineRun(id: id, routineId: r.id, label: r.label, state: .running, summary: nil, error: nil,
+                                     steps: r.steps)
+        currentRunId = id
+        send(.runRoutine(requestId: id, routineId: r.id, params: params, confirm: r.risk != .low))
+        return id
+    }
+
+    /// The session's "Reopen after restart" switch (the WSL restart routine
+    /// reopens every live session unless this is off). Shown at once; the
+    /// next session list from the PC confirms it.
+    func setReopen(_ session: AgentSession, on: Bool) {
+        guard let action = actions.first(where: { $0.id == "session.reopen" }), let ref = session.ref else {
+            notice = "This PC can't change that yet"
+            return
+        }
+        run(action, params: ["session": .string(ref), "on": .bool(on)])
+        if let i = sessions.firstIndex(where: { $0.id == session.id }) { sessions[i].reopen = on }
+    }
+
+    func cancelRoutine(_ run: RoutineRun) { send(.cancelRoutine(requestId: run.id)) }
+
+    func closeRun() { currentRunId = nil }
 
     // MARK: Events
 
@@ -519,6 +578,20 @@ final class PitWallStore: ObservableObject {
             if let w = a.watchdog, let host = w.host, !host.isEmpty { WatchdogStore.save(host: host, port: w.port, watchdogDefaults) }
         case .awayAlert(let a):
             notice = a.body.isEmpty ? a.title : "\(a.title): \(a.body)"
+        case .routines(let list, let errors):
+            routines = list
+            routineErrors = errors
+        case .routineRun(let run):
+            if run.state == .needsConfirm { return }
+            // A late refusal (e.g. "nothing to cancel") never overwrites a finished run.
+            if let old = routineRuns[run.id], old.isFinished, run.steps.isEmpty { return }
+            var r = run
+            // Keep the step list we showed if the host's update has none (a refusal).
+            if r.steps.isEmpty, let old = routineRuns[r.id] { r.steps = old.steps.map { var s = $0; if s.state == .pending { s.state = .skipped }; return s } }
+            routineRuns[r.id] = r
+            if currentRunId == nil, !r.isFinished { currentRunId = r.id }
+            if r.isFinished { preAuthorized[r.id] = nil }
+            onRoutineRun?(r)
         }
     }
 

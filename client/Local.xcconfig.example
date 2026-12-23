@@ -12,6 +12,6 @@ SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) NO_HINGE_API
 // DEVELOPMENT_TEAM = XXXXXXXXXX
 // PRODUCT_BUNDLE_IDENTIFIER = com.example.macremote.client
 // (testflight.sh passes it on as CWB_APP_ID: the Share Extension becomes
-// <it>.share and the App Group group.<it>. For other xcodebuild runs write
+// <it>.share, the widgets <it>.widgets and the App Group group.<it>. For other xcodebuild runs write
 // CWB_APP_ID = ... instead, never PRODUCT_BUNDLE_IDENTIFIER, or the
-// extension gets the app's ID.)
+// extensions get the app's ID.)

@@ -53,6 +53,10 @@ final class PitRouter: ObservableObject {
     @Published var toast: String?
     /// An action result with output lines to show.
     @Published var resultSheet: ActionResult?
+    /// A routine's steps, confirm and live progress.
+    @Published var routineSheet: RoutineSheetTarget?
+    /// A widget, control, Shortcut or Siri command waiting for a tap.
+    @Published var command: CommandTarget?
 
     weak var store: PitWallStore?
 
@@ -98,6 +102,7 @@ final class PitRouter: ObservableObject {
 /// Wall, Sessions, Screen, Actions and Accounts, with the floating glass tab
 /// bar (hidden on the Screen, where the puck takes over).
 struct PitWallRoot: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var store: PitWallStore
     @EnvironmentObject var switcher: HostSwitcher
@@ -160,6 +165,8 @@ struct PitWallRoot: View {
         .sheet(item: $router.composer) { target in ComposerSheet(target: target) }
         .sheet(item: $router.confirmAction) { action in ConfirmActionSheet(action: action) }
         .sheet(item: $store.pendingConfirm) { p in PendingConfirmSheet(pending: p) }
+        .sheet(item: $router.routineSheet) { t in RoutineSheet(target: t) }
+        .sheet(item: $router.command) { t in CommandConfirmSheet(target: t) }
         .sheet(item: $router.resultSheet) { r in
             ActionResultSheet(result: r, title: store.actions.first { $0.id == r.actionId }?.label ?? r.actionId)
         }
@@ -198,6 +205,14 @@ struct PitWallRoot: View {
             // After PitWallHost has attached the source (its onAppear runs later).
             DispatchQueue.main.async { applyDebugTab() }
             #endif
+            // A widget tap, link or Siri request that opened the app.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { consumeInbox() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .cwbPendingCommand)) { _ in consumeInbox() }
+        .onChange(of: scenePhase) { _, phase in if phase == .active { consumeInbox() } }
+        .onChange(of: store.routines) { _, _ in
+            // A command that arrived before the PC's routines: look again.
+            if router.command == nil { consumeInbox() }
         }
         .onChange(of: router.tab) { _, tab in
             if tab != .screen { screen.releaseAll(); screen.keyboardUp = false }
@@ -240,6 +255,32 @@ struct PitWallRoot: View {
             // else tells the user.
             store.notificationAnswer(sessionId: sid, role: role, since: info["since"].flatMap(Double.init))
         }
+    }
+
+    /// Opens what a widget link asked for, and shows the confirm sheet for a
+    /// command from a control, Shortcut or Siri. Never runs one by itself.
+    private func consumeInbox() {
+        if let link = AppInbox.link {
+            AppInbox.link = nil
+            switch link {
+            case .tab(let t):
+                switch t {
+                case .wall: router.tab = .wall
+                case .sessions: router.showSessions(.all)
+                case .waiting: router.showSessions(.waiting)
+                case .screen: router.tab = .screen
+                case .actions: router.tab = .actions
+                case .accounts: router.tab = .accounts
+                }
+            case .session(let id):
+                if let s = store.sessions.first(where: { $0.id == id }) { router.openSession(s) } else { router.showSessions(.waiting) }
+            case .command(let c):
+                PendingCommand.post(c)
+            }
+        }
+        guard router.command == nil, router.routineSheet == nil, let c = PendingCommand.take() else { return }
+        if case .runRoutine = c { router.tab = .actions }
+        router.command = CommandTarget(command: c)
     }
 
     @ViewBuilder
@@ -312,6 +353,22 @@ struct PitWallRoot: View {
         }
         if args["pitUsage"] != nil { router.tab = .accounts }
         if let raw = args["pitAway"] as? String, let page = AwayPage(rawValue: raw) { router.away = page }
+        // `-pitRoutine <id>` opens that routine's sheet; `-pitRoutineRun <id>` runs it (mock).
+        if let id = args["pitRoutine"] as? String, let r = store.routine(id) {
+            router.tab = .actions
+            router.routineSheet = RoutineSheetTarget(routine: r)
+        }
+        if let id = args["pitRoutineRun"] as? String, let r = store.routine(id) {
+            router.tab = .actions
+            Task {
+                if let runId = await store.runRoutine(r) { router.routineSheet = RoutineSheetTarget(routine: r, runId: runId) }
+            }
+        }
+        // `-pitCommand <deep link path>`, e.g. do/lock, routine/away, do/answer-yes.
+        if let path = args["pitCommand"] as? String, let url = URL(string: "cwbremote://" + path),
+           case .command(let c)? = DeepLink(url: url) {
+            router.command = CommandTarget(command: c)
+        }
     }
     #endif
 }

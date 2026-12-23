@@ -69,7 +69,7 @@ enum ControlCoding {
                             accountId: w.account.flatMap { accountIds[$0] }, cwd: w.cwd, status: status,
                             statusSince: since, waiting: waiting, lastLine: line, tab: w.tmux ? .tmux : .unknown,
                             ref: w.ref, statusAt: w.statusUpdatedAt, accountLabel: w.account,
-                            remoteControl: w.remoteControl)
+                            remoteControl: w.remoteControl, reopen: w.reopen)
     }
 
     static func session(_ w: WireCodexSession, accountIds: [String: String]) -> AgentSession {
@@ -279,6 +279,8 @@ final class LiveControlSource: PitWallSource {
     /// Requests that may come back with needsConfirm, by id.
     private var actionRequests: [String: ActionRequestWire] = [:]
     private var accountRequests: [String: AccountsRequest] = [:]
+    private var routineRequests: [String: RoutineRequestWire] = [:]
+    private var routineLabels: [String: String] = [:]
     /// claude.tail request id -> session id.
     private var tails: [String: String] = [:]
     private var sessions: [String: AgentSession] = [:]
@@ -361,6 +363,24 @@ final class LiveControlSource: PitWallSource {
         case .awayAlert:
             guard let a = AwayWire.decode(AwayAlertWire.self, payload), !(a.title.isEmpty && a.body.isEmpty) else { return }
             emit(.awayAlert(a))
+        case .routineCatalog:
+            guard let c = PowerWire.decode(RoutineCatalogWire.self, payload) else { return }
+            isAvailable = true
+            routineLabels = Dictionary(c.routines.map { ($0.id, $0.label) }, uniquingKeysWith: { a, _ in a })
+            emit(.routines(c.routines.map(RoutineCoding.routine), errors: c.errors))
+        case .routineUpdate:
+            guard let u = PowerWire.decode(RoutineUpdateWire.self, payload), let id = u.id else { return }
+            let routine = u.routine ?? routineRequests[id]?.routine ?? ""
+            // Later updates may leave the label out: keep the last one seen.
+            if let label = u.label, !label.isEmpty, !routine.isEmpty { routineLabels[routine] = label }
+            if u.state == "needsConfirm", let nonce = u.nonce {
+                emit(.needsConfirm(PendingConfirm(requestId: id, kind: .routine, title: u.label ?? routineLabels[routine] ?? routine,
+                                                  summary: u.summary, nonce: nonce)))
+                return
+            }
+            let run = RoutineCoding.run(u, id: id, fallbackLabel: routineLabels[routine])
+            if run.isFinished { routineRequests[id] = nil }
+            emit(.routineRun(run))
         default:
             break
         }
@@ -519,6 +539,16 @@ final class LiveControlSource: PitWallSource {
             accounts(.signInCancel(sid))
         case .signInInput(let sid, let text):
             out(.accountsSignInInput, AccountsWire.signInInput(sid, text))
+        case .runRoutine(let rid, let routine, let params, let confirm):
+            let r = RoutineRequestWire(id: rid, op: "run", routine: routine, params: params.isEmpty ? nil : params,
+                                       confirm: confirm ? true : nil)
+            routineRequests[rid] = r
+            out(.routineRequest, RoutinesWire.request(r))
+        case .cancelRoutine(let rid):
+            // The host cancels by the run's own request id.
+            out(.routineRequest, RoutinesWire.request(RoutineRequestWire(id: rid, op: "cancel")))
+        case .refreshRoutines:
+            out(.routineRequest, RoutinesWire.request(RoutineRequestWire(id: UUID().uuidString, op: "catalog")))
         case .upright(let on):
             action(on ? "upright.on" : "upright.off", [:])
         case .awaySubscribe(let on):
@@ -602,6 +632,13 @@ final class LiveControlSource: PitWallSource {
             r.nonce = p.nonce
             r.proof = proof.hexString
             accounts(r)
+        case .routine:
+            guard var r = routineRequests[p.requestId] else { return }
+            let proof = ConfirmProof.proof(confirmKey: key, nonce: nonce, id: r.id, action: r.proofAction, params: r.params ?? [:])
+            r.nonce = p.nonce
+            r.proof = proof.hexString
+            r.confirm = nil
+            out(.routineRequest, RoutinesWire.request(r))
         }
     }
 

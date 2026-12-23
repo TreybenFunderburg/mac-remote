@@ -4,11 +4,11 @@ import AVFoundation
 /// Owns the Pit Wall store and wires it to a source: the live control
 /// channel (Windows host), or the DEBUG mock for previews and screenshots.
 struct PitWallHost: View {
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject var client: RemoteClient
     @EnvironmentObject var switcher: HostSwitcher
     @StateObject private var store = PitWallStore()
     @StateObject private var files = FilesModel()
-    @Environment(\.scenePhase) private var scenePhase
     let mock: Bool
     /// The switcher's connection serial this Pit Wall was made for.
     let serial: Int
@@ -34,8 +34,15 @@ struct PitWallHost: View {
                     store.send(.subscribe(true))
                     store.resubscribeAway()
                     registerPush()
+                    WidgetBridge.shared.write(force: true)
+                } else {
+                    WidgetBridge.shared.markDisconnected()
                 }
                 filesConnection()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                // Leaving the app: the widgets keep what it saw last.
+                if phase == .background { WidgetBridge.shared.write(force: true) }
             }
             // The token can arrive after the connection.
             .onChange(of: push.token) { _, _ in registerPush() }
@@ -96,18 +103,23 @@ struct PitWallHost: View {
         PitNotifierHook.clear = { PitNotifier.shared.clear($0) }
         PitNotifierHook.notSent = { PitNotifier.shared.postNotSent($0) }
         store.onBanner = { PitNotifier.shared.postSwitch($0) }
+        LiveActivityController.shared.attach(store)
         #if DEBUG
         if mock {
             let m = MockPitWallSource()
+            // `-pitStepDelay <seconds>`: slower mock routine steps for screenshots.
+            if let d = Double(UserDefaults.standard.string(forKey: "pitStepDelay") ?? "") { m.stepDelay = d }
             client.rttMs = 18   // made up, so the health pill looks live
             source = m
             store.attach(m)
+            WidgetBridge.shared.attach(store) { true }
             return
         }
         #endif
         let live = LiveControlSource(client: client)
         source = live
         store.attach(live)
+        WidgetBridge.shared.attach(store) { [weak client] in client?.status == .connected }
         // PitWallRoot's onAppear runs before this one, while the store has no
         // source yet, so its subscribe is dropped: send it here.
         store.send(.subscribe(true))

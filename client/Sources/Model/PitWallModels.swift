@@ -132,6 +132,8 @@ struct AgentSession: Codable, Identifiable, Hashable {
     /// The account label as the host names it ("Claude 2").
     var accountLabel: String? = nil
     var remoteControl: Bool? = nil
+    /// The WSL restart reopens it (nil: the host doesn't say).
+    var reopen: Bool? = nil
 
     var isWaiting: Bool { status == .waiting }
     var isBusy: Bool { status == .busy }
@@ -523,8 +525,9 @@ extension ActionResult: Identifiable { var id: String { requestId } }
 /// accounts "Move anyway").
 struct PendingConfirm: Identifiable, Hashable {
     /// action: a catalog action; forceMove: Move anyway; accounts: an
-    /// account switch (switchAll, setActive, undoSwitch, accepting a suggestion).
-    enum Kind: Hashable { case action, forceMove, accounts }
+    /// account switch (switchAll, setActive, undoSwitch, accepting a suggestion);
+    /// routine: a high-risk routine.
+    enum Kind: Hashable { case action, forceMove, accounts, routine }
     var requestId: String
     var kind: Kind
     var title: String

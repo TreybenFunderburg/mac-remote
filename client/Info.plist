@@ -34,6 +34,14 @@
 				<string>mrw2</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Widget and Siri links</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>cwbremote</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleShortVersionString</key>
 	<string>$(MARKETING_VERSION)</string>
@@ -50,6 +58,8 @@
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>PC screenshots you take from the Screen tab are saved to Photos.</string>
 	<key>UIFileSharingEnabled</key>
+	<true/>
+	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>

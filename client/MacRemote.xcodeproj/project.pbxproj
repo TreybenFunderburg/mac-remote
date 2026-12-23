@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		1511267ADA70A5429325C75D /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = DD4E124629BD5F8059DBDCD4 /* Protocol.swift */; };
 		F11E50000000000000000A0C /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F11E50000000000000000A03 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		C0DE5A1100000000000000C1 /* CWBWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = C0DE5A1100000000000000A1 /* CWBWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -16,6 +17,7 @@
 		F11E50000000000000000A03 /* ShareExtension.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		127B55D1FDE02A777802AC55 /* MacRemote.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MacRemote.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		DD4E124629BD5F8059DBDCD4 /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		C0DE5A1100000000000000A1 /* CWBWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = CWBWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXContainerItemProxy section */
@@ -33,6 +35,13 @@
 			remoteGlobalIDString = F11E50000000000000000A04;
 			remoteInfo = ShareExtension;
 		};
+		C0DE5A1100000000000000C3 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 45DBA50D26D3CCD5C2210937 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = C0DE5A1100000000000000D1;
+			remoteInfo = CWBWidgets;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -43,6 +52,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				F11E50000000000000000A0C /* ShareExtension.appex in Embed Foundation Extensions */,
+				C0DE5A1100000000000000C1 /* CWBWidgets.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -70,6 +80,16 @@
 			path = ShareExtension;
 			sourceTree = "<group>";
 		};
+		C0DE5A1100000000000000B1 /* Shared */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		C0DE5A1100000000000000B2 /* Widgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = Widgets;
+			sourceTree = "<group>";
+		};
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -81,6 +101,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		F11E50000000000000000A06 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0DE5A1100000000000000D3 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -113,6 +140,7 @@
 				127B55D1FDE02A777802AC55 /* MacRemote.app */,
 				9A1C0E5F2B7D4A6E8F0C1D01 /* MacRemoteTests.xctest */,
 				F11E50000000000000000A03 /* ShareExtension.appex */,
+				C0DE5A1100000000000000A1 /* CWBWidgets.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -124,6 +152,8 @@
 				E8A5904E4087A10E8B4AE706 /* Sources */,
 				F11E50000000000000000A01 /* ShareCore */,
 				F11E50000000000000000A02 /* ShareExtension */,
+				C0DE5A1100000000000000B1 /* Shared */,
+				C0DE5A1100000000000000B2 /* Widgets */,
 				9A1C0E5F2B7D4A6E8F0C1D03 /* Tests */,
 				A1539BBB6DF34C27D7C12054 /* Products */,
 			);
@@ -144,10 +174,12 @@
 			);
 			dependencies = (
 				F11E50000000000000000A0E /* PBXTargetDependency */,
+				C0DE5A1100000000000000C4 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				E8A5904E4087A10E8B4AE706 /* Sources */,
 				F11E50000000000000000A01 /* ShareCore */,
+				C0DE5A1100000000000000B1 /* Shared */,
 			);
 			name = MacRemote;
 			packageProductDependencies = (
@@ -202,6 +234,29 @@
 			productReference = F11E50000000000000000A03 /* ShareExtension.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		C0DE5A1100000000000000D1 /* CWBWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = C0DE5A1100000000000000E3 /* Build configuration list for PBXNativeTarget "CWBWidgets" */;
+			buildPhases = (
+				C0DE5A1100000000000000D2 /* Sources */,
+				C0DE5A1100000000000000D3 /* Frameworks */,
+				C0DE5A1100000000000000D4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				C0DE5A1100000000000000B1 /* Shared */,
+				C0DE5A1100000000000000B2 /* Widgets */,
+			);
+			name = CWBWidgets;
+			packageProductDependencies = (
+			);
+			productName = CWBWidgets;
+			productReference = C0DE5A1100000000000000A1 /* CWBWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -217,6 +272,10 @@
 					};
 					9A1C0E5F2B7D4A6E8F0C1D05 = {
 						TestTargetID = 2EABD9CD80E34DA4289431DB;
+					};
+					C0DE5A1100000000000000D1 = {
+						DevelopmentTeam = FYNU3A59XZ;
+						ProvisioningStyle = Automatic;
 					};
 					F11E50000000000000000A04 = {
 						DevelopmentTeam = FYNU3A59XZ;
@@ -241,6 +300,7 @@
 				2EABD9CD80E34DA4289431DB /* MacRemote */,
 				9A1C0E5F2B7D4A6E8F0C1D05 /* MacRemoteTests */,
 				F11E50000000000000000A04 /* ShareExtension */,
+				C0DE5A1100000000000000D1 /* CWBWidgets */,
 			);
 		};
 /* End PBXProject section */
@@ -261,6 +321,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		F11E50000000000000000A07 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		C0DE5A1100000000000000D4 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -292,6 +359,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		C0DE5A1100000000000000D2 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -304,6 +378,11 @@
 			isa = PBXTargetDependency;
 			target = F11E50000000000000000A04 /* ShareExtension */;
 			targetProxy = F11E50000000000000000A0D /* PBXContainerItemProxy */;
+		};
+		C0DE5A1100000000000000C4 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = C0DE5A1100000000000000D1 /* CWBWidgets */;
+			targetProxy = C0DE5A1100000000000000C3 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -553,6 +632,46 @@
 			};
 			name = Release;
 		};
+		C0DE5A1100000000000000E1 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Widgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = WidgetsInfo.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID).widgets";
+				PRODUCT_NAME = CWBWidgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		C0DE5A1100000000000000E2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = Widgets.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = WidgetsInfo.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "$(CWB_APP_ID).widgets";
+				PRODUCT_NAME = CWBWidgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -588,6 +707,15 @@
 			buildConfigurations = (
 				F11E50000000000000000A09 /* Debug */,
 				F11E50000000000000000A0A /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		C0DE5A1100000000000000E3 /* Build configuration list for PBXNativeTarget "CWBWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C0DE5A1100000000000000E1 /* Debug */,
+				C0DE5A1100000000000000E2 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

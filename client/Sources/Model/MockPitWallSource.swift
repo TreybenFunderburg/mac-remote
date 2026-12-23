@@ -27,7 +27,7 @@ final class MockPitWallSource: PitWallSource {
                                                           PromptOption(number: 2, label: "Yes, and don't ask again for npm test", role: .always),
                                                           PromptOption(number: 3, label: "No, and tell Claude what to do differently", role: .no)],
                                                 since: ago(4)),
-                         lastLine: "I'll start with the test that fails near midnight.", tab: .unique, ref: "4101:1"),
+                         lastLine: "I'll start with the test that fails near midnight.", tab: .unique, ref: "4101:1", reopen: true),
             AgentSession(id: "s-ios", name: "ios-build", tool: .claude, accountId: "c2", cwd: "~/dev/demo-ios",
                          status: .waiting, statusSince: ago(12),
                          waiting: WaitingPrompt(kind: .input, tool: nil, command: nil,
@@ -48,7 +48,7 @@ final class MockPitWallSource: PitWallSource {
                          lastLine: "Running the queue tests", tab: .unique),
             AgentSession(id: "s-cart", name: "web-checkout", tool: .claude, accountId: "c2", cwd: "~/dev/web",
                          status: .idle, statusSince: ago(20), waiting: nil,
-                         lastLine: "Done · all 48 tests pass", tab: .unique, ref: "4107:1"),
+                         lastLine: "Done · all 48 tests pass", tab: .unique, ref: "4107:1", reopen: false),
         ]
     }
 
@@ -64,6 +64,8 @@ final class MockPitWallSource: PitWallSource {
             }
         case .transcript(let id):
             onEvent?(.transcript(TranscriptTail(sessionId: id, lines: Self.transcript)))
+        case .runAction(let rid, "session.reopen", let params, _):
+            onEvent?(.actionResult(ActionResult(actionId: "session.reopen", requestId: rid, state: "done", message: params["on"]?.bool == true ? "Reopens" : "Left closed")))
         case .runAction(let rid, let aid, _, let confirmed):
             if Self.catalog.first(where: { $0.id == aid })?.risk == .high, confirmed {
                 // Like the host: a nonce first; the proof comes back as .confirm.
@@ -73,6 +75,8 @@ final class MockPitWallSource: PitWallSource {
                 onEvent?(.actionResult(ActionResult(actionId: aid, requestId: rid, state: "done", message: "Done",
                                                     lines: aid == "proc.top" ? Self.top : [])))
             }
+        case .confirm(let p) where p.kind == .routine:
+            if let r = pendingRoutines.removeValue(forKey: p.requestId) { play(r, id: p.requestId) }
         case .confirm(let p):
             onEvent?(.actionResult(ActionResult(actionId: p.title, requestId: p.requestId, state: "done", message: "Done")))
         case .requestLog:
@@ -88,6 +92,17 @@ final class MockPitWallSource: PitWallSource {
         case .awaySettings(let settings):
             away.settings = settings
             onEvent?(.away(away))
+        case .runRoutine(let rid, let routineId, _, _):
+            guard let r = Self.routines.first(where: { $0.id == routineId }) else { return }
+            if r.risk == .high {
+                pendingRoutines[rid] = r
+                onEvent?(.needsConfirm(PendingConfirm(requestId: rid, kind: .routine, title: r.label, summary: r.summary,
+                                                      nonce: String(repeating: "cd", count: 32))))
+            } else {
+                play(r, id: rid)
+            }
+        case .refreshRoutines:
+            onEvent?(.routines(Self.routines, errors: []))
         default:
             break
         }
@@ -163,6 +178,88 @@ final class MockPitWallSource: PitWallSource {
                             loginWarnings: 1, nextReason: reason, roomFloor: claudeFloor, pin: claudePin)
     }
 
+    private var pendingRoutines: [String: RoutineItem] = [:]
+    /// Seconds between mock steps (0 in tests = all at once).
+    var stepDelay: Double = 0.7
+
+    /// Plays a routine's steps like the host: each one running, then its result.
+    private func play(_ r: RoutineItem, id: String) {
+        let start = RoutineRun(id: id, routineId: r.id, label: r.label, state: .running, summary: nil, error: nil, steps: r.steps)
+        let results = Self.stepResults
+        Task { @MainActor [weak self] in
+            var run = start
+            for i in run.steps.indices {
+                run.steps[i].state = .running
+                self?.onEvent?(.routineRun(run))
+                if let d = self?.stepDelay, d > 0 { try? await Task.sleep(for: .seconds(d)) }
+                let (state, detail, lines) = results[run.steps[i].type] ?? (.ok, "Done", [])
+                run.steps[i].state = state
+                run.steps[i].detail = detail
+                run.steps[i].lines = lines
+            }
+            let warns = run.steps.filter { $0.state == .warn }
+            run.state = run.steps.contains { $0.state == .failed } ? .partial : .done
+            run.summary = "\(run.steps.filter { $0.state == .ok || $0.state == .warn }.count) of \(run.steps.count) steps OK"
+                + (warns.isEmpty ? "" : ", \(warns.count) warning\(warns.count == 1 ? "" : "s"): " + warns.map { "\($0.label): \($0.detail ?? "")" }.joined(separator: "; "))
+            self?.onEvent?(.routineRun(run))
+        }
+    }
+
+    static let stepResults: [String: (RoutineItem.Step.State, String, [String])] = [
+        "wsl.mode": (.ok, "Night mode (14 GiB cap) is on", []),
+        "check.disks": (.ok, "All drives above 25 GiB", ["Linux /: 112 GiB free", "M: drive: 38 GiB free", "C: drive: 476 GiB free"]),
+        "check.sessions": (.warn, "2 sessions waiting", ["api-refactor: wants to run npm test -- billing", "ios-build: asked a question"]),
+        "check.tailscale": (.ok, "Connected · key 62 days", []),
+        "check.accounts": (.ok, "Claude 2 at 61%; 6 other accounts with room", []),
+        "pc.lock": (.ok, "Locked", []),
+        "report.sessions": (.ok, "7 sessions · 2 waiting · 4 busy", ["api-refactor: waiting 4m", "ios-build: waiting 12m", "docs-sweep: busy"]),
+        "report.accounts": (.ok, "Claude 2 at 61%", ["Claude 2 (active): 5h 22% · Week 61%", "Claude 6: 5h 0% · Week 5%", "Claude 5: maxed"]),
+        "report.disks": (.ok, "Tightest: M: drive 38 GiB", ["Linux /: 112 GiB free", "M: drive: 38 GiB free"]),
+        "file.tail": (.ok, "15 lines", ["12:30Z release train passed, workers live", "Next: overnight index build at 06Z", "Test text sent to …[phone]"]),
+        "storage.check": (.ok, "host and guest have at least 25 GiB free", []),
+        "storage.report": (.ok, "Report only: nothing was deleted", ["Linux /: 112 GiB free of 1000", "M: drive: 38 GiB free of 1863", "~/dev/worktrees: 14 worktree folders, 3 untouched for 7+ days"]),
+        "display.wake": (.ok, "Screen nudged awake", []),
+        "wsl.restartReopen": (.ok, "WSL restarted and 6 sessions reopened in 3 min 40 s", ["restart task started", "6 sessions to reopen", "done: all tabs opened"]),
+        "session.restart": (.failed, "Needs the accounts helper's session restart", []),
+    ]
+
+    static let routines: [RoutineItem] = {
+        func st(_ id: String, _ type: String, _ label: String, _ risk: ActionRisk = .low) -> RoutineItem.Step {
+            RoutineItem.Step(id: id, type: type, label: label, risk: risk)
+        }
+        return [
+            RoutineItem(id: "away", label: "Away mode", summary: "Game mode off, checks, then lock", symbol: "figure.walk.departure",
+                        risk: .medium, params: [],
+                        steps: [st("s1", "wsl.mode", "Game mode off"), st("s2", "check.disks", "Disk floors"),
+                                st("s3", "check.sessions", "Sessions up"), st("s4", "check.tailscale", "Tailscale"),
+                                st("s5", "check.accounts", "Account room"), st("s6", "pc.lock", "Lock PC")],
+                        available: true),
+            RoutineItem(id: "game", label: "Game mode", summary: "WSL memory cap off", symbol: "gamecontroller", risk: .low, params: [],
+                        steps: [st("s1", "wsl.mode", "Game mode on")], available: true),
+            RoutineItem(id: "morning", label: "Morning check", summary: "Read only: sessions, accounts, disks, notes", symbol: "sun.max",
+                        risk: .low, params: [],
+                        steps: [st("s1", "report.sessions", "Sessions"), st("s2", "report.accounts", "Accounts"),
+                                st("s3", "report.disks", "Disks"), st("s4", "file.tail", "Handoff notes")],
+                        available: true),
+            RoutineItem(id: "restart-session", label: "Restart stuck session", summary: "Resume it with Remote Control",
+                        symbol: "arrow.triangle.2.circlepath", risk: .high,
+                        params: [.init(name: "session", type: "sessionRef", label: "Session")],
+                        steps: [st("s1", "session.restart", "Restart session", .high)],
+                        available: false, reason: "Needs the accounts helper's session restart, which this PC doesn't have yet."),
+            RoutineItem(id: "restart-wsl", label: "Restart WSL + reopen", summary: "Restarts WSL, then reopens every session whose Reopen switch is on",
+                        symbol: "arrow.triangle.2.circlepath", risk: .high, params: [],
+                        steps: [st("s1", "report.sessions", "Sessions before"), st("s2", "storage.check", "Storage check"),
+                                st("s3", "wsl.restartReopen", "Restart and reopen", .high)],
+                        available: true),
+            RoutineItem(id: "cleanup", label: "Clean up", summary: "Storage check and report; deletes nothing", symbol: "internaldrive",
+                        risk: .low, params: [],
+                        steps: [st("s1", "storage.check", "Storage check"), st("s2", "storage.report", "Space report")],
+                        available: true),
+            RoutineItem(id: "wake", label: "Wake screen", summary: "Nudge the PC's display awake", symbol: "display", risk: .low, params: [],
+                        steps: [st("s1", "display.wake", "Wake display")], available: true),
+        ]
+    }()
+
     private func publishAll() {
         onEvent?(.pc(Self.pc))
         onEvent?(.sessions(sessions))
@@ -175,6 +272,7 @@ final class MockPitWallSource: PitWallSource {
                        remoteControl: i != 3, url: i != 3 ? "https://claude.ai/code/session_01DEMO\(i)" : nil)
         }))
         onEvent?(.actions(Self.catalog))
+        onEvent?(.routines(Self.routines, errors: []))
         onEvent?(.catalogRefs(dirs: [PowerNamed(id: "dev", label: "~/dev"), PowerNamed(id: "app", label: "~/dev/demo-app")],
                               accounts: [PowerNamed(id: "root1", label: "Claude 1", provider: "claude"),
                                          PowerNamed(id: "root2", label: "Claude 2", provider: "claude")],
@@ -250,6 +348,8 @@ final class MockPitWallSource: PitWallSource {
         ActionItem(id: "claude.new", label: "New Claude", subtitle: "Pick a folder and account", group: "sessions", risk: .low, symbol: "asterisk",
                    params: [PowerParam(name: "dir", type: "dirRef"), PowerParam(name: "account", type: "accountRef", required: false),
                             PowerParam(name: "name", type: "text", required: false, maxLen: 40)]),
+        ActionItem(id: "session.reopen", label: "Reopen after restart", subtitle: nil, group: "hidden", risk: .low, symbol: "arrow.clockwise",
+                   params: [PowerParam(name: "session", type: "sessionRef"), PowerParam(name: "on", type: "bool")]),
         ActionItem(id: "claude.recent", label: "Recent sessions", subtitle: "Resume one", group: "sessions", risk: .low, symbol: "clock.arrow.circlepath"),
         ActionItem(id: "term.open", label: "New WSL terminal", subtitle: "Windows Terminal · Ubuntu", group: "sessions", risk: .low, symbol: "apple.terminal",
                    params: [PowerParam(name: "dir", type: "dirRef")]),

@@ -15,15 +15,19 @@ struct ActionsView: View {
 
     private var groups: [(String, String)] {
         let known = Set(Self.groupTitles.map(\.0))
-        let extra = Set(store.actions.map(\.group)).subtracting(known).sorted().map { ($0, $0.capitalized) }
+        let extra = Set(store.actions.filter { !Self.shownElsewhere.contains($0.id) }.map(\.group)).subtracting(known).sorted().map { ($0, $0.capitalized) }
         let ordered = Self.groupTitles.filter { $0.0 != "power" } + extra
         return ordered + Self.groupTitles.filter { $0.0 == "power" }
     }
 
+    /// Actions with their own control elsewhere (the session page's Reopen switch).
+    static let shownElsewhere: Set<String> = ["session.reopen"]
+
     private var filtered: [ActionItem] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return store.actions }
-        return store.actions.filter { $0.label.lowercased().contains(q) || ($0.subtitle ?? "").lowercased().contains(q) }
+        let all = store.actions.filter { !Self.shownElsewhere.contains($0.id) }
+        guard !q.isEmpty else { return all }
+        return all.filter { $0.label.lowercased().contains(q) || ($0.subtitle ?? "").lowercased().contains(q) }
     }
 
     var body: some View {
@@ -37,6 +41,7 @@ struct ActionsView: View {
                 }
                 .padding(.horizontal, 14).frame(minHeight: 44)
                 .background(Pit.surface2, in: RoundedRectangle(cornerRadius: 12))
+                RoutinesSection()
                 if store.actions.isEmpty {
                     Text("Actions show here once the PC's host sends its catalog.")
                         .font(.pitSubhead).foregroundStyle(Pit.ink2).padding(16).frame(maxWidth: .infinity, alignment: .leading).pitCard()

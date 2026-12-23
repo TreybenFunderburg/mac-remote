@@ -57,6 +57,18 @@ struct RootView: View {
             if p == .active, client.status.showsRemote { switcher.startPeeking() }
             if p == .background { switcher.stopPeeking() }
         }
+        // Widget taps, controls and Siri: cwbremote:// links. They only open a
+        // tab or a confirm sheet; nothing runs without a tap in the app.
+        .onOpenURL { url in
+            guard let link = DeepLink(url: url) else { return }
+            if case .command(let c) = link { PendingCommand.post(c) } else { AppInbox.link = link }
+            NotificationCenter.default.post(name: .cwbPendingCommand, object: nil)
+        }
+        #if DEBUG
+        .overlay {
+            if Self.widgetGallery { WidgetGalleryView() }
+        }
+        #endif
     }
 
     /// Protocol v2 hosts (the PC, and the Mac host in host-mac/) get the Pit
@@ -80,6 +92,11 @@ struct RootView: View {
     }
 
     #if DEBUG
+    /// `-widgetGallery YES`: the widgets drawn in the app, for screenshots.
+    static var widgetGallery: Bool {
+        UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["widgetGallery"] != nil
+    }
+
     static var mockPitWall: Bool {
         UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["pitwallMock"] != nil
     }

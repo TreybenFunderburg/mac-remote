@@ -418,6 +418,19 @@ struct SessionDetailView: View {
                         if s.isWaiting {
                             AnswerRow(session: s, showJump: false, onJump: router.jumpIn, onReply: { _ in replyFocused = true })
                         }
+                        if let reopen = s.reopen, s.tool == .claude {
+                            Toggle(isOn: Binding(get: { reopen }, set: { store.setReopen(s, on: $0); Haptics.selection() })) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Reopen after restart").font(.pitTitle).foregroundStyle(Pit.ink)
+                                    Text(reopen ? "Restart WSL + reopen brings it back with its conversation"
+                                                : "Left closed when WSL restarts")
+                                        .font(.pitFootnote).foregroundStyle(Pit.ink2)
+                                }
+                            }
+                            .tint(Pit.red)
+                            .padding(.horizontal, 14).frame(minHeight: 56)
+                            .background(Pit.surface1, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        }
                         transcript
                         snippets(s)
                     }

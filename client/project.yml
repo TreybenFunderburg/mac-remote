@@ -24,14 +24,18 @@ targets:
     sources:
       - path: Sources
       - path: ShareCore
+      - path: Shared
       - path: ../shared
     dependencies:
       # "Send to PC" in the share sheet; it only fills the App Group outbox.
       - target: ShareExtension
+      # Home/Lock Screen widgets, Control Center controls, the Live Activity.
+      - target: CWBWidgets
     entitlements:
       # Push Notifications: aps-environment production in Release
       # (TestFlight, App Store), development in Debug. Simulators ignore it.
-      # App Group shared with the Share Extension (its outbox and the session list).
+      # App Group shared with the Share Extension (its outbox and the session
+      # list) and the widgets (their snapshot).
       path: CWBRemote.entitlements
       properties:
         aps-environment: $(APS_ENVIRONMENT)
@@ -102,6 +106,39 @@ targets:
           - CFBundleURLName: Windows pairing link
             CFBundleURLSchemes:
               - mrw2
+          # Widget taps, Control Center and Siri open a tab or a confirm sheet.
+          - CFBundleURLName: Widget and Siri links
+            CFBundleURLSchemes:
+              - cwbremote
+        # Live Activity while a routine or an account switch runs.
+        NSSupportsLiveActivities: true
+
+  CWBWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Widgets
+      - path: Shared
+    entitlements:
+      path: Widgets.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.$(CWB_APP_ID)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(CWB_APP_ID).widgets
+        PRODUCT_NAME: CWBWidgets
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SKIP_INSTALL: YES
+    info:
+      path: WidgetsInfo.plist
+      properties:
+        CFBundleDisplayName: CWB Remote
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CWBAppGroup: group.$(CWB_APP_ID)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
 
   ShareExtension:
     type: app-extension
