@@ -13,6 +13,8 @@ Run: python3 -m unittest discover -s host-win/wsl/tests -v
 import json
 import os
 import pty
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -381,6 +383,63 @@ class SameTabTests(Env):
         self.assertEqual(item["state"], "failed", item)
         self.assertTrue(util.wait_until(lambda: util.proc_state(self.tab_pid) not in ("T", None), 10),
                         "the shell was left paused")
+
+    def test_a_shell_that_will_not_stay_paused_is_never_adopted(self):
+        # Like tmux: whatever pauses the tab's shell is undone at once.
+        self.start_tab("Tabbed")
+        stop = threading.Event()
+
+        def resumer():
+            while not stop.is_set():
+                if util.proc_state(self.tab_pid) == "T":
+                    os.kill(self.tab_pid, signal.SIGCONT)
+                time.sleep(0.005)
+        threading.Thread(target=resumer, daemon=True).start()
+        self.addCleanup(stop.set)
+        svc = self.service()
+        svc.refresh(force=True)
+        old = registry.scan_claude(svc.cfg)[0]
+        job = svc.start_switch("claude", "claude-2", "manual", "test")
+        self.wait_job(svc)
+        item = job.public()["sessions"][0]
+        self.assertEqual(item["state"], "failed", item)
+        self.assertIn("would not stay paused", item["note"])
+        self.assertTrue(util.proc_alive(old.pid, old.proc_start), "the session was stopped anyway")
+        self.assertNotEqual(util.proc_state(self.tab_pid), "T")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+    def test_a_tmux_pane_that_hid_its_tmux_env_moves_in_its_pane(self):
+        sock = os.path.join(self.root, "tmux.sock")
+        sid = str(uuid.uuid4())
+        self.transcript(self.d1, sid)
+        self.set_status(sid, "idle")
+        fake = os.path.join(FAKES, "fake_claude.py")
+        envs = " ".join(f"{k}={shlex.quote(v)}" for k, v in os.environ.items()
+                        if k in ("PATH", "HOME", "FAKE_LOG", "FAKE_CTL", "PYTHONPATH") or k.startswith("FAKE_"))
+        cmd = f"env -i {envs} FAKE_SID={sid} FAKE_NAME=Paned {fake} --model old; echo SHELL-BACK; sleep 60"
+        subprocess.run(["tmux", "-S", sock, "new-session", "-d", "-s", "t", "-c", self.work, cmd], check=True)
+        self.addCleanup(subprocess.run, ["tmux", "-S", sock, "kill-server"], capture_output=True)
+        rec_dir = os.path.join(self.d1, "sessions")
+        self.assertTrue(util.wait_until(lambda: os.path.isdir(rec_dir) and os.listdir(rec_dir), 10))
+        self.cfg_data["bins"]["tmux"] = shutil.which("tmux")
+        self.write_cfg()
+        svc = self.service()
+        svc.refresh(force=True)
+        old = registry.scan_claude(svc.cfg)[0]
+        self.assertEqual(util.proc_env_keys(old.pid, ("TMUX",)), {}, "the session itself has no TMUX")
+        plan = launcher.plan_for(svc.cfg, old.pid)
+        self.assertEqual(plan.mode, "tmux", "a tmux pane is never adopted (tmux resumes paused panes)")
+        self.assertTrue(plan.tmux_pane.startswith("%"))
+        job = svc.start_switch("claude", "claude-2", "manual", "test")
+        self.wait_job(svc)
+        item = job.public()["sessions"][0]
+        self.assertEqual(item["state"], "moved", item)
+        self.assertEqual(item["launch"]["mode"], "tmux", item)
+        new = [x for x in registry.scan_claude(svc.cfg) if x.session_id == sid]
+        self.assertTrue(new and new[0].pid != old.pid and new[0].account.id == "claude-2")
+        pane_cmd = subprocess.run(["tmux", "-S", sock, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}"],
+                                  capture_output=True, text=True).stdout
+        self.assertIn(plan.tmux_pane, pane_cmd, "started in the same pane")
 
     def test_handoff_files_are_checked(self):
         sd = self.service().cfg.state_dir

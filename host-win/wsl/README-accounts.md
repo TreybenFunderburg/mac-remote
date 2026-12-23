@@ -63,6 +63,9 @@ conversation and Remote Control both carry on. Each session is down about
 Where it starts again (always the same tab):
 
 - **tmux:** the same pane (typed into the shell that is left, or respawned).
+  A pane is found from the session's `TMUX_PANE`, or from its shell's when
+  the session was started with a cleaned environment. A tmux pane is never
+  adopted: tmux resumes a paused pane process at once.
 - **Tab started by CWB Remote** (`cwb-remote launch`) or already moved
   once: a hand-off. The helper writes `<stateDir>/keepers/<pid>.json`
   naming the next launch script, then stops the session; the process that
@@ -75,8 +78,10 @@ Where it starts again (always the same tab):
   the new session in its own pseudo-terminal, passing keys, output and
   window size through. When the session ends for good, the keeper restores
   the terminal and resumes the shell (SIGCONT), so the tab is as it was. If
-  the move fails, the shell is resumed at once. (The kernel refuses typed
-  input injection, so the keeper is the only same-tab way.)
+  the move fails, the shell is resumed at once. The shell must stay paused
+  for a moment before the session is stopped; if something resumes it, the
+  session is left running. (The kernel refuses typed input injection, so the
+  keeper is the only same-tab way.)
 - `"launcher": {"sameTab": false}` goes back to a new Windows Terminal tab
   in the same window.
 

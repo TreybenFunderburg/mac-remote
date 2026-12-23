@@ -85,6 +85,18 @@ def continue_prompt(from_label: str, to_label: str, reason: str, pct: float | No
     return p
 
 
+def _stays_stopped(pid: int, seconds: float = 0.4) -> bool:
+    """The process is paused (T) now and through `seconds` of checks."""
+    if not util.wait_until(lambda: util.proc_state(pid) == "T", 1.0, 0.01):
+        return False
+    end = util.now() + seconds
+    while util.now() < end:
+        if util.proc_state(pid) != "T":
+            return False
+        time.sleep(0.01)
+    return True
+
+
 def _size(path: str) -> int:
     try:
         return os.stat(path).st_size
@@ -373,7 +385,9 @@ class SwitchJob(threading.Thread):
             else:
                 res = self._move_codex(s, forced)
         except LaunchError as e:
-            res = {"state": "failed", "note": f"could not start it again: {e}"}
+            gone = not util.proc_alive(s.pid, s.proc_start)
+            res = {"state": "failed", "note": (f"stopped, but could not start it again ({e}); resume it from the phone"
+                                               if gone else f"left running: {e}")}
         finally:
             lock.release()
         res["seconds"] = round(util.now() - t0, 1)
@@ -435,6 +449,10 @@ class SwitchJob(threading.Thread):
             plan = plan_for(self.cfg, s.pid, socket, pane)
         except LaunchError as e:
             return {"state": "failed", "note": f"left running: {e}"}
+        if plan.mode == "tmux":
+            # The pane the plan found (maybe from the tab's shell) is where
+            # the next session starts, and where a failed move goes back to.
+            socket, pane = plan.tmux_socket, plan.tmux_pane
 
         def build(target: Account, prompt: str | None) -> tuple[list[str], dict]:
             # Carried flags first (--add-dir takes several values), then
@@ -482,7 +500,13 @@ class SwitchJob(threading.Thread):
             how = {"mode": "handoff", "where": "same tab"}
         elif plan.mode == "adopt":
             how, err = self._adopt(s, transcript, plan, spec)
-            if err:
+            if err and how.get("stoppedOld"):
+                why = self._still_open_claude(s.session_id, transcript)
+                if why:
+                    return {"state": "failed", "note": f"not restarted: {why} (two-writer guard)"}
+                how = launch(self.cfg, spec)
+                how["note"] = err + "; started in a new tab"
+            elif err:
                 return {"state": "failed", "note": err}
             keeper_pid = how.pop("keeperPid", None)
         else:
@@ -532,8 +556,17 @@ class SwitchJob(threading.Thread):
             return {}, "left running: could not pause the tab's shell"
         ok = False
         try:
+            # Something may resume it at once (tmux does that to its panes):
+            # then the shell and the new session would both read the tab.
+            # It must stay paused for a moment before the session is stopped.
+            if not _stays_stopped(plan.stop_pid):
+                return {}, "left running: the tab's shell would not stay paused (tmux or a job-control parent resumes it)"
             if not self._stop(s.pid, s.proc_start, s.record_path):
                 return {}, "did not exit within the wait; left running on the old account"
+            if not _stays_stopped(plan.stop_pid, 0.2):
+                # The session is down and the shell has the tab back: start
+                # it in a new tab instead (below).
+                return {"stoppedOld": True}, "the tab's shell was resumed when the session stopped"
             why = self._still_open_claude(s.session_id, transcript)
             if why:
                 return {}, f"not restarted: {why} (two-writer guard)"

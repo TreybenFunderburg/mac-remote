@@ -83,6 +83,11 @@ def _is_shell(pid: int) -> bool:
     return os.path.basename(argv[0]).lstrip("-") in SHELLS
 
 
+def _is_tmux(pid: int | None) -> bool:
+    argv = util.proc_cmdline(pid) if pid else []
+    return bool(argv) and os.path.basename(argv[0]).startswith("tmux")
+
+
 def plan_for(cfg: Config, pid: int, tmux_socket: str | None = None, tmux_pane: str | None = None) -> Plan:
     from . import keeper
     mode = cfg.launcher.get("mode", "auto")
@@ -96,8 +101,16 @@ def plan_for(cfg: Config, pid: int, tmux_socket: str | None = None, tmux_pane: s
         return Plan("tmux", tmux_socket=tmux_socket, tmux_pane=tmux_pane)
     t = keeper.tty_of(pid)
     if same and t and ppid and ppid > 1 and keeper.tty_of(ppid) == t and _is_shell(ppid):
-        return Plan("adopt", tty=t, stop_pid=ppid, stop_start=util.proc_start(ppid),
-                    term_env=util.proc_env_keys(pid, TERM_VARS))
+        if _is_tmux(util.proc_ppid(ppid)):
+            # A tmux pane whose session hid TMUX from its environment: tmux
+            # resumes a paused pane process at once, so no adopting there.
+            # The pane's shell still knows its pane.
+            env = util.proc_env_keys(ppid, ("TMUX", "TMUX_PANE"))
+            if env.get("TMUX_PANE") and shutil.which(cfg.bin("tmux")):
+                return Plan("tmux", tmux_socket=env.get("TMUX", "").split(",")[0] or None, tmux_pane=env["TMUX_PANE"])
+        else:
+            return Plan("adopt", tty=t, stop_pid=ppid, stop_start=util.proc_start(ppid),
+                        term_env=util.proc_env_keys(pid, TERM_VARS))
     if shutil.which(cfg.bin("wt")):
         return Plan("wt")
     raise LaunchError("no terminal to start the session in (no keeper, tmux pane, tab shell or wt.exe)")
