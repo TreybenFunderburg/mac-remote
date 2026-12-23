@@ -34,7 +34,10 @@ final class PitNotifier: NSObject, UNUserNotificationCenterDelegate {
 
     func requestPermission() {
         #if DEBUG
-        // `-pitNoNotifyPrompt YES`: screenshots without the system prompt on top.
+        // Mock data (`-pitwallMock YES`) has no PC to notify about, and
+        // `-pitNoNotifyPrompt YES` keeps screenshots clear: never ask then.
+        // Real use asks only here, once a paired PC's Pit Wall attaches.
+        if RootView.mockPitWall { return }
         if UserDefaults.standard.volatileDomain(forName: UserDefaults.argumentDomain)["pitNoNotifyPrompt"] != nil { return }
         #endif
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
