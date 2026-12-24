@@ -193,22 +193,28 @@ struct CodeView: View {
     @State private var wrap = false
 
     var body: some View {
-        ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if partial {
-                    Text("Showing the first \(Self.previewBytes.byteText). Download it for the whole file.")
-                        .font(.pitCaption).foregroundStyle(Pit.amberInk).padding(.bottom, 8)
-                }
-                ForEach(lines.indices, id: \.self) { i in
-                    HStack(alignment: .top, spacing: 10) {
-                        Text("\(i + 1)").foregroundStyle(Pit.ink3).frame(minWidth: 32, alignment: .trailing)
-                        Text(lines[i]).fixedSize(horizontal: !wrap, vertical: true)
+        // A ScrollView centers content smaller than itself; the min frame
+        // keeps code at the top left, like an editor.
+        GeometryReader { geo in
+            ScrollView(wrap ? .vertical : [.vertical, .horizontal]) {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if partial {
+                        Text("Showing the first \(Self.previewBytes.byteText). Download it for the whole file.")
+                            .font(.pitCaption).foregroundStyle(Pit.amberInk).padding(.bottom, 8)
                     }
-                    .font(.system(size: 13, design: .monospaced))
-                    .textSelection(.enabled)
+                    ForEach(lines.indices, id: \.self) { i in
+                        HStack(alignment: .top, spacing: 10) {
+                            Text("\(i + 1)").foregroundStyle(Pit.ink3).frame(minWidth: 32, alignment: .trailing)
+                            Text(lines[i]).fixedSize(horizontal: !wrap, vertical: true)
+                        }
+                        .font(.system(size: 13, design: .monospaced))
+                        .textSelection(.enabled)
+                    }
                 }
+                .padding(12)
+                .frame(minWidth: geo.size.width, maxWidth: wrap ? geo.size.width : nil,
+                       minHeight: geo.size.height, alignment: .topLeading)
             }
-            .padding(12)
         }
         .background(Pit.surface1)
         .toolbar {

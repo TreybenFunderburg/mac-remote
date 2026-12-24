@@ -569,9 +569,52 @@ struct PreviewSheet: View {
                     }
             }
             .preferredColorScheme(.dark)
+        } else if preview.kind == .image, let image = UIImage(contentsOfFile: preview.url.path) {
+            NavigationStack {
+                ImageViewer(image: image)
+                    .navigationTitle(preview.name)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) { Button("Done") { dismiss() } }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            ShareLink(item: preview.url) { Image(systemName: "square.and.arrow.up") }
+                        }
+                    }
+            }
+            .preferredColorScheme(.dark)
         } else {
             QuickLookView(url: preview.url).ignoresSafeArea()
         }
+    }
+}
+
+/// A photo from the PC, fitted to the screen; pinch or double-tap to zoom.
+struct ImageViewer: View {
+    let image: UIImage
+    @State private var scale: CGFloat = 1
+    @State private var base: CGFloat = 1
+
+    var body: some View {
+        GeometryReader { geo in
+            ScrollView([.horizontal, .vertical]) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: geo.size.width * scale, height: geo.size.height * scale)
+            }
+            .defaultScrollAnchor(.center)
+            .scrollDisabled(scale == 1)
+            .gesture(MagnifyGesture()
+                .onChanged { scale = min(max(base * $0.magnification, 1), 6) }
+                .onEnded { _ in base = scale })
+            .onTapGesture(count: 2) {
+                withAnimation(.snappy) { scale = scale > 1 ? 1 : 2.5; base = scale }
+            }
+        }
+        .background(Color.black)
+        .accessibilityElement()
+        .accessibilityLabel("Photo")
+        .accessibilityHint("Pinch or double-tap to zoom")
     }
 }
 
