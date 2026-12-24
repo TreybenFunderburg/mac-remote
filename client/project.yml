@@ -12,7 +12,7 @@ settings:
     DEVELOPMENT_TEAM: FYNU3A59XZ
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "2"
+    CURRENT_PROJECT_VERSION: "3"
     # The app's bundle ID; the Share Extension is $(CWB_APP_ID).share and the
     # App Group group.$(CWB_APP_ID). testflight.sh sets it from Local.xcconfig.
     CWB_APP_ID: com.cjmiller.macremote.client
